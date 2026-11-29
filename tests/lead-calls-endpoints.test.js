@@ -385,6 +385,23 @@ describe('POST /api/retell/tools/*', () => {
     expect(Math.round((Date.parse(ai2.callback_at) - Date.now()) / 3600000)).toBe(336);
   });
 
+  it('mark-outcome reads the live prompt\'s "TRAINEE: finishes <month year>" note as a trainee call-back', async () => {
+    const fin = new Date(Date.now() + 400 * 86400000);
+    const monthYear = fin.toLocaleString('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+    const r = await signed('/api/retell/tools/mark-outcome', {
+      name: 'mark_outcome', call, args: { outcome: 'callback_requested', callback_hours: 336, note: 'TRAINEE: finishes ' + monthYear + '; send app sign-up link; call back one month before' }
+    });
+    expect(r.raw).toBe('Noted.');
+    const ai = leadRow('lead-1').metadata.consult.ai_call;
+    expect(ai.tool_outcome).toBe('training_too_early');
+    const days = (Date.parse(ai.callback_at) - Date.now()) / 86400000;
+    expect(days).toBeGreaterThan(300);
+    expect(days).toBeLessThan(400);
+    // An ordinary call-back note is untouched.
+    await signed('/api/retell/tools/mark-outcome', { name: 'mark_outcome', call, args: { outcome: 'callback_requested', callback_hours: 48, note: 'Ring after her shift' } });
+    expect(leadRow('lead-1').metadata.consult.ai_call.tool_outcome).toBe('callback_requested');
+  });
+
   it('tells Hazel when no lead matches', async () => {
     const r = await signed('/api/retell/tools/check-availability', {
       name: 'check_availability', call: { call_id: 'call_x', to_number: '+447000000000', metadata: {} }, args: {}

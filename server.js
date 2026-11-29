@@ -35284,9 +35284,18 @@ async function leadCallsTextAfterMissedCall(row) {
 // so the webhook's outcome (and the next cron decision) honour it even if the
 // transcript model reads the conversation differently.
 async function leadCallToolMarkOutcome(ctx) {
-  const outcome = String(ctx.args.outcome || '').trim().toLowerCase();
+  let outcome = String(ctx.args.outcome || '').trim().toLowerCase();
   if (LEAD_CALL_TOOL_OUTCOMES.indexOf(outcome) === -1) return 'Unknown outcome. Use one of: ' + LEAD_CALL_TOOL_OUTCOMES.join(', ') + '.';
   const note = String(ctx.args.note || '').trim().slice(0, 300);
+  // The live prompt (v64) records a far-off trainee as callback_requested
+  // with the note "TRAINEE: finishes <month year>; ...". Read the finish date
+  // from that note so the call-back lands a month before they finish, not
+  // 14 days out (all 7 such trainees were re-rung after two weeks).
+  const traineeNote = outcome === 'callback_requested' && note.match(/TRAINEE:\s*finish(?:es|ing)?\s+([^;,.]+)/i);
+  if (traineeNote && !ctx.args.finishes) {
+    ctx.args.finishes = traineeNote[1].trim();
+    if (leadCalls.trainingCallbackAt(ctx.args.finishes, Date.now())) outcome = 'training_too_early';
+  }
   const aiPatch = { tool_outcome: outcome };
   if (note) aiPatch.note = note;
   const consultPatch = {};
