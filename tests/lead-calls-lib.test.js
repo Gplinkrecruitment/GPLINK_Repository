@@ -562,6 +562,11 @@ describe('trainees too far out and doubtful wrong numbers', () => {
     expect(n1.ai_call.tool_outcome).toBeUndefined();
     const screened = { call_id: 'w1', transcript: 'Agent: Hi, is this Doctor Nanda?\nUser: Hi, the person you are calling is using a screening service. Please say your name and the reason for your call.' };
     expect(lib.wrongNumberDoubt(screened)).toBe('call_screening');
+    // Dr Mo, 23 Nov: "No." talked over the greeting, then "Correct." to the question.
+    const mo = { call_id: 'w1', transcript: 'Agent: Hi, \nUser: No. \nAgent: is this Doctor Mo?\nUser: Correct. \nAgent: Oh, sorry to bother you, I \nAgent: must have the wrong number.' };
+    expect(lib.wrongNumberDoubt(mo)).toBe('confirmed_identity');
+    const nanda = { call_id: 'w1', transcript: "User: Hi. If you \nAgent: Hi, is this Doctor Nanda?\nUser: record your name and reason for calling, I'll see if this person is available. " };
+    expect(lib.wrongNumberDoubt(nanda)).toBe('call_screening');
     const real = { call_id: 'w1', transcript: 'Agent: Hi, is this Doctor Sonia?\nUser: No, you have the wrong number, no doctor here.' };
     const n3 = applyCallEventToConsult(consult, 'call_analyzed', real, '2026-11-23T10:05:00Z');
     expect(n3.ai_call.outcome).toBe('wrong_number');
