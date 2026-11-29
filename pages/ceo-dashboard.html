@@ -1187,6 +1187,17 @@
     .ceo-gp-detail-blocker { display: flex; align-items: center; gap: 10px; margin-top: 12px; padding: 10px 14px; border: 1px solid rgba(239,68,68,0.3); background: var(--red-dim); border-radius: var(--radius-md, 8px); }
     .ceo-gp-detail-blocker-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; color: var(--red); }
     .ceo-gp-detail-blocker-reason { font-size: 13px; color: var(--text); }
+    /* Account deleted (archived) banner on the GP file + the Deleted accounts list. */
+    .ceo-gp-deleted-banner { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 12px; padding: 10px 14px; border: 1px solid rgba(239,68,68,0.45); background: var(--red-dim); border-radius: var(--radius); }
+    .ceo-gp-deleted-banner .cgd-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; color: var(--red); }
+    .ceo-gp-deleted-banner .cgd-text { font-size: 13px; color: var(--text); flex: 1; min-width: 220px; }
+    .ceo-deleted-list { display: flex; flex-direction: column; gap: 8px; }
+    .ceo-deleted-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 12px 14px; border: 1px solid var(--panel-border); border-radius: var(--radius); background: var(--panel); }
+    .ceo-deleted-row .cdr-main { flex: 1; min-width: 220px; }
+    .ceo-deleted-row .cdr-name { font-weight: 600; font-size: 14px; }
+    .ceo-deleted-row .cdr-meta { font-size: 12px; color: var(--text-dim); margin-top: 2px; }
+    .ceo-delete-list-points { margin: 0 0 14px; padding-left: 18px; font-size: 13px; line-height: 1.55; color: var(--text); }
+    .ceo-delete-list-points li { margin-bottom: 4px; }
     .ceo-gp-detail-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
     .ceo-gp-detail-tabs { display: flex; gap: 4px; margin-top: 18px; border-bottom: 1px solid var(--panel-border); }
     .ceo-gp-detail-tab { padding: 8px 14px; font-size: 13px; font-weight: 600; font-family: var(--sans); color: var(--text-muted); background: transparent; border: none; border-bottom: 2px solid transparent; cursor: pointer; transition: all 0.15s; margin-bottom: -1px; }
@@ -3664,7 +3675,10 @@
       // Header with the + Add RSO action (shown even when the list is empty).
       var head = '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px">'
         + '<h2 style="font-size:16px;font-weight:700">RSO Oversight</h2>'
+        + '<div style="display:flex;gap:8px">'
+        + '<button class="btn" id="rsoDeletedAccountsBtn" onclick="openDeletedAccounts()">Deleted accounts</button>'
         + '<button class="btn btn-blue" data-rso-action="add">+ Add RSO</button>'
+        + '</div>'
         + '</div>';
       if (rsoAdminLoadFailed) {
         head += '<div class="modal-note" style="font-size:11px;color:var(--amber);margin:-6px 0 12px">Couldn&rsquo;t load the full RSO records, so editing is unavailable right now. Showing oversight stats only.</div>';
@@ -5273,7 +5287,11 @@
         var html = '<div class="ceo-gp-detail">';
         // Header: back link + profile
         html += '<div class="ceo-gp-detail-head">';
-        html += '<span class="rso-detail-back ceo-gp-detail-back" onclick="openRsoDetail(\'' + esc(rsoId) + '\')">&#x2190; Back to RSO</span>';
+        if (rsoId === GP_FILE_FROM_DELETED) {
+          html += '<span class="rso-detail-back ceo-gp-detail-back" onclick="openDeletedAccounts()">&#x2190; Back to Deleted accounts</span>';
+        } else {
+          html += '<span class="rso-detail-back ceo-gp-detail-back" onclick="openRsoDetail(\'' + esc(rsoId) + '\')">&#x2190; Back to RSO</span>';
+        }
         html += '</div>';
         // ── Profile header parity (dark port of admin .profile-bar, 3445–3478) ──
         var gpName = cs.gp_name || 'Unknown';
@@ -5325,6 +5343,20 @@
           html += '</div>';
         }
 
+        // Deleted (archived) account: say so plainly, and offer Reinstate.
+        var gpAccountDeleted = cs.gp_account_status === 'archived';
+        if (gpAccountDeleted) {
+          html += '<div class="ceo-gp-deleted-banner">';
+          html += '<span class="cgd-label">Account deleted</span>';
+          html += '<span class="cgd-text">' + (cs.gp_deleted_by_admin ? 'Deleted by GP Link' : 'Deleted by the GP')
+            + (cs.gp_archived_at ? ' on ' + esc(fmtDeletedDate(cs.gp_archived_at)) : '')
+            + '. Signed out and hidden from every list'
+            + (cs.gp_purge_after ? '; permanently erased on ' + esc(fmtDeletedDate(cs.gp_purge_after)) + ' unless reinstated.' : '.')
+            + '</span>';
+          if (gpUserId) html += '<button class="btn btn-blue" onclick="openReinstateAccountModal(\'' + esc(gpUserId) + '\')">Reinstate account</button>';
+          html += '</div>';
+        }
+
         // Header case actions — reuse the existing CEO action modals, passing this GP's
         // caseId/user_id/gp_name. Each modal's submit handler calls refreshGpDetailIfOpen()
         // on success, so the GP file re-fetches + re-renders. Add Note (no taskId) files a
@@ -5339,6 +5371,9 @@
         html += '<button class="btn btn-red" onclick="openBlockerModal(\'' + esc(caseId) + '\')">Set Blocker / On Hold</button>';
         html += '<button class="btn btn-blue" onclick="openCeoZoomModal(\'' + esc(caseId) + '\', \'' + esc(gpUserId) + '\', \'' + esc(cs.stage || '') + '\')">Zoom</button>';
         if (gpUserId) html += '<button class="btn btn-amber" onclick="window.open(\'/api/admin/impersonate?user_id=' + encodeURIComponent(gpUserId) + '\', \'_blank\')">View as GP</button>';
+        // Delete the GP's account (owner 2026-11-29). Only on a live account — a
+        // deleted one shows the banner above with Reinstate instead.
+        if (gpUserId && !gpAccountDeleted) html += '<button class="btn btn-red" id="gpDeleteAccountBtn" onclick="openDeleteAccountModal(\'' + esc(caseId) + '\', \'' + esc(gpUserId) + '\')">Delete account</button>';
         html += '</div>';
 
         // Expandable case-management panel (ported from admin renderCaseManagementForm,
@@ -5388,6 +5423,153 @@
         c.innerHTML = html;
         renderGpDetailTab(gpDetailTab);
         if (quiet && keepY != null && window.scrollTo) window.scrollTo(0, keepY);
+      }).catch(function(e) { c.innerHTML = '<div class="drilldown-empty">Error: ' + esc(e.message) + '</div>'; });
+    }
+
+    // ── Delete / reinstate a GP account from the GP file (owner 2026-11-29:
+    // "let me delete gp accounts from the app directly from their profile on
+    // the dashboard"). Server: POST /api/admin/accounts/delete — the same
+    // 90-day soft delete as the GP's own button, except the GP cannot undo it by
+    // signing in. Deleted accounts leave every staff list, so RSOs → Deleted
+    // accounts is where they can still be opened and reinstated.
+    // Names never go into onclick strings (esc() does not escape quotes, so an
+    // O'Brien would break the handler) — only ids do; names are looked up.
+    var GP_FILE_FROM_DELETED = '__deleted_accounts__';
+    var deletedAccountsCache = [];
+    function fmtDeletedDate(iso) {
+      var d = new Date(iso);
+      if (!iso || isNaN(d.getTime())) return '';
+      return d.toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' });
+    }
+    function deletedReasonLabel(a) {
+      if (a.deletedByAdmin || a.reason === 'admin_deleted') return 'Deleted by GP Link';
+      if (!a.reason || a.reason === 'user_requested') return 'Deleted by the GP';
+      return String(a.reason).replace(/_/g, ' ').replace(/^./, function (ch) { return ch.toUpperCase(); });
+    }
+    function accountNameForUser(userId) {
+      if (gpDetailCache && gpDetailCache.case && gpDetailCache.case.user_id === userId) return gpDetailCache.case.gp_name || 'this GP';
+      for (var i = 0; i < deletedAccountsCache.length; i++) {
+        if (deletedAccountsCache[i].userId === userId) return deletedAccountsCache[i].name || 'this GP';
+      }
+      return 'this GP';
+    }
+
+    function openDeleteAccountModal(caseId, userId) {
+      var name = accountNameForUser(userId);
+      var html = '<div class="modal-title">Delete ' + esc(name) + '&rsquo;s account?</div>';
+      html += '<ul class="ceo-delete-list-points">';
+      html += '<li>They are signed out on every device straight away, and cannot sign back in.</li>';
+      html += '<li>Their file leaves the GP lists, the matching board and the pipeline.</li>';
+      html += '<li>After 90 days the account is erased for good. Until then you can reinstate it from <b>RSOs &rarr; Deleted accounts</b>.</li>';
+      html += '</ul>';
+      html += '<div class="modal-field"><label class="modal-label">Type DELETE to confirm</label><input class="modal-input" id="mDeleteAccountConfirm" autocomplete="off" placeholder="DELETE" oninput="syncDeleteAccountConfirm()" /></div>';
+      html += '<div class="modal-actions"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-red" id="mDeleteAccountSubmit" disabled onclick="submitDeleteAccount(\'' + esc(caseId) + '\', \'' + esc(userId) + '\')">Delete account</button></div>';
+      openModal(html);
+      var inp = document.getElementById('mDeleteAccountConfirm');
+      if (inp) inp.focus();
+    }
+
+    function syncDeleteAccountConfirm() {
+      var inp = document.getElementById('mDeleteAccountConfirm');
+      var btn = document.getElementById('mDeleteAccountSubmit');
+      if (!inp || !btn) return;
+      btn.disabled = String(inp.value || '').trim().toUpperCase() !== 'DELETE';
+    }
+
+    function submitDeleteAccount(caseId, userId) {
+      var inp = document.getElementById('mDeleteAccountConfirm');
+      var btn = document.getElementById('mDeleteAccountSubmit');
+      if (!inp || String(inp.value || '').trim().toUpperCase() !== 'DELETE') { showToast('Type DELETE to confirm', 'error'); return; }
+      if (btn) { btn.disabled = true; btn.textContent = 'Deleting...'; }
+      apiFetch('/api/admin/accounts/delete', { method: 'POST', body: { userId: userId, confirm: 'DELETE' } }).then(function(d) {
+        if (!d || !d.ok) {
+          showToast('Failed: ' + ((d && d.message) || 'Delete failed'), 'error');
+          if (btn) { btn.disabled = false; btn.textContent = 'Delete account'; }
+          return;
+        }
+        closeModal();
+        var msg = d.alreadyDeleted ? 'That account was already deleted'
+          : 'Account deleted' + (d.purgeAfter ? ' — erased for good on ' + fmtDeletedDate(d.purgeAfter) + ' unless reinstated' : '');
+        if (d.hasActivePlacement) msg += '. They hold an active placement, so the account is kept rather than erased';
+        showToast(msg, 'success');
+        afterAccountChange(caseId);
+      }).catch(function(e) {
+        showToast('Error: ' + e.message, 'error');
+        if (btn) { btn.disabled = false; btn.textContent = 'Delete account'; }
+      });
+    }
+
+    function openReinstateAccountModal(userId) {
+      var name = accountNameForUser(userId);
+      var html = '<div class="modal-title">Reinstate ' + esc(name) + '&rsquo;s account?</div>';
+      html += '<div class="modal-note" style="font-size:13px;color:var(--text);margin-bottom:14px;line-height:1.5">They can sign in again straight away, and their file comes back to the lists. Nothing was erased, so everything is as they left it.</div>';
+      html += '<div class="modal-actions"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-blue" id="mReinstateAccountSubmit" onclick="submitReinstateAccount(\'' + esc(userId) + '\')">Reinstate account</button></div>';
+      openModal(html);
+    }
+
+    function submitReinstateAccount(userId) {
+      var btn = document.getElementById('mReinstateAccountSubmit');
+      if (btn) { btn.disabled = true; btn.textContent = 'Reinstating...'; }
+      apiFetch('/api/admin/accounts/reinstate', { method: 'POST', body: { userId: userId } }).then(function(d) {
+        if (!d || !d.ok) {
+          showToast('Failed: ' + ((d && d.message) || 'Reinstate failed'), 'error');
+          if (btn) { btn.disabled = false; btn.textContent = 'Reinstate account'; }
+          return;
+        }
+        closeModal();
+        showToast('Account reinstated — they can sign in again', 'success');
+        var c = document.getElementById('rsoContent');
+        if (c && c.querySelector('.ceo-deleted-view')) { openDeletedAccounts(); return; }
+        if (gpDetailCache && gpDetailCache.case && gpDetailCache.case.user_id === userId) afterAccountChange(gpDetailCache.caseId);
+      }).catch(function(e) {
+        showToast('Error: ' + e.message, 'error');
+        if (btn) { btn.disabled = false; btn.textContent = 'Reinstate account'; }
+      });
+    }
+
+    // The delete/reinstate POSTs only invalidate the /api/admin/accounts cache
+    // family, so drop this GP file and the lists it appears in explicitly, then
+    // repaint the open file (banner / button swap) from the network.
+    function afterAccountChange(caseId) {
+      gpSwrDrop('/api/admin/case?id=' + encodeURIComponent(caseId));
+      gpSwrInvalidate('/api/ceo/rso/all');
+      gpSwrInvalidate('/api/admin/cases');
+      if (gpDetailCache && gpDetailCache.caseId === caseId) openGpDetail(caseId, gpDetailCache.rsoId || '', { quiet: true });
+    }
+
+    function openDeletedAccounts() {
+      var c = document.getElementById('rsoContent');
+      if (!c) return;
+      c.innerHTML = '<div class="drilldown-loading"><div class="spinner" style="width:24px;height:24px;border-width:3px;margin:24px auto"></div><div style="text-align:center">Loading deleted accounts...</div></div>';
+      apiFetch('/api/admin/accounts/archived').then(function(d) {
+        if (!d || !d.ok) { c.innerHTML = '<div class="drilldown-empty">Failed: ' + esc((d && d.message) || 'Unknown error') + '</div>'; return; }
+        var accounts = Array.isArray(d.accounts) ? d.accounts : [];
+        deletedAccountsCache = accounts;
+        var html = '<div class="ceo-deleted-view">';
+        html += '<div class="rso-detail-head"><span class="rso-detail-back" onclick="loadRsoOversight()">&#x2190; All RSOs</span>';
+        html += '<h2 style="font-size:16px;font-weight:700">Deleted accounts</h2></div>';
+        html += '<div style="font-size:12px;color:var(--text-muted);margin:0 0 12px">Deleted accounts are hidden from every list and erased for good on the date shown. Reinstate one to bring it back exactly as it was.</div>';
+        if (!accounts.length) {
+          html += '<div class="drilldown-empty">No deleted accounts.</div>';
+        } else {
+          html += '<div class="ceo-deleted-list">';
+          for (var i = 0; i < accounts.length; i++) {
+            var a = accounts[i];
+            html += '<div class="ceo-deleted-row">';
+            html += '<div class="cdr-main"><div class="cdr-name">' + esc(a.name || a.email || 'Unknown') + '</div>';
+            var meta = esc(a.email || '') + (a.email ? ' &middot; ' : '') + esc(deletedReasonLabel(a));
+            if (a.archivedAt) meta += ' on ' + esc(fmtDeletedDate(a.archivedAt));
+            meta += a.hasActivePlacement ? ' &middot; <span style="color:var(--amber)">Active placement — kept, not erased</span>'
+              : (a.purgeAfter ? ' &middot; Erased on ' + esc(fmtDeletedDate(a.purgeAfter)) : '');
+            html += '<div class="cdr-meta">' + meta + '</div></div>';
+            if (a.caseId) html += '<button class="btn" onclick="openGpDetail(\'' + esc(a.caseId) + '\', \'' + GP_FILE_FROM_DELETED + '\')">Open file</button>';
+            if (a.userId) html += '<button class="btn btn-blue" onclick="openReinstateAccountModal(\'' + esc(a.userId) + '\')">Reinstate</button>';
+            html += '</div>';
+          }
+          html += '</div>';
+        }
+        html += '</div>';
+        c.innerHTML = html;
       }).catch(function(e) { c.innerHTML = '<div class="drilldown-empty">Error: ' + esc(e.message) + '</div>'; });
     }
 

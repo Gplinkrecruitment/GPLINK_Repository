@@ -21784,7 +21784,7 @@ function parseReinstateToken(token) {
 // Look up archive status by user_id (preferred) or email. Returns the profile row or null.
 async function getAccountArchiveStatus(opts) {
   if (!isSupabaseDbConfigured()) return null;
-  const sel = 'select=user_id,email,first_name,last_name,account_status,archived_at,purge_after';
+  const sel = 'select=user_id,email,first_name,last_name,account_status,archived_at,purge_after,archived_reason';
   let q;
   if (opts && opts.userId) q = sel + '&user_id=eq.' + encodeURIComponent(opts.userId) + '&limit=1';
   else if (opts && opts.email) q = sel + '&email=eq.' + encodeURIComponent(String(opts.email).trim().toLowerCase()) + '&limit=1';
@@ -21804,6 +21804,33 @@ async function userHasActivePlacement(userId) {
   if (!isSupabaseDbConfigured() || !userId) return false;
   const r = await supabaseDbRequest('gp_applications', 'select=id&user_id=eq.' + encodeURIComponent(userId) + '&status=eq.hired&limit=1');
   return r.ok && Array.isArray(r.data) && r.data.length > 0;
+}
+
+// The CEO deleted this account from the GP's file on the dashboard (owner,
+// 2026-11-29: "let me delete gp accounts from the app directly from their
+// profile on the dashboard"). Same soft-delete as the GP's own "Delete account"
+// — hidden, signed out everywhere, erased by /api/cron/purge-accounts after 90
+// days — with ONE difference: the GP cannot undo it by signing in again. A
+// self-deleted account gets a "reinstate?" prompt at sign-in; an account the
+// CEO closed gets a plain "closed" message, and only the CEO can reinstate it.
+// The rule lives in lib/account-deletion.js so it is unit-tested.
+const {
+  ADMIN_DELETED_REASON,
+  ADMIN_CLOSED_SIGNIN_MESSAGE,
+  isAdminClosedAccount
+} = require('./lib/account-deletion.js');
+
+// user_ids of every archived (soft-deleted) account. One small query — the
+// archived set is tiny next to the GP list — and deliberately NOT cached, so a
+// GP the CEO just deleted leaves the staff lists on the very next load.
+async function loadArchivedUserIdSet() {
+  const ids = new Set();
+  if (!isSupabaseDbConfigured()) return ids;
+  const r = await supabaseDbRequest('user_profiles', 'select=user_id&account_status=eq.archived&limit=10000');
+  if (r.ok && Array.isArray(r.data)) {
+    for (const row of r.data) { if (row && row.user_id) ids.add(String(row.user_id)); }
+  }
+  return ids;
 }
 
 async function archiveUserAccount(userId, reason) {
@@ -47150,12 +47177,17 @@ function matchingBoardMatchNode(app) {
 // /api/ceo/candidates lists from), bounded like every other ATS list query.
 async function atsListCandidateUserIds() {
   if (!isSupabaseDbConfigured()) return [];
-  var r = await supabaseDbRequest('registration_cases', 'select=user_id&limit=1000');
+  var [r, archivedIds] = await Promise.all([
+    supabaseDbRequest('registration_cases', 'select=user_id&limit=1000'),
+    // Matching eligibility reads user_state.account_status, which archiving
+    // never touches — so a deleted account must be dropped from the pool here.
+    loadArchivedUserIdSet()
+  ]);
   var rows = (r.ok && Array.isArray(r.data)) ? r.data : [];
   var seen = {}; var out = [];
   rows.forEach(function (row) {
     var uid = row && row.user_id;
-    if (uid && !seen[uid]) { seen[uid] = true; out.push(String(uid)); }
+    if (uid && !seen[uid] && !archivedIds.has(String(uid))) { seen[uid] = true; out.push(String(uid)); }
   });
   return out;
 }
@@ -55358,6 +55390,11 @@ async function handleApi(req, res, pathname) {
       // Archived (soft-deleted) account → do not sign in; offer reinstatement instead.
       if (isSupabaseDbConfigured()) {
         const archStatus = await getAccountArchiveStatus({ userId: String(loginUser.id || ''), email });
+        // Closed by the CEO → no self-reinstate prompt, just "closed".
+        if (isAdminClosedAccount(archStatus)) {
+          sendJson(res, 403, { ok: false, closed: true, message: ADMIN_CLOSED_SIGNIN_MESSAGE });
+          return;
+        }
         if (archStatus && archStatus.account_status === 'archived') {
           const dispName = [archStatus.first_name || '', archStatus.last_name || ''].join(' ').trim() || email;
           sendJson(res, 200, {
@@ -55791,6 +55828,8 @@ async function handleApi(req, res, pathname) {
     if (!isSupabaseDbConfigured()) { sendJson(res, 503, { ok: false, message: 'Not available right now.' }); return; }
     const st = await getAccountArchiveStatus({ userId: parsed.supabaseUserId, email: parsed.email });
     if (!st) { sendJson(res, 404, { ok: false, message: 'Account not found.' }); return; }
+    // A token minted before the CEO closed the account must not reopen it.
+    if (isAdminClosedAccount(st)) { sendJson(res, 403, { ok: false, closed: true, message: ADMIN_CLOSED_SIGNIN_MESSAGE }); return; }
     if (st.account_status === 'archived') { await reinstateUserAccount(st.user_id); }
     const sessionProfile = getSessionProfileFromSupabaseUser({ id: st.user_id, email: st.email }, st.email);
     await issueGpSession(res, sessionProfile);
@@ -55804,8 +55843,17 @@ async function handleApi(req, res, pathname) {
     if (!adminCtx) return;
     if (!isSupabaseDbConfigured()) { sendJson(res, 200, { ok: true, accounts: [] }); return; }
     const r = await supabaseDbRequest('user_profiles',
-      'select=user_id,email,first_name,last_name,archived_at,purge_after&account_status=eq.archived&order=archived_at.desc');
+      'select=user_id,email,first_name,last_name,archived_at,purge_after,archived_reason&account_status=eq.archived&order=archived_at.desc');
     const rows = r.ok && Array.isArray(r.data) ? r.data : [];
+    // The CEO's "Deleted accounts" list opens each GP's file, so carry the case id.
+    const caseByUser = {};
+    const arcIds = rows.map(function (row) { return row.user_id; }).filter(Boolean);
+    for (let ci = 0; ci < arcIds.length; ci += SUPABASE_IN_CHUNK_SIZE) {
+      const chunk = _atsInList(arcIds.slice(ci, ci + SUPABASE_IN_CHUNK_SIZE));
+      if (!chunk) continue;
+      const cr = await supabaseDbRequest('registration_cases', 'select=id,user_id&user_id=in.(' + encodeURIComponent(chunk) + ')');
+      if (cr.ok && Array.isArray(cr.data)) cr.data.forEach(function (c) { if (c.user_id && !caseByUser[c.user_id]) caseByUser[c.user_id] = c.id; });
+    }
     const accounts = [];
     for (const row of rows) {
       accounts.push({
@@ -55814,10 +55862,81 @@ async function handleApi(req, res, pathname) {
         name: [row.first_name || '', row.last_name || ''].join(' ').trim() || row.email,
         archivedAt: row.archived_at,
         purgeAfter: row.purge_after,
+        reason: row.archived_reason || '',
+        deletedByAdmin: row.archived_reason === ADMIN_DELETED_REASON,
+        caseId: caseByUser[row.user_id] || null,
         hasActivePlacement: await userHasActivePlacement(row.user_id)
       });
     }
     sendJson(res, 200, { ok: true, accounts });
+    return;
+  }
+
+  // ── CEO: delete a GP account from the GP's file on the dashboard ──
+  //    The same soft-delete the GP's own "Delete account" button does
+  //    (archiveUserAccount): the account is hidden at once, every device is
+  //    signed out, and /api/cron/purge-accounts erases it for good after 90
+  //    days unless it is reinstated first. Differences from a self-delete:
+  //      • archived_reason = 'admin_deleted', so the GP cannot reinstate it by
+  //        signing in again — sign-in answers "closed" (isAdminClosedAccount);
+  //      • no "account deleted with active placement" CEO task — the CEO is the
+  //        one deleting, so it would only page them about their own action
+  //        (an active placement still blocks the 90-day purge, as before);
+  //      • staff accounts (admins, RSOs, VAs, super admins) are refused.
+  if (pathname === '/api/admin/accounts/delete' && req.method === 'POST') {
+    const adminCtx = requireSuperAdminSession(req, res);
+    if (!adminCtx) return;
+    let dbody;
+    try { dbody = await readJsonBody(req); } catch (e) { sendJson(res, 400, { ok: false, message: 'Invalid request body.' }); return; }
+    if (String(dbody.confirm || '').trim().toUpperCase() !== 'DELETE') {
+      sendJson(res, 400, { ok: false, message: 'Type DELETE to confirm.' });
+      return;
+    }
+    const delUserId = String(dbody.userId || '').trim();
+    if (!delUserId) { sendJson(res, 400, { ok: false, message: 'userId is required.' }); return; }
+    if (!isSupabaseDbConfigured()) { sendJson(res, 503, { ok: false, message: 'Account deletion is not available right now.' }); return; }
+    const delProf = await getAccountArchiveStatus({ userId: delUserId });
+    if (!delProf) { sendJson(res, 404, { ok: false, message: 'Account not found.' }); return; }
+    const delEmail = String(delProf.email || '').trim().toLowerCase();
+    const delStaffIds = await getAdminUserIdSet();
+    if (delStaffIds.has(delUserId) || (delEmail && (isAdminEmail(delEmail) || MONITORED_VA_EMAILS.includes(delEmail) || getConfiguredAdminRoleForEmail(delEmail)))) {
+      sendJson(res, 400, { ok: false, message: 'That is a staff account, not a GP account. It cannot be deleted from here.' });
+      return;
+    }
+    if (delProf.account_status === 'archived') {
+      sendJson(res, 200, { ok: true, alreadyDeleted: true, purgeAfter: delProf.purge_after || null });
+      return;
+    }
+    const delHasPlacement = await userHasActivePlacement(delUserId);
+    const delPurgeAfter = await archiveUserAccount(delUserId, ADMIN_DELETED_REASON);
+    // archiveUserAccount does not check its own PATCH — read the row back so a
+    // failed write is reported as a failure, never as "deleted".
+    const delAfter = await getAccountArchiveStatus({ userId: delUserId });
+    if (!isAdminClosedAccount(delAfter)) {
+      console.error('[admin-delete] archive did not stick for', delUserId, delAfter && delAfter.account_status);
+      sendJson(res, 502, { ok: false, message: 'The delete could not be confirmed. Refresh the GP file to check, then try again.' });
+      return;
+    }
+    // Sign the GP out everywhere — session cookies AND refresh tokens, so no
+    // device can mint a fresh session after the delete (mirrors /api/account/delete).
+    if (delEmail) {
+      revokeAllRefreshTokensForEmail(delEmail);
+      await bumpSessionEpoch(delEmail);
+    }
+    const delName = [delProf.first_name || '', delProf.last_name || ''].join(' ').trim() || delEmail || delUserId;
+    try {
+      const delCaseRes = await supabaseDbRequest('registration_cases', 'select=id&user_id=eq.' + encodeURIComponent(delUserId) + '&limit=1');
+      const delCase = delCaseRes.ok && Array.isArray(delCaseRes.data) && delCaseRes.data[0] ? delCaseRes.data[0] : null;
+      if (delCase) {
+        await _logCaseEvent(delCase.id, null, 'status_change', 'Account deleted by GP Link',
+          delName + "'s account was deleted from the dashboard by " + (adminCtx.email || 'the CEO') +
+          '. Signed out everywhere; permanently erased on ' + String(delPurgeAfter).slice(0, 10) +
+          ' unless reinstated.' + (delHasPlacement ? ' Holds an active placement, so it will be kept rather than erased.' : ''),
+          adminCtx.email || 'ceo', { account_deleted: true, purge_after: delPurgeAfter });
+      }
+    } catch (e) { console.error('[admin-delete] timeline log failed:', e && e.message); }
+    console.log('[admin-delete] account archived', delUserId, delEmail, 'by', adminCtx.email, 'purgeAfter=' + delPurgeAfter, 'activePlacement=' + delHasPlacement);
+    sendJson(res, 200, { ok: true, purgeAfter: delPurgeAfter, hasActivePlacement: delHasPlacement });
     return;
   }
 
@@ -55831,6 +55950,15 @@ async function handleApi(req, res, pathname) {
     if (!userId) { sendJson(res, 400, { ok: false, message: 'userId is required.' }); return; }
     if (!isSupabaseDbConfigured()) { sendJson(res, 503, { ok: false, message: 'Not available right now.' }); return; }
     await reinstateUserAccount(userId);
+    try {
+      const reCaseRes = await supabaseDbRequest('registration_cases', 'select=id&user_id=eq.' + encodeURIComponent(userId) + '&limit=1');
+      const reCase = reCaseRes.ok && Array.isArray(reCaseRes.data) && reCaseRes.data[0] ? reCaseRes.data[0] : null;
+      if (reCase) {
+        await _logCaseEvent(reCase.id, null, 'status_change', 'Account reinstated',
+          'Account reinstated from the dashboard by ' + (adminCtx.email || 'an admin') + '. The GP can sign in again.',
+          adminCtx.email || 'admin', { account_reinstated: true });
+      }
+    } catch (e) { console.error('[admin-reinstate] timeline log failed:', e && e.message); }
     sendJson(res, 200, { ok: true });
     return;
   }
@@ -56048,6 +56176,11 @@ async function handleApi(req, res, pathname) {
     // Archived (soft-deleted) account → do not sign in; offer reinstatement instead.
     if (isSupabaseDbConfigured()) {
       const archStatus = await getAccountArchiveStatus({ userId: String(userData.id || ''), email });
+      // Closed by the CEO → no self-reinstate prompt, just "closed".
+      if (isAdminClosedAccount(archStatus)) {
+        sendJson(res, 403, { ok: false, closed: true, message: ADMIN_CLOSED_SIGNIN_MESSAGE });
+        return;
+      }
       if (archStatus && archStatus.account_status === 'archived') {
         const dispName = [archStatus.first_name || '', archStatus.last_name || ''].join(' ').trim() || email;
         sendJson(res, 200, {
@@ -73350,7 +73483,7 @@ Return ONLY valid JSON with no markdown formatting:
     const userIds = [...new Set(cases.map(function (c) { return c.user_id; }).filter(Boolean))];
     let profileMap = {};
     if (userIds.length > 0) {
-      const pRes = await supabaseDbRequest('user_profiles', 'select=user_id,first_name,last_name,email,phone,phone_number&user_id=in.(' + userIds.map(encodeURIComponent).join(',') + ')');
+      const pRes = await supabaseDbRequest('user_profiles', 'select=user_id,first_name,last_name,email,phone,phone_number,account_status&user_id=in.(' + userIds.map(encodeURIComponent).join(',') + ')');
       if (pRes.ok && Array.isArray(pRes.data)) { pRes.data.forEach(function (p) { profileMap[p.user_id] = p; }); }
     }
     // Get open task counts per case. 'escalated' belongs in this list: it is the MOST
@@ -73386,6 +73519,8 @@ Return ONLY valid JSON with no markdown formatting:
       // Authorization: a regular admin (RSO) only ever sees GPs assigned to them.
       if (!gpScopeAllowsCase(casesGpScope, c)) continue;
       var p = profileMap[c.user_id] || {};
+      // A deleted (archived) account is not on anyone's caseload.
+      if (p.account_status === 'archived') continue;
       var caseEmailLc = String(p.email || c.gp_email || '').trim().toLowerCase();
       if (HIDDEN_CASE_EMAILS.has(caseEmailLc)) continue;
       if (caseEmailLc && (isAdminEmail(caseEmailLc) || MONITORED_VA_EMAILS.includes(caseEmailLc))) continue;
@@ -73422,11 +73557,17 @@ Return ONLY valid JSON with no markdown formatting:
     ]);
     if (!caseRes.ok || !Array.isArray(caseRes.data) || caseRes.data.length === 0) { sendJson(res, 404, { ok: false, message: 'Case not found.' }); return; }
     const regCase = caseRes.data[0];
-    const pRes = await supabaseDbRequest('user_profiles', 'select=first_name,last_name,email,phone_number&user_id=eq.' + encodeURIComponent(regCase.user_id) + '&limit=1');
+    const pRes = await supabaseDbRequest('user_profiles', 'select=first_name,last_name,email,phone_number,account_status,archived_at,purge_after,archived_reason&user_id=eq.' + encodeURIComponent(regCase.user_id) + '&limit=1');
     const profile = pRes.ok && Array.isArray(pRes.data) && pRes.data.length > 0 ? pRes.data[0] : {};
     regCase.gp_name = [(profile.first_name || ''), (profile.last_name || '')].join(' ').trim() || 'Unknown';
     regCase.gp_email = profile.email || '';
     regCase.gp_phone = profile.phone_number || '';
+    // Account state for the GP file's "Delete account" button / "Account
+    // deleted" banner. Absent columns (or no profile) read as an active account.
+    regCase.gp_account_status = profile.account_status || 'active';
+    regCase.gp_archived_at = profile.archived_at || null;
+    regCase.gp_purge_after = profile.purge_after || null;
+    regCase.gp_deleted_by_admin = profile.archived_reason === ADMIN_DELETED_REASON;
     sendJson(res, 200, {
       ok: true,
       case: regCase,
@@ -85124,8 +85265,9 @@ Return ONLY valid JSON with no markdown formatting:
       // here reaches the browser: the cases feed filterActiveCases (status +
       // last_gp_activity_at/updated_at/created_at) and computeRsoWorkload
       // (id + assigned_rso) and the response is per-RSO counts only. Verified
-      // against lib/ceo-metrics.js — those six columns are the complete set.
-      supabaseDbRequest('registration_cases', 'select=id,assigned_rso,status,last_gp_activity_at,updated_at,created_at&order=updated_at.desc'),
+      // against lib/ceo-metrics.js — those six columns are the complete set,
+      // plus user_id so deleted (archived) accounts can be left out.
+      supabaseDbRequest('registration_cases', 'select=id,user_id,assigned_rso,status,last_gp_activity_at,updated_at,created_at&order=updated_at.desc'),
       supabaseDbRequest('registration_tasks', 'select=*&status=in.(' + ceoMetrics.OPEN_TASK_STATUSES.join(',') + ')&limit=' + CEO_OPEN_TASK_ROW_CAP)
     ]);
     var rosterRows = fullRosterRows.filter(function (r) { return r.active !== false; });
@@ -85133,8 +85275,8 @@ Return ONLY valid JSON with no markdown formatting:
     var allCases = (rsoCasesRes.ok && Array.isArray(rsoCasesRes.data)) ? rsoCasesRes.data : [];
     var rsoTasks = (rsoTasksRes.ok && Array.isArray(rsoTasksRes.data)) ? rsoTasksRes.data : [];
     // F5 (audit 2026-07-20): without nowMs, caseAgeMs is NaN and the 6-month
-    // staleness cut was silently disabled.
-    var activeCases = ceoMetrics.filterActiveCases(allCases, { allTime: false, nowMs: nowMs });
+    // staleness cut was silently disabled. Deleted accounts never count.
+    var activeCases = ceoMetrics.filterActiveCases(allCases, { allTime: false, nowMs: nowMs, excludeUserIds: await loadArchivedUserIdSet() });
 
     // loadRsoTeam rows are shaped { user_id, name, email, phone, active }.
     // computeRsoWorkload seeds buckets from { rso_id, rso_name }.
@@ -85234,7 +85376,8 @@ Return ONLY valid JSON with no markdown formatting:
     var sumAllCases = (sumCasesRes.ok && Array.isArray(sumCasesRes.data)) ? sumCasesRes.data : [];
     var sumTasks = (sumTasksRes.ok && Array.isArray(sumTasksRes.data)) ? sumTasksRes.data : [];
     // F5 (audit 2026-07-20): pass nowMs so the 6-month staleness cut works.
-    var sumActive = ceoMetrics.filterActiveCases(sumAllCases, { allTime: false, nowMs: nowMs });
+    // A GP whose account was deleted drops off the RSO's list (and its counts).
+    var sumActive = ceoMetrics.filterActiveCases(sumAllCases, { allTime: false, nowMs: nowMs, excludeUserIds: await loadArchivedUserIdSet() });
 
     // RSO meta (null for the unassigned bucket; 404 if a real id isn't on the roster)
     var rsoMeta = null;
@@ -86707,9 +86850,12 @@ Return ONLY valid JSON with no markdown formatting:
     var dDAY_MS = 86400000;
     var dPeriod = url.searchParams.get('period') || 'current';
     var dTodayStr = new Date(dNow).toISOString().slice(0, 10);
-    // Same active-case definition as the dashboard (#34/#52)
+    // Same active-case definition as the dashboard (#34/#52) — which already
+    // drops deleted (archived) accounts, so the drilldowns must too or a list
+    // runs longer than the tile that opened it.
+    var dArchivedIds = await loadArchivedUserIdSet();
     function dFilterCases(arr) {
-      return ceoMetrics.filterActiveCases(arr, { allTime: dPeriod === 'all', nowMs: dNow });
+      return ceoMetrics.filterActiveCases(arr, { allTime: dPeriod === 'all', nowMs: dNow, excludeUserIds: dArchivedIds });
     }
 
     if (section === 'pipeline') {
@@ -86814,7 +86960,7 @@ Return ONLY valid JSON with no markdown formatting:
       var aCasesRes = await supabaseDbRequest('registration_cases', 'select=*&stage=neq.complete&status=neq.withdrawn&order=last_gp_activity_at.asc.nullsfirst');
       // F10 (audit 2026-07-20): honor period=all like the tile does — the
       // dashboard computes gp_activity over filterActiveCases(allTime: period==='all').
-      var aActiveAll = ceoMetrics.filterActiveCases((aCasesRes.ok && Array.isArray(aCasesRes.data)) ? aCasesRes.data : [], { allTime: dPeriod === 'all', nowMs: dNow });
+      var aActiveAll = ceoMetrics.filterActiveCases((aCasesRes.ok && Array.isArray(aCasesRes.data)) ? aCasesRes.data : [], { allTime: dPeriod === 'all', nowMs: dNow, excludeUserIds: dArchivedIds });
       var aBucketIds = new Set(ceoMetrics.gpActivityCaseIds(aActiveAll, aBucket, dNow));
       var aItems = aActiveAll.filter(function(c) { return aBucketIds.has(c.id); }).map(function(c) {
         return {
@@ -86908,7 +87054,7 @@ Return ONLY valid JSON with no markdown formatting:
       // computeKpis.placed scopes secured users to the active population, NOT the
       // period window — but the active population itself honors period=all
       // (F10, audit 2026-07-20), same as the dashboard's filterActiveCases call.
-      var pdActiveCases = ceoMetrics.filterActiveCases((pdCasesRes.ok && Array.isArray(pdCasesRes.data)) ? pdCasesRes.data : [], { allTime: dPeriod === 'all', nowMs: dNow });
+      var pdActiveCases = ceoMetrics.filterActiveCases((pdCasesRes.ok && Array.isArray(pdCasesRes.data)) ? pdCasesRes.data : [], { allTime: dPeriod === 'all', nowMs: dNow, excludeUserIds: dArchivedIds });
       var pdActiveUserIds = ceoMetrics.activeUserIdSet(pdActiveCases);
       var pdAppsRes = await supabaseDbRequest('gp_applications', 'select=*');
       var pdAllApps = (pdAppsRes.ok && Array.isArray(pdAppsRes.data)) ? pdAppsRes.data : [];

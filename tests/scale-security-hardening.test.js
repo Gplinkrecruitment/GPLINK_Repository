@@ -133,8 +133,10 @@ describe('payload size — queries that grew with doctor count', () => {
   });
 
   it('the CEO RSO tab selects only the columns its metrics read', () => {
+    // user_id joined the list 2026-11-29: filterActiveCases' excludeUserIds
+    // drops deleted (archived) accounts by it (tests/admin-account-delete.test.js).
     expect(serverSrc).toContain(
-      "supabaseDbRequest('registration_cases', 'select=id,assigned_rso,status,last_gp_activity_at,updated_at,created_at&order=updated_at.desc')"
+      "supabaseDbRequest('registration_cases', 'select=id,user_id,assigned_rso,status,last_gp_activity_at,updated_at,created_at&order=updated_at.desc')"
     );
   });
 
