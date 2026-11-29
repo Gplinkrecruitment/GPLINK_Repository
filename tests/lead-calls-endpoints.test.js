@@ -362,6 +362,29 @@ describe('POST /api/retell/tools/*', () => {
     expect(bad.raw).toContain('Unknown outcome');
   });
 
+  it('mark-outcome training_too_early rings a month before the finish date, past the 14-day cap', async () => {
+    const fin = new Date(Date.now() + 300 * 86400000);
+    const finishes = fin.toISOString().slice(0, 7);
+    const r = await signed('/api/retell/tools/mark-outcome', {
+      name: 'mark_outcome', call, args: { outcome: 'training_too_early', finishes, callback_hours: 336, note: 'TRAINEE: finishes soon-ish' }
+    });
+    expect(r.raw).toBe('Noted.');
+    const ai = leadRow('lead-1').metadata.consult.ai_call;
+    expect(ai.tool_outcome).toBe('training_too_early');
+    expect(ai.training_finishes).toBe(finishes);
+    const days = (Date.parse(ai.callback_at) - Date.now()) / 86400000;
+    expect(days).toBeGreaterThan(200);
+    expect(days).toBeLessThan(300);
+    // No readable date: an ordinary 14-day call-back, never lost.
+    const r2 = await signed('/api/retell/tools/mark-outcome', {
+      name: 'mark_outcome', call, args: { outcome: 'training_too_early', finishes: 'later on', callback_hours: 336 }
+    });
+    expect(r2.raw).toBe('Noted.');
+    const ai2 = leadRow('lead-1').metadata.consult.ai_call;
+    expect(ai2.tool_outcome).toBe('callback_requested');
+    expect(Math.round((Date.parse(ai2.callback_at) - Date.now()) / 3600000)).toBe(336);
+  });
+
   it('tells Hazel when no lead matches', async () => {
     const r = await signed('/api/retell/tools/check-availability', {
       name: 'check_availability', call: { call_id: 'call_x', to_number: '+447000000000', metadata: {} }, args: {}

@@ -606,7 +606,7 @@
 
   function callHtml(c, i) {
     var outcome = c.outcome_label || (c.status ? 'In progress' : 'Unknown');
-    var mod = c.outcome === 'booked' ? 'green' : (c.outcome === 'link_sent' || c.outcome === 'callback_requested') ? 'blue'
+    var mod = c.outcome === 'booked' ? 'green' : (c.outcome === 'link_sent' || c.outcome === 'callback_requested' || c.outcome === 'training_too_early') ? 'blue'
       : (/^(not_interested|not_a_gp|wrong_number|do_not_call)$/.test(c.outcome)) ? 'red'
       : (/^(voicemail|no_answer|failed)$/.test(c.outcome)) ? 'muted' : 'amber';
     var facts = [];

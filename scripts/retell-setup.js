@@ -37,7 +37,7 @@ const AUDIO_MIME = {
   '.aac': 'audio/aac', '.ogg': 'audio/ogg', '.flac': 'audio/flac'
 };
 const VOICE_PROVIDERS = ['elevenlabs', 'cartesia', 'minimax', 'fish_audio', 'platform', 'inworld'];
-const OUTCOME_CHOICES = ['callback_requested', 'not_interested', 'not_a_gp', 'wrong_number', 'already_booked'];
+const OUTCOME_CHOICES = ['callback_requested', 'training_too_early', 'not_interested', 'not_a_gp', 'wrong_number', 'already_booked'];
 
 // ── Pure helpers (exported) ─────────────────────────────────────────────────
 
@@ -153,11 +153,12 @@ function buildTools(appBaseUrl, transferNumber) {
       "I'll send that over to you now.",
       {}, []),
     customTool(base, 'mark_outcome', 'mark-outcome',
-      'Record how the call went when it did not end in a booking. Call once, just before ending. Outcomes: callback_requested (they asked to be rung back, or a trainee finishing more than two months away; pass callback_hours if they said when); not_interested (the doctor who enquired does not want to go ahead); not_a_gp (the person who enquired turns out not to be a GP, AND confirms they did enquire); wrong_number (the person on the line is not the doctor you asked for, does not know what this is about, or says they never enquired; use this even if they also say they are not a doctor); already_booked (they already have a call booked).',
+      "Record a call that didn't end in a booking; call once, just before ending. callback_requested: they asked to be rung back (pass callback_hours if they said when). training_too_early: a trainee finishing more than two months away; pass finishes as YYYY-MM, and callback_hours 336 in case the date is unclear. not_interested: the doctor declined. not_a_gp: they enquired but aren't a GP. wrong_number: only when whoever answered says the doctor can't be reached on this number or nobody there enquired; never for a call-screening service, automated assistant, receptionist or family member, a doctor who forgot the form, or anyone who said they are the doctor. already_booked: they already have a call booked.",
       null,
       {
         outcome: { type: 'string', enum: OUTCOME_CHOICES, description: 'How the call ended.' },
         callback_hours: { type: 'number', description: 'Hours from now the doctor asked to be rung back, if they said when.' },
+        finishes: { type: 'string', description: "training_too_early only: the month they finish GP training, as YYYY-MM." },
         note: { type: 'string', description: 'One sentence of context for the team.' }
       }, ['outcome']),
     {

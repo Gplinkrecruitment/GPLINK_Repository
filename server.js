@@ -34913,7 +34913,7 @@ async function handleRetellWebhook(req, res) {
 const LEAD_CALL_TOOL_NAMES = ['check-availability', 'book-consult', 'send-booking-link', 'mark-outcome'];
 const LEAD_CALL_NO_LEAD_TEXT = 'Lead record not found; continue the call and offer to send the booking link by email.';
 const LEAD_CALL_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const LEAD_CALL_TOOL_OUTCOMES = ['callback_requested', 'not_interested', 'not_a_gp', 'wrong_number', 'already_booked'];
+const LEAD_CALL_TOOL_OUTCOMES = ['callback_requested', 'training_too_early', 'not_interested', 'not_a_gp', 'wrong_number', 'already_booked'];
 
 // Shared front half of every tool call: body, signature, payload, lead.
 // Responds itself (and returns null) when the request cannot proceed.
@@ -35280,7 +35280,7 @@ async function leadCallsTextAfterMissedCall(row) {
   return { ok: true, kind: kind };
 }
 
-// mark-outcome { outcome, callback_hours?, note? } → stamped on the call now
+// mark-outcome { outcome, callback_hours?, finishes?, note? } → stamped on the call now
 // so the webhook's outcome (and the next cron decision) honour it even if the
 // transcript model reads the conversation differently.
 async function leadCallToolMarkOutcome(ctx) {
@@ -35290,7 +35290,23 @@ async function leadCallToolMarkOutcome(ctx) {
   const aiPatch = { tool_outcome: outcome };
   if (note) aiPatch.note = note;
   const consultPatch = {};
-  if (outcome === 'callback_requested') {
+  // A trainee too far out: ring a month before the finish date they gave
+  // (`finishes`, e.g. "2027-08"), however far off — past the 14-day cap on an
+  // ordinary call-back. An unreadable or near date falls back to a normal
+  // call-back so the lead is never lost.
+  let trainingAt = '';
+  if (outcome === 'training_too_early') {
+    trainingAt = leadCalls.trainingCallbackAt(ctx.args.finishes, Date.now());
+    const finishes = String(ctx.args.finishes || '').trim().slice(0, 40);
+    if (finishes) aiPatch.training_finishes = finishes;
+    if (trainingAt) {
+      aiPatch.callback_at = trainingAt;
+      aiPatch.callback_note = note || ('TRAINEE: finishes ' + finishes);
+    } else {
+      aiPatch.tool_outcome = 'callback_requested';
+    }
+  }
+  if (outcome === 'callback_requested' || (outcome === 'training_too_early' && !trainingAt)) {
     const hrs = Number(ctx.args.callback_hours);
     const h = Number.isFinite(hrs) && hrs > 0 ? Math.min(hrs, 24 * 14) : 24;
     aiPatch.callback_at = new Date(Date.now() + h * 3600000).toISOString();

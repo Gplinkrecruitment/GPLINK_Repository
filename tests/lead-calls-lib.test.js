@@ -1,6 +1,7 @@
 // Pure-logic tests for lib/lead-calls.js — the outbound AI call rules.
 import { describe, it, expect } from 'vitest';
 import crypto from 'crypto';
+import * as leadCallsLib from '../lib/lead-calls.js';
 import {
   parseLeadCallConfig, normalizeE164, countryFromDialCode, fromNumberForCountry,
   isWithinCallWindow, leadCallDecision, buildLeadCallVariables,
@@ -530,3 +531,41 @@ describe('pickSlots holds weekday afternoons back', () => {
     expect(parseLeadCallConfig({ LEAD_CALLS_AVOID_WEEKDAY_AFTERNOONS: ' FALSE ' }).avoidWeekdayAfternoons).toBe(false);
   });
 });
+
+describe('trainees too far out and doubtful wrong numbers', () => {
+  const lib = leadCallsLib;
+  const NOW = Date.parse('2026-11-29T12:00:00Z');
+  it('rings a trainee a month before the finish date they gave', () => {
+    expect(lib.trainingCallbackAt('2027-08', NOW)).toBe('2027-07-02T12:00:00.000Z');
+    expect(lib.trainingCallbackAt('August 2027', NOW)).toBe('2027-07-02T12:00:00.000Z');
+    expect(lib.trainingCallbackAt('2027-08-15', NOW)).toBe('2027-07-16T12:00:00.000Z');
+    expect(lib.trainingCallbackAt('next year', NOW)).toBe('');
+    expect(lib.trainingCallbackAt('2026-12', NOW)).toBe('');
+    expect(lib.trainingCallbackAt('2031-01', NOW)).toBe('');
+  });
+  it('honours the trainee call-back past the attempt cap and the 3-day age guard, and says so on the Leads tab', () => {
+    const cbAt = '2027-07-02T12:00:00.000Z';
+    const row = lead({ created_at: new Date(Date.parse(cbAt) - 250 * 86400000).toISOString(), consult: {
+      ai_call: { call_id: 'c1', outcome: 'training_too_early', callback_at: cbAt, callback_note: 'TRAINEE: finishes Aug 2027', started_at: '2026-11-01T10:00:00Z', completed_at: '2026-11-01T10:05:00Z' },
+      ai_calls: [{ attempt: 1, outcome: 'no_answer' }, { attempt: 2, outcome: 'training_too_early' }] } });
+    expect(leadCallDecision({ row, nowMs: Date.parse(cbAt) - 86400000, cfg: CFG, ignoreHours: true }).reason).toBe('callback_later');
+    expect(leadCallPlan({ row, nowMs: Date.parse(cbAt) - 86400000, cfg: CFG })).toMatchObject({ state: 'scheduled', label: 'Trainee — rings a month before they finish', due_at: cbAt });
+    expect(leadCallDecision({ row, nowMs: Date.parse(cbAt) + 3600000, cfg: CFG, ignoreHours: true }).action).toBe('call');
+    expect(OUTCOMES.training_too_early.terminal).toBe(false);
+  });
+  it('a wrong number the transcript argues against is kept as unclear, so the lead still gets its retry', () => {
+    const consult = { ai_call: { call_id: 'w1', attempt: 1, started_at: '2026-11-23T10:00:00Z', tool_outcome: 'wrong_number' } };
+    const confirmed = { call_id: 'w1', disconnection_reason: 'agent_hangup', transcript: 'Agent: Hi, is this Doctor Mo?\nUser: Yes, speaking.\nAgent: Sorry, wrong number.' };
+    const n1 = applyCallEventToConsult(consult, 'call_analyzed', confirmed, '2026-11-23T10:05:00Z');
+    expect(n1.ai_call.outcome).toBe('unclear');
+    expect(n1.ai_call.wrong_number_doubted).toBe('confirmed_identity');
+    expect(n1.ai_call.tool_outcome).toBeUndefined();
+    const screened = { call_id: 'w1', transcript: 'Agent: Hi, is this Doctor Nanda?\nUser: Hi, the person you are calling is using a screening service. Please say your name and the reason for your call.' };
+    expect(lib.wrongNumberDoubt(screened)).toBe('call_screening');
+    const real = { call_id: 'w1', transcript: 'Agent: Hi, is this Doctor Sonia?\nUser: No, you have the wrong number, no doctor here.' };
+    const n3 = applyCallEventToConsult(consult, 'call_analyzed', real, '2026-11-23T10:05:00Z');
+    expect(n3.ai_call.outcome).toBe('wrong_number');
+    expect(lib.wrongNumberDoubt(real)).toBe('');
+  });
+});
+

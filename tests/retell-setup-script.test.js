@@ -46,7 +46,7 @@ describe('buildTools', () => {
     expect(Object.keys(by.book_consult.parameters.properties)).toEqual(['slot_id', 'email']);
     expect(by.send_booking_link.parameters.properties).toEqual({});
     expect(by.mark_outcome.parameters.required).toEqual(['outcome']);
-    expect(by.mark_outcome.parameters.properties.outcome.enum).toEqual(['callback_requested', 'not_interested', 'not_a_gp', 'wrong_number', 'already_booked']);
+    expect(by.mark_outcome.parameters.properties.outcome.enum).toEqual(['callback_requested', 'training_too_early', 'not_interested', 'not_a_gp', 'wrong_number', 'already_booked']);
     expect(by.mark_outcome.parameters.properties.callback_hours.type).toBe('number');
   });
 
