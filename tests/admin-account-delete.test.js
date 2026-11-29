@@ -199,6 +199,43 @@ describe('CEO dashboard: Delete account on the GP file (source)', () => {
   });
 });
 
+describe('Candidate profile (Candidates tab): Delete account (source)', () => {
+  // Owner screenshot 2026-11-29 ("where is the button"): the profile the owner
+  // opens is the ATS candidate profile, not the RSO GP file — it needs the
+  // button too, next to "Open RSO file".
+  const candJs = fs.readFileSync(path.join(ROOT, 'js/ceo-ats-candidates.js'), 'utf8');
+
+  it('the profile header has Delete account (CEO only), or Reinstate once deleted', () => {
+    const head = candJs.slice(candJs.indexOf('id="ats-cand-rsofile"'), candJs.indexOf('id="ats-cand-rsofile"') + 900);
+    expect(head).toContain('id="ats-cand-delete">Delete account</button>');
+    expect(head).toContain('id="ats-cand-reinstate">Reinstate account</button>');
+    // Inside the consultant guard: consultants (ATS-only) never see it.
+    const guard = candJs.lastIndexOf('(ATS.isConsultant && ATS.isConsultant() ? \'\' :', candJs.indexOf('id="ats-cand-delete"'));
+    expect(guard).toBeGreaterThan(-1);
+    expect(candJs.indexOf('id="ats-cand-delete"') - guard).toBeLessThan(1200);
+  });
+
+  it('typed DELETE posts to the delete route, then returns to the list', () => {
+    expect(candJs).toContain("ATS.api('/api/admin/accounts/delete', { method: 'POST', body: { userId: c.user_id, confirm: 'DELETE' } })");
+    expect(candJs).toContain("return String((input && input.value) || '').trim().toUpperCase() === 'DELETE';");
+    expect(candJs).toContain("window.__gpSwr.invalidate('/api/ceo/candidates')");
+    expect(candJs).toContain("ATS.api('/api/admin/accounts/reinstate', { method: 'POST', body: { userId: c.user_id } })");
+  });
+
+  it('a deleted account reads "Deleted", not "Active"', () => {
+    expect(candJs).toContain("if (s === 'archived') return '<span class=\"ats-pill red\">Deleted</span>';");
+    // …which needs the server to report it from user_profiles (archiving
+    // never touches user_state, which this field used to read alone).
+    expect(serverJs).toContain("account_status: prof.account_status === 'archived' ? 'archived' : (state.account_status || 'active'),");
+    expect(serverJs).toContain('archived_at: facts.archived_at || null, purge_after: facts.purge_after || null, deleted_by_admin: !!facts.deleted_by_admin,');
+  });
+
+  it('the dashboard loads the new candidates script (cache-buster bumped)', () => {
+    expect(ceoHtml).toContain('<script src="/js/ceo-ats-candidates.js?v=20261129a"></script>');
+    expect(ceoHtml).not.toContain('ceo-ats-candidates.js?v=20261127a');
+  });
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // RUNTIME: boot the server against a local JSON db and drive the new route.
 // ─────────────────────────────────────────────────────────────────────────────

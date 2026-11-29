@@ -49690,7 +49690,12 @@ async function atsProdCandidateFacts(regCase) {
     phone: prof.phone || prof.phone_number || regCase.gp_phone || '',
     country: prof.registration_country || prof.qualification_country || ob.country || '',
     reg: prof.registration_number || prof.gmc_number || '',
-    account_status: state.account_status || 'active',
+    // A deleted (archived) account is recorded on user_profiles, never in
+    // user_state — so it wins here, or a deleted GP would still read "Active".
+    account_status: prof.account_status === 'archived' ? 'archived' : (state.account_status || 'active'),
+    archived_at: prof.archived_at || null,
+    purge_after: prof.purge_after || null,
+    deleted_by_admin: prof.archived_reason === ADMIN_DELETED_REASON,
     joined: prof.created_at || '',
     rso: regCase.assigned_rso || regCase.assigned_va || '',
     zoho: prof.zoho_candidate_id || '',
@@ -92513,6 +92518,7 @@ Return ONLY valid JSON with no markdown formatting:
       candidate: {
         case_id: facts.case_id, user_id: facts.user_id, name: facts.name, email: facts.email, phone: facts.phone,
         country: facts.country, reg: facts.reg, account_status: facts.account_status, joined: facts.joined, rso: facts.rso, zoho: facts.zoho,
+        archived_at: facts.archived_at || null, purge_after: facts.purge_after || null, deleted_by_admin: !!facts.deleted_by_admin,
         intent: { score: displayIntentScore, band: intent.bandLabel, signals: intent.signals },
         reg_stage: facts.regStage, reg_stage_label: atsRailLabel(facts.regStage), blocked: facts.blockedDays > 0, blocked_days: facts.blockedDays,
         rail: rail, onboarding: facts.ob, docs: facts.docs, comms: facts.comms, calls: facts.calls, apps: facts.apps, ai_handover: facts.aiHandover,

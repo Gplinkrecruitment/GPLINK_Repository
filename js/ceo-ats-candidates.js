@@ -149,6 +149,7 @@
       '</div><div class="m-lbl">' + lbl + '</div></div>';
   }
   function statusPill(s) {
+    if (s === 'archived') return '<span class="ats-pill red">Deleted</span>';
     return s === 'under_review'
       ? '<span class="ats-pill amber">Under review</span>'
       : '<span class="ats-pill green">Active</span>';
@@ -899,8 +900,11 @@
   function detailHtml(c) {
     var ob = c.onboarding || {};
     var specialty = ob.specialty || '—';
+    var accountDeleted = c.account_status === 'archived';
     var subHtml = ATS.countryLabel(c.country) + ' · ' + ATS.esc(specialty) + ' · joined ' + ATS.esc(c.joined || '—') +
-      (c.account_status === 'under_review' ? ' · <span class="ats-pill amber">Under review</span>' : '');
+      (c.account_status === 'under_review' ? ' · <span class="ats-pill amber">Under review</span>' : '') +
+      (accountDeleted ? ' · <span class="ats-pill red">Account deleted' +
+        (c.purge_after ? ' — erased ' + ATS.esc(fmtAccountDate(c.purge_after)) : '') + '</span>' : '');
 
     return '' +
       '<div class="ats-board-head"><button class="ats-back-btn" id="ats-cand-back">‹ All candidates</button></div>' +
@@ -915,7 +919,12 @@
         '<div style="display:flex;gap:9px">' +
           (ATS.isConsultant && ATS.isConsultant() ? '' :
             '<button class="ats-btn ats-btn-ghost ats-btn-sm" id="ats-cand-rsofile">Open RSO file</button>' +
-            '<button class="ats-btn ats-btn-primary ats-btn-sm" id="ats-cand-schedule">＋ Schedule call</button>') +
+            '<button class="ats-btn ats-btn-primary ats-btn-sm" id="ats-cand-schedule">＋ Schedule call</button>' +
+            // Owner 2026-11-29: delete the GP's account from their profile.
+            // CEO only (the route is super-admin) — consultants never see it.
+            (accountDeleted
+              ? '<button class="ats-btn ats-btn-ghost ats-btn-sm" id="ats-cand-reinstate">Reinstate account</button>'
+              : '<button class="ats-btn ats-btn-danger ats-btn-sm" id="ats-cand-delete">Delete account</button>')) +
         '</div>' +
       '</div>' +
       // Owner 2026-10-01: what is waiting on the CEO for THIS doctor, at the
@@ -2885,6 +2894,10 @@
     });
     var sched = host.querySelector('#ats-cand-schedule');
     if (sched) sched.addEventListener('click', function () { openScheduleModal(c); });
+    var delAcct = host.querySelector('#ats-cand-delete');
+    if (delAcct) delAcct.addEventListener('click', function () { openDeleteAccountModal(c); });
+    var reinstAcct = host.querySelector('#ats-cand-reinstate');
+    if (reinstAcct) reinstAcct.addEventListener('click', function () { openReinstateAccountModal(c); });
     // delegated click: comms-scan + add-to-job + offer buttons (all may be re-rendered).
     //
     // `host` is the ONE persistent panel element. Every render — and every
@@ -3095,6 +3108,127 @@
         if (res && res.message) ATS.toast(res.message);
         else if (res && res.ok) ATS.toast('Booking link sent.');
         else ATS.toast((res && (res.error || res.message)) || 'Could not schedule the call.');
+      });
+    });
+  }
+
+  /* =====================================================================
+   *  DELETE / REINSTATE THE GP'S ACCOUNT  (owner 2026-11-29: "let me delete
+   *  gp accounts from the app directly from their profile on the dashboard")
+   *  POST /api/admin/accounts/delete — the same 90-day soft delete as the
+   *  GP's own Account-page button, except the GP cannot undo it by signing in.
+   *  A deleted GP leaves the Candidates list, so after a delete we go back to
+   *  it; RSOs → Deleted accounts (and this profile, via a deep link) reinstate.
+   * ===================================================================== */
+  function fmtAccountDate(iso) {
+    var d = new Date(iso);
+    if (!iso || isNaN(d.getTime())) return '';
+    return d.toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' });
+  }
+
+  function deleteAccountModalHtml(c) {
+    var name = c.name || 'this GP';
+    return '<div class="ats-modal-wrap open" id="ats-delacct-wrap">' +
+      '<div class="ats-modal">' +
+        '<div class="ats-modal-head"><h3>Delete ' + ATS.esc(name) + '&rsquo;s account?</h3><button class="ats-drawer-close" id="ats-delacct-close">×</button></div>' +
+        '<div class="ats-modal-body">' +
+          '<p class="ats-danger-note"><b>Kept for 90 days, then permanently erased.</b> You can reinstate it until then from <b>RSOs &rarr; Deleted accounts</b>.</p>' +
+          '<ul class="ats-impact-list">' +
+            '<li>They are signed out on every device straight away, and cannot sign back in.</li>' +
+            '<li>Their profile leaves the Candidates list, the matching board and the pipeline.</li>' +
+            '<li>If they hold an active placement, the account is kept rather than erased.</li>' +
+          '</ul>' +
+          '<label class="ats-label-plain" for="ats-delacct-confirm">Type <b>DELETE</b> to confirm</label>' +
+          '<input type="text" id="ats-delacct-confirm" class="ats-modal-input" autocomplete="off" placeholder="DELETE" />' +
+          '<div id="ats-delacct-err" style="display:none;background:rgba(220,60,60,0.12);border:1px solid var(--ats-red);color:var(--ats-red);border-radius:8px;padding:9px 11px;font-size:12.5px;margin-top:10px"></div>' +
+        '</div>' +
+        '<div class="ats-modal-foot">' +
+          '<button class="ats-btn ats-btn-ghost" id="ats-delacct-cancel">Cancel</button>' +
+          '<button class="ats-btn ats-btn-danger" id="ats-delacct-go" disabled>Delete account</button>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function openDeleteAccountModal(c) {
+    if (!c || !c.user_id) { ATS.toast('This candidate has no account to delete.'); return; }
+    ATS.setOverlay(deleteAccountModalHtml(c));
+    var root = document.getElementById('atsOverlayRoot');
+    if (!root) return;
+    function close() { ATS.setOverlay(''); }
+    var input = root.querySelector('#ats-delacct-confirm');
+    var go = root.querySelector('#ats-delacct-go');
+    var err = root.querySelector('#ats-delacct-err');
+    var wrap = root.querySelector('#ats-delacct-wrap');
+    root.querySelector('#ats-delacct-close').addEventListener('click', close);
+    root.querySelector('#ats-delacct-cancel').addEventListener('click', close);
+    if (wrap) wrap.addEventListener('click', function (e) { if (e.target === wrap) close(); });
+    function typed() { return String((input && input.value) || '').trim().toUpperCase() === 'DELETE'; }
+    if (input) {
+      input.addEventListener('input', function () { go.disabled = !typed(); });
+      input.focus();
+    }
+    go.addEventListener('click', function () {
+      if (!typed()) return;
+      go.disabled = true;
+      go.textContent = 'Deleting…';
+      if (err) err.style.display = 'none';
+      ATS.api('/api/admin/accounts/delete', { method: 'POST', body: { userId: c.user_id, confirm: 'DELETE' } }).then(function (d) {
+        if (!d || !d.ok) {
+          go.disabled = false;
+          go.textContent = 'Delete account';
+          if (err) { err.textContent = (d && d.message) || 'Could not delete the account — please try again.'; err.style.display = 'block'; }
+          return;
+        }
+        close();
+        var msg = d.alreadyDeleted ? (c.name || 'That account') + ' was already deleted'
+          : (c.name || 'Account') + ' deleted' + (d.purgeAfter ? ' — erased for good on ' + fmtAccountDate(d.purgeAfter) + ' unless reinstated' : '');
+        if (d.hasActivePlacement) msg += '. They hold an active placement, so the account is kept rather than erased';
+        ATS.toast(msg);
+        // The deleted GP is gone from the list — drop its cached copy so the
+        // list repaints without them instead of flashing the old row.
+        try { if (window.__gpSwr && window.__gpSwr.invalidate) window.__gpSwr.invalidate('/api/ceo/candidates'); } catch (e) { /* ignore */ }
+        window.loadCandidatesTab();
+      });
+    });
+  }
+
+  function openReinstateAccountModal(c) {
+    if (!c || !c.user_id) return;
+    var name = c.name || 'this GP';
+    ATS.setOverlay(
+      '<div class="ats-modal-wrap open" id="ats-reacct-wrap">' +
+        '<div class="ats-modal">' +
+          '<div class="ats-modal-head"><h3>Reinstate ' + ATS.esc(name) + '&rsquo;s account?</h3><button class="ats-drawer-close" id="ats-reacct-close">×</button></div>' +
+          '<div class="ats-modal-body"><p style="margin:0;line-height:1.5">They can sign in again straight away, and their profile comes back to the lists. Nothing was erased, so everything is as they left it.</p></div>' +
+          '<div class="ats-modal-foot">' +
+            '<button class="ats-btn ats-btn-ghost" id="ats-reacct-cancel">Cancel</button>' +
+            '<button class="ats-btn ats-btn-primary" id="ats-reacct-go">Reinstate account</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>');
+    var root = document.getElementById('atsOverlayRoot');
+    if (!root) return;
+    function close() { ATS.setOverlay(''); }
+    var wrap = root.querySelector('#ats-reacct-wrap');
+    root.querySelector('#ats-reacct-close').addEventListener('click', close);
+    root.querySelector('#ats-reacct-cancel').addEventListener('click', close);
+    if (wrap) wrap.addEventListener('click', function (e) { if (e.target === wrap) close(); });
+    var go = root.querySelector('#ats-reacct-go');
+    go.addEventListener('click', function () {
+      go.disabled = true;
+      go.textContent = 'Reinstating…';
+      ATS.api('/api/admin/accounts/reinstate', { method: 'POST', body: { userId: c.user_id } }).then(function (d) {
+        if (!d || !d.ok) {
+          go.disabled = false;
+          go.textContent = 'Reinstate account';
+          ATS.toast((d && d.message) || 'Could not reinstate the account — please try again.');
+          return;
+        }
+        close();
+        ATS.toast((c.name || 'Account') + ' reinstated — they can sign in again');
+        try { if (window.__gpSwr && window.__gpSwr.invalidate) window.__gpSwr.invalidate('/api/ceo/candidates'); } catch (e) { /* ignore */ }
+        window.atsOpenCandidate(c.case_id, { quiet: true });
       });
     });
   }
