@@ -3365,10 +3365,19 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
     const parked=tasksAll.filter(t=>isParkedWaiting(t));
     const tasks=tasksAll.filter(t=>!isParkedWaiting(t));
     const parkedHtml=renderParkedWaitingStrip(parked,!tasks.length);
+    // AHPRA notice items (review tray + in progress) belong under the "AHPRA Registration" header
+    // with every other AHPRA task, and count in its total. They used to float above all the stage
+    // groups, so the header said "1 task" while three more sat outside it (Dr Akkas, 2026-12-03).
+    const s80Count=s80Pending.length+s80Active.length;
+    const s80StageGroupHtml=function(){
+      if(!s80Html) return '';
+      var cur=(c.stage||'')==='ahpra';
+      return '<div class="stage-group" data-s80-stage-group><div class="stage-group-header"><div class="sg-dot active"></div><div class="sg-label active">AHPRA Registration</div><div class="sg-count">'+s80Count+' task'+(s80Count===1?'':'s')+'</div>'+(cur?'<div class="sg-lock-badge" style="background:#eff6ff;color:var(--blue)">Current stage</div>':'')+'</div>'+s80Html+'</div>';
+    };
     if(!tasks.length){
       const _u0=(S.va.dashboard&&Array.isArray(S.va.dashboard.users))?(S.va.dashboard.users.find(x=>x.case_id===c.id||x.user_id===c.user_id)||{}):{};
       const _email0=_u0.gp_email||c.gp_email||'';
-      return ((s80Html+parkedHtml)||'<div class="empty">No open tasks.</div>')+'<div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;"><button class="btn sm" data-add-task>+ Add Task</button><button class="btn sm" data-log-ahpra-letter="'+esc(c.id)+'" data-gp-email="'+esc(_email0)+'">📨 Log AHPRA letter</button></div>';
+      return ((s80StageGroupHtml()+parkedHtml)||'<div class="empty">No open tasks.</div>')+'<div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;"><button class="btn sm" data-add-task>+ Add Task</button><button class="btn sm" data-log-ahpra-letter="'+esc(c.id)+'" data-gp-email="'+esc(_email0)+'">📨 Log AHPRA letter</button></div>';
     }
 
     const u=(S.va.dashboard&&Array.isArray(S.va.dashboard.users))
@@ -3376,10 +3385,16 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
     const currentStage=c.stage||"";
     const stageGroups=groupTasksByStage(tasks);
 
-    let html=s80Html;
+    let html='';
     let isFirstActiveTask=true;
+    // No other open AHPRA task: the notice items get their own "AHPRA Registration" group, slotted
+    // in stage order (before the first later stage, else last).
+    const ahpraIdx=STAGE_ORDER.indexOf("ahpra");
+    let s80Placed=!s80Html||stageGroups.some(g=>g.stage==="ahpra");
 
     stageGroups.forEach(group=>{
+      if(!s80Placed&&STAGE_ORDER.indexOf(group.stage)>ahpraIdx){ html+=s80StageGroupHtml(); s80Placed=true; }
+      const s80Here=(group.stage==="ahpra"&&s80Html)?s80Count:0;
       const stageLabel=STEPS.find(s=>s.key===group.stage);
       const label=stageLabel?stageLabel.label:group.stage==="onboarding"?"Onboarding":group.stage==="career"?"Career":group.stage==="practice_contact"?"Medical Practice Contact":group.stage==="other"?"Other":"Unknown";
       const stageIdx=STAGE_ORDER.indexOf(group.stage);
@@ -3391,7 +3406,7 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
       html+='<div class="stage-group-header">';
       html+='<div class="sg-dot '+(isFuture?'locked':'active')+'"></div>';
       html+='<div class="sg-label '+(isFuture?'locked':'active')+'">'+esc(label)+'</div>';
-      html+='<div class="sg-count">'+group.tasks.length+' task'+(group.tasks.length===1?'':'s')+'</div>';
+      html+='<div class="sg-count">'+(group.tasks.length+s80Here)+' task'+((group.tasks.length+s80Here)===1?'':'s')+'</div>';
 
       if(isFuture){
         html+='<div class="sg-lock-badge">Upcoming</div>';
@@ -3400,6 +3415,7 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
         html+='<div class="sg-lock-badge" style="background:#eff6ff;color:var(--blue)">Current stage</div>';
       }
       html+='</div>';
+      if(s80Here) html+=s80Html;
       {
         group.tasks.forEach(t=>{
           if(t.task_type==='zoom_call'){
@@ -3562,6 +3578,7 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
       }
       html+='</div>';
     });
+    if(!s80Placed) html+=s80StageGroupHtml();
 
     html+=parkedHtml;
     html+='<div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;"><button class="btn sm" data-add-task>+ Add Task</button><button class="btn sm" data-log-ahpra-letter="'+esc(c.id)+'" data-gp-email="'+esc(u.gp_email||c.gp_email||'')+'">📨 Log AHPRA letter</button></div>';
