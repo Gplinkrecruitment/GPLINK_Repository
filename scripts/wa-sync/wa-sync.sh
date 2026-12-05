@@ -30,6 +30,8 @@ while [ "$E" = "opened_tab" ] || [ "$E" = "not_ready" ] || [ "$E" = "no_chats" ]
   read_tab ""
   E="$(err_of)"
 done
+# A tab that has only just loaded is still filling in messages: read it once more.
+if [ "$TRIES" -gt 0 ] && [ -z "$E" ]; then /bin/sleep 25; read_tab ""; E="$(err_of)"; fi
 
 if ! grep -q '"chats":\[' "$OUT" 2>/dev/null; then
   case "$E" in
