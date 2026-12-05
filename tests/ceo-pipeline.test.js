@@ -618,11 +618,12 @@ function superCookie() {
   const sig = crypto.createHmac('sha512', process.env.AUTH_SECRET).update(payload).digest('hex');
   return 'gp_admin_session=' + encodeURIComponent(payload + '.' + sig);
 }
-function httpReq(method, p, { host, cookie, body } = {}) {
+function httpReq(method, p, { host, cookie, body, auth } = {}) {
   return new Promise((resolve, reject) => {
     const headers = {};
     if (host) headers.Host = host;
     if (cookie) headers.Cookie = cookie;
+    if (auth) headers.Authorization = auth;
     const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), 'utf8');
     if (payload) { headers['Content-Type'] = 'application/json'; headers['Content-Length'] = payload.length; }
     const r = http.request({ host: '127.0.0.1', port, path: p, method, headers }, (res) => {
@@ -824,6 +825,41 @@ describe('POST /api/ceo/pipeline/whatsapp-import (route)', () => {
     expect(db.pipeline_sync_state.filter((s) => s.source === 'whatsapp_export')).toHaveLength(1);
     const board = await call('GET', '/api/ceo/pipeline');
     expect(board.body.freshness.whatsapp_export.label).toBe('WhatsApp export ' + Math.round((Date.now() - Date.parse('2026-11-23T13:46:44.000Z')) / D) + ' days old' + ((Date.now() - Date.parse('2026-11-23T13:46:44.000Z')) > 3 * D ? ' — upload a new one' : ''));
+  });
+});
+
+describe('POST /api/pipeline/whatsapp-sync (the owner\'s Mac, token only)', () => {
+  const TOKEN = 'wa-sync-test-token-0123456789abcdef0123456789';
+  const day = (daysAgo) => new Date(Date.now() - daysAgo * D + 8 * H).toISOString().slice(0, 10) + ' 10:00';
+  const body = () => ({ exportedAt: 'Mon Nov 23 2026 21:46:44 GMT+0800 (Central Indonesia Time)', source: 'mac-sync',
+    chats: [{ chat: 'Dr Sync Only', id: '777@lid', isGroup: false, messageCount: 1, messages: [{ time: day(1), from: 'Dr Sync Only', type: 'chat', text: 'Sent my CV' }] }] });
+  const post = (auth, b) => httpReq('POST', '/api/pipeline/whatsapp-sync', { host: SUPER_HOST, body: b === undefined ? body() : b, auth });
+
+  it('is closed when no token is configured, and to a wrong, short or missing token', async () => {
+    delete process.env.PIPELINE_WA_SYNC_TOKEN;
+    expect((await post('Bearer ' + TOKEN)).status).toBe(401);
+    expect((await post('Bearer ')).status).toBe(401);
+    process.env.PIPELINE_WA_SYNC_TOKEN = 'short';
+    expect((await post('Bearer short')).status).toBe(401);
+    process.env.PIPELINE_WA_SYNC_TOKEN = TOKEN;
+    expect((await post(undefined)).status).toBe(401);
+    expect((await post('Bearer ' + TOKEN + 'x')).status).toBe(401);
+    // A signed-in CEO cookie is not a token.
+    expect((await httpReq('POST', '/api/pipeline/whatsapp-sync', { host: SUPER_HOST, cookie: superCookie(), body: body() })).status).toBe(401);
+    expect(db.pipeline_people.some((r) => r.source_ref === '777@lid')).toBe(false);
+  });
+
+  it('with the token, does exactly what the upload button does', async () => {
+    process.env.PIPELINE_WA_SYNC_TOKEN = TOKEN;
+    expect((await post('Bearer ' + TOKEN, { hello: 1 })).status).toBe(400);
+    const res = await post('Bearer ' + TOKEN);
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, created: 1, updated: 0 });
+    const made = db.pipeline_people.find((r) => r.source_ref === '777@lid');
+    expect(made).toMatchObject({ name: 'Dr Sync Only', stage: 'warm', source: 'whatsapp_personal', last_message_from: 'them' });
+    expect(made.metadata.wa_recent[0].text).toBe('Sent my CV');
+    expect(db.pipeline_sync_state.find((s) => s.source === 'whatsapp_export').detail.by).toBe('mac-sync');
+    delete process.env.PIPELINE_WA_SYNC_TOKEN;
   });
 });
 

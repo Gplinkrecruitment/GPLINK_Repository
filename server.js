@@ -11919,6 +11919,40 @@ async function runCeoPipelineLiveRefresh(opts) {
   });
 }
 
+// One WhatsApp Web export applied to the board. Shared by the board's upload
+// button (/api/ceo/pipeline/whatsapp-import) and the owner's Mac, which posts
+// the same shape twice a day (/api/pipeline/whatsapp-sync). Returns
+// { status, json }.
+async function applyCeoWhatsappExport(body, by) {
+  if (!body || !Array.isArray(body.chats)) return { status: 400, json: { ok: false, message: 'That file is not a WhatsApp export (no chats list).' } };
+  var wiLib = require('./lib/whatsapp-export-import.js');
+  var wiExisting = await supabaseDbRequest('pipeline_people', 'select=id,source_ref,phone,last_message_at,last_message_from,last_message_snippet,metadata&source=eq.whatsapp_personal&limit=10000');
+  if (!wiExisting || !wiExisting.ok) return { status: 500, json: { ok: false, message: 'Could not read the pipeline (is the pipeline migration applied?).' } };
+  var wiPlan = wiLib.planWhatsappImport(body, Array.isArray(wiExisting.data) ? wiExisting.data : [], Date.now());
+  var wiCreated = 0, wiUpdated = 0, wiFailed = 0;
+  for (var wiC = 0; wiC < wiPlan.creates.length; wiC += 100) {
+    var wiChunk = wiPlan.creates.slice(wiC, wiC + 100);
+    var wiIns = await supabaseDbRequest('pipeline_people', '', { method: 'POST', body: wiChunk });
+    if (wiIns && wiIns.ok) wiCreated += wiChunk.length; else wiFailed += wiChunk.length;
+  }
+  for (var wiU = 0; wiU < wiPlan.updates.length; wiU += 10) {
+    var wiRes = await Promise.all(wiPlan.updates.slice(wiU, wiU + 10).map(function (u) {
+      return supabaseDbRequest('pipeline_people', 'id=eq.' + encodeURIComponent(u.id), { method: 'PATCH', body: Object.assign({ updated_at: new Date().toISOString() }, u.patch), headers: { Prefer: 'return=representation' } });
+    }));
+    wiRes.forEach(function (r) { if (r && r.ok) wiUpdated++; else wiFailed++; });
+  }
+  var wiAt = new Date().toISOString();
+  var wiDetail = { exportedAt: String(body.exportedAt || '').slice(0, 120), exportedAtIso: wiPlan.exportedAtIso, offsetMinutes: wiPlan.offsetMinutes, chatCount: body.chats.length, created: wiCreated, updated: wiUpdated, skipped: wiPlan.skipped, unchanged: wiPlan.unchanged, failed: wiFailed, by: String(by || '').slice(0, 200) };
+  var wiSync = Object.assign({ last_run_at: wiAt, updated_at: wiAt }, wiFailed ? { last_error: wiFailed + ' rows failed to save', detail: wiDetail } : { last_ok_at: wiAt, last_error: null, detail: wiDetail });
+  var wiSp = await supabaseDbRequest('pipeline_sync_state', 'source=eq.whatsapp_export', { method: 'PATCH', body: wiSync, headers: { Prefer: 'return=representation' } });
+  if (!(wiSp && wiSp.ok && Array.isArray(wiSp.data) && wiSp.data.length)) await supabaseDbRequest('pipeline_sync_state', '', { method: 'POST', body: [Object.assign({ source: 'whatsapp_export' }, wiSync)] });
+  return { status: wiFailed ? 500 : 200, json: {
+    ok: !wiFailed, created: wiCreated, updated: wiUpdated, skipped: wiPlan.skipped, unchanged: wiPlan.unchanged, failed: wiFailed, skipped_by: wiPlan.skippedBy,
+    exported_at: wiPlan.exportedAtIso, offset_minutes: wiPlan.offsetMinutes,
+    message: (wiFailed ? wiFailed + ' rows could not be saved.' : 'Imported: ' + wiCreated + ' new, ' + wiUpdated + ' updated, ' + wiPlan.skipped + ' skipped.') + (wiPlan.offsetMinutes === null ? ' No time zone in the export header, so times were read as UTC.' : '')
+  } };
+}
+
 const CRON_SCHEDULES = {
   // Every 15 min. This is the safety net behind the realtime Gmail watch, so its job is
   // to close the gap when a Pub/Sub push is missed. It used to be hourly here with a
@@ -86230,28 +86264,8 @@ Return ONLY valid JSON with no markdown formatting:
     if (pathname === '/api/ceo/pipeline/whatsapp-import') {
       var wiBody = await plReadBody();
       if (!wiBody) return;
-      if (!Array.isArray(wiBody.chats)) { sendJson(res, 400, { ok: false, message: 'That file is not a WhatsApp export (no chats list).' }); return; }
-      var wiLib = require('./lib/whatsapp-export-import.js');
-      var wiExisting = await supabaseDbRequest('pipeline_people', 'select=id,source_ref,phone,last_message_at,last_message_from,last_message_snippet,metadata&source=eq.whatsapp_personal&limit=10000');
-      if (!wiExisting || !wiExisting.ok) { sendJson(res, 500, { ok: false, message: 'Could not read the pipeline (is the pipeline migration applied?).' }); return; }
-      var wiPlan = wiLib.planWhatsappImport(wiBody, Array.isArray(wiExisting.data) ? wiExisting.data : [], Date.now());
-      var wiCreated = 0, wiUpdated = 0, wiFailed = 0;
-      for (var wiC = 0; wiC < wiPlan.creates.length; wiC += 100) {
-        var wiChunk = wiPlan.creates.slice(wiC, wiC + 100);
-        var wiIns = await supabaseDbRequest('pipeline_people', '', { method: 'POST', body: wiChunk });
-        if (wiIns && wiIns.ok) wiCreated += wiChunk.length; else wiFailed += wiChunk.length;
-      }
-      for (var wiU = 0; wiU < wiPlan.updates.length; wiU += 10) {
-        var wiRes = await Promise.all(wiPlan.updates.slice(wiU, wiU + 10).map(function (u) { return plPatchPerson(u.id, u.patch); }));
-        wiRes.forEach(function (r) { if (r && r.ok) wiUpdated++; else wiFailed++; });
-      }
-      var wiDetail = { exportedAt: String(wiBody.exportedAt || '').slice(0, 120), exportedAtIso: wiPlan.exportedAtIso, offsetMinutes: wiPlan.offsetMinutes, chatCount: wiBody.chats.length, created: wiCreated, updated: wiUpdated, skipped: wiPlan.skipped, unchanged: wiPlan.unchanged, failed: wiFailed, by: plBy };
-      await plSetSync('whatsapp_export', wiFailed ? { last_error: wiFailed + ' rows failed to save', detail: wiDetail } : { last_ok_at: new Date().toISOString(), last_error: null, detail: wiDetail });
-      sendJson(res, wiFailed ? 500 : 200, {
-        ok: !wiFailed, created: wiCreated, updated: wiUpdated, skipped: wiPlan.skipped, unchanged: wiPlan.unchanged, failed: wiFailed, skipped_by: wiPlan.skippedBy,
-        exported_at: wiPlan.exportedAtIso, offset_minutes: wiPlan.offsetMinutes,
-        message: (wiFailed ? wiFailed + ' rows could not be saved.' : 'Imported: ' + wiCreated + ' new, ' + wiUpdated + ' updated, ' + wiPlan.skipped + ' skipped.') + (wiPlan.offsetMinutes === null ? ' No time zone in the export header, so times were read as UTC.' : '')
-      });
+      var wiOut = await applyCeoWhatsappExport(wiBody, plBy);
+      sendJson(res, wiOut.status, wiOut.json);
       return;
     }
 
@@ -86535,6 +86549,21 @@ Return ONLY valid JSON with no markdown formatting:
       ? ('checked ' + (lrCd.checked || 0) + ' of ' + (lrCd.due || 0) + ' due, updated ' + (lrCd.updated || 0) + (lrCd.remaining ? ', ' + lrCd.remaining + ' left' : '') + (lrCd.errors ? ', ' + lrCd.errors + ' failed' : ''))
       : ('error: ' + String(lrCronOut.error || '').slice(0, 200));
     sendJson(res, lrCronOut.ok ? 200 : 500, lrCronOut);
+    return;
+  }
+  // POST /api/pipeline/whatsapp-sync — the owner's Mac posts a WhatsApp Web
+  // export here twice a day (scripts/wa-sync/). No session: a long random
+  // bearer token (PIPELINE_WA_SYNC_TOKEN) that only that Mac holds. It can do
+  // exactly one thing: what the board's upload button does.
+  if (pathname === '/api/pipeline/whatsapp-sync' && req.method === 'POST') {
+    var wsToken = String(process.env.PIPELINE_WA_SYNC_TOKEN || '').trim();
+    var wsGot = String(req.headers['authorization'] || '');
+    if (wsToken.length < 32 || !timingSafeEqualStrings(wsGot, 'Bearer ' + wsToken)) { sendJson(res, 401, { ok: false, error: 'Unauthorized' }); return; }
+    if (!isSupabaseDbConfigured()) { sendJson(res, 503, { ok: false, message: 'Requires Supabase.' }); return; }
+    var wsBody;
+    try { wsBody = await readJsonBody(req); } catch (wsErr) { sendJson(res, wsErr && /too large/i.test(wsErr.message) ? 413 : 400, { ok: false, message: (wsErr && wsErr.message) || 'Invalid JSON body' }); return; }
+    var wsOut = await applyCeoWhatsappExport(wsBody, 'mac-sync');
+    sendJson(res, wsOut.status, wsOut.json);
     return;
   }
   if (pathname === '/api/ceo/pipeline/refresh-now' && req.method === 'POST') {
