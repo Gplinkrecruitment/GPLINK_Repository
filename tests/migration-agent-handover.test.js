@@ -294,7 +294,7 @@ describe('server wiring', () => {
 describe('admin card', () => {
   it('is recognised, rendered by both dispatchers and parked on the handover thread’s last activity', () => {
     expect(adminSrc).toContain("function isAgentHandoverTask(t){ var ah=rgMeta(t).agent_handover; return !!(t&&t.task_type==='visa_stage'&&ah&&typeof ah==='object'); }");
-    expect(adminSrc).toContain('function isRegGrantedPanelTask(t){ return isMigrationAgentTask(t)||isGpPassportsTask(t)||isAgentHandoverTask(t); }');
+    expect(adminSrc).toContain('function isRegGrantedPanelTask(t){ return isMigrationAgentTask(t)||isGpPassportsTask(t)||isAgentHandoverTask(t)||isComplianceAckTask(t); }');
     expect(adminSrc).toContain('html=renderOpsAgentHandover(task,msgs);');
     expect(adminSrc).toContain('container.innerHTML=renderOpsAgentHandover(adapted,msgs);');
     expect(adminSrc).toContain("if(isAgentHandoverTask(t)){var ah=m.agent_handover||{};var lr=ah.last_reply||null;return (lr&&lr.needs_us===false&&lr.received_at)||ah.sent_at||t.updated_at||null;}");

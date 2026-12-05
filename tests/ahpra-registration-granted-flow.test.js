@@ -400,18 +400,29 @@ describe('processAhpraGrantEmail → handleAhpraRegistrationGranted (email path)
     expect(due).toBeGreaterThan(0); expect(due).toBeLessThan(1.5);
   });
 
-  it('creates the conditions tracker (9 follow-ups, waiting except the Compliance letter watch)', () => {
+  it('creates the conditions tracker (8 follow-ups, waiting except the ONE Compliance Team card, which is a message to the doctor)', () => {
     const tracker = db.registration_tasks.filter((x) => x.case_id === GP.caseId && x.metadata && x.metadata.conditions_tracker);
-    expect(tracker).toHaveLength(9);
-    expect(tracker.every((x) => x.task_type === 'followup' && x.related_stage === 'commencement' && x.assignee === RSO_ID && x.priority === 'normal')).toBe(true);
+    expect(tracker).toHaveLength(8);
+    expect(tracker.every((x) => x.task_type === 'followup' && x.related_stage === 'commencement' && x.assignee === RSO_ID)).toBe(true);
     const byTitle = Object.fromEntries(tracker.map((x) => [x.title, x]));
-    expect(byTitle['GP to acknowledge AHPRA conditions to the Compliance Team']).toMatchObject({ status: 'waiting', due_date: '2026-12-02' });
-    expect(byTitle['Watch for the AHPRA Compliance Team letter and file it']).toMatchObject({ status: 'open', due_date: '2026-11-16' });
+    expect(byTitle['GP to acknowledge AHPRA conditions to the Compliance Team']).toBeUndefined();
+    expect(byTitle['Watch for the AHPRA Compliance Team letter and file it']).toBeUndefined();
+    const ack = byTitle['Message Dr Obanimoh: have the AHPRA conditions been acknowledged to the Compliance Team?'];
+    expect(ack).toMatchObject({ status: 'open', priority: 'high', due_date: '2026-11-16' });
+    expect(ack.metadata).toMatchObject({ tracker_key: 'compliance_acknowledgement', ack_deadline: '2026-12-02' });
+    expect(ack.description).toContain('AHPRA deadline 2 December 2026');
+    // The draft to the doctor rides on the card; nothing is sent on grant.
+    expect(ack.metadata.gp_message.to).toBe(GP.email);
+    expect(ack.metadata.gp_message.subject).toBe('Dr Obanimoh, have you acknowledged your AHPRA conditions?');
+    expect(ack.metadata.gp_message.bodyText).toContain('within 30 days of 2 November 2026');
+    expect(ack.metadata.gp_message.bodyText).toContain('Has the Compliance Team written to you yet?');
+    expect(ack.metadata.gp_message.bodyText).not.toMatch(/[-\u2010-\u2015\u2212]/);
+    expect(tracker.filter((x) => x !== ack).every((x) => x.priority === 'normal' && x.status === 'waiting')).toBe(true);
     expect(byTitle['3-month supervision report']).toMatchObject({ status: 'waiting', due_date: '2027-04-25' });
     expect(byTitle['Multi-source feedback (CFEP) within 5 months'].due_date).toBe('2027-06-25');
     expect(byTitle['Final 6-month supervision report'].due_date).toBe('2027-07-25');
     expect(byTitle['AHPRA registration renewal before expiry'].due_date).toBe('2027-08-31');
-    expect(summary.tasks.filter((t) => !t.existing)).toHaveLength(12);
+    expect(summary.tasks.filter((t) => !t.existing)).toHaveLength(11);
   });
 
   it('writes the case timeline event', () => {

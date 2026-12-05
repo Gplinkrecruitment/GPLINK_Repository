@@ -23860,16 +23860,32 @@ async function handleAhpraRegistrationGranted(input) {
   var tracker = ahpraRegGranted.buildConditionsTrackerDueDates({ effectiveDate: effective, expiryDate: expiry, commencementDate: commencement, now: today });
   for (var ki = 0; ki < tracker.length; ki++) {
     var item = tracker[ki];
+    // The Compliance Team acknowledgement is the one tracker item that is work for the RSO
+    // now: one card that carries a ready message to the doctor (nothing is sent automatically).
+    var isAckItem = item.key === ahpraRegGranted.COMPLIANCE_ACK_KEY;
+    var trackerMeta = Object.assign({}, baseMeta, { conditions_tracker: true, tracker_key: item.key });
+    if (isAckItem) {
+      trackerMeta.ack_deadline = item.deadline || null;
+      trackerMeta.gp_message = registrationGrantedEmails.buildGpComplianceAckMessage({
+        gpFirstName: gpFirst, gpLastName: gpLast, gpName: gpName, gpEmail: profile.email,
+        registrationNumber: regNumber, effectiveDate: effective, deadline: item.deadline, today: today,
+        senderName: senderName
+      });
+    }
     await addTask('tracker:' + item.key, {
       task_type: 'followup',
-      title: item.title,
-      description: 'AHPRA conditions tracker (' + (regNumber || 'registration') + '). Due ' + fmt(item.due) + '.' +
-        (item.key === 'renewal' ? ' Registration expires ' + fmt(expiry) + '.' : '') +
-        (/_3m$|_5m$|_6m$|location/.test(item.key) && commencement ? ' Counted from commencement on ' + fmt(commencement) + '.' : '') +
-        (/acknowledge|compliance/.test(item.key) && effective ? ' Counted from the effective date ' + fmt(effective) + '.' : ''),
+      title: isAckItem ? 'Message ' + drLabel + ': have the AHPRA conditions been acknowledged to the Compliance Team?' : item.title,
+      description: isAckItem
+        ? 'The schedule of conditions gives the doctor 30 days' + (effective ? ' from ' + fmt(effective) : '') + ' to acknowledge the conditions to the AHPRA Compliance Team' +
+          (item.deadline ? ' (AHPRA deadline ' + fmt(item.deadline) + ')' : '') + '. The Compliance Team writes to the doctor, not to us, so ask the doctor: ' +
+          'has the Compliance Team written, and has the acknowledgement been sent? A draft message is ready on this card. ' +
+          'When the doctor confirms, file the Compliance Team email they forward and mark this complete.'
+        : 'AHPRA conditions tracker (' + (regNumber || 'registration') + '). Due ' + fmt(item.due) + '.' +
+          (item.key === 'renewal' ? ' Registration expires ' + fmt(expiry) + '.' : '') +
+          (/_3m$|_5m$|_6m$|location/.test(item.key) && commencement ? ' Counted from commencement on ' + fmt(commencement) + '.' : ''),
       priority: item.priority, status: item.status, due_date: item.due, related_stage: 'commencement',
       assignee: assignee, source_trigger: sourceTrigger,
-      metadata: Object.assign({}, baseMeta, { conditions_tracker: true, tracker_key: item.key }),
+      metadata: trackerMeta,
       _anyStatus: true,
       _actor: actor
     });
