@@ -151,7 +151,7 @@ describe('lib/ceo-pipeline buildPipelineBoard (unit)', () => {
     expect(out.ok).toBe(true);
     expect(out.stages.map((s) => s.k)).toEqual(['warm', 'consult', 'matched', 'signed', 'visa', 'started']);
     for (const k of ['people', 'later', 'invoices', 'money', 'freshness', 'counts']) expect(out).toHaveProperty(k);
-    expect(Object.keys(out.freshness).sort()).toEqual(['doubletick', 'email_scan', 'whatsapp_export', 'xero']);
+    expect(Object.keys(out.freshness).sort()).toEqual(['doubletick', 'email_scan', 'live_refresh', 'whatsapp_export', 'xero']);
   });
 
   it('normalises names and phones for dedupe', () => {

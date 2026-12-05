@@ -68,6 +68,28 @@ describe('planWhatsappImport', () => {
     expect(Object.keys(u.patch)).not.toContain('name');
   });
 
+  it('keeps the recent messages on the row (metadata.wa_recent) without losing what the metadata already held', () => {
+    const existing = [{ id: 'row-h', source_ref: 'h@lid', last_message_at: '2026-11-20T00:00:00.000Z', last_message_from: 'me', last_message_snippet: 'old', phone: null,
+      metadata: { expected_start: '2027-07-01', live: { hash: 'abc' } } }];
+    const p1 = wa.planWhatsappImport(EXPORT, existing, NOW);
+    const u = p1.updates.find((x) => x.id === 'row-h');
+    expect(u.patch.metadata.expected_start).toBe('2027-07-01');
+    expect(u.patch.metadata.live).toEqual({ hash: 'abc' });
+    expect(u.patch.metadata.wa_recent).toEqual([
+      { t: '2026-11-23T01:00:00.000Z', from: 'me', text: 'Morning' },
+      { t: '2026-11-23T09:37:00.000Z', from: 'them', text: 'Is AHPRA granted?' }
+    ]);
+    // Importing the same export again changes nothing.
+    const after = [Object.assign({}, existing[0], u.patch)];
+    const p2 = wa.planWhatsappImport(EXPORT, after, NOW);
+    expect(p2.updates.find((x) => x.id === 'row-h')).toBeUndefined();
+    // Messages older than 45 days are not carried, and long ones are clipped.
+    const big = { exportedAt: HEADER, chats: [chat({ chat: 'Dr Long', id: 'l@lid', messages: [msg('2026-09-01 10:00', 'Dr Long', 'ancient'), msg('2026-11-22 10:00', 'Dr Long', 'x'.repeat(900))] })] };
+    const made = wa.planWhatsappImport(big, [], NOW).creates[0];
+    expect(made.metadata.wa_recent).toHaveLength(1);
+    expect(made.metadata.wa_recent[0].text.length).toBeLessThanOrEqual(400);
+  });
+
   it('updates an existing row even when the doctor never replied (only new rows need a reply)', () => {
     expect(plan.updates.find((x) => x.id === 'row-n').patch).toMatchObject({ last_message_from: 'me', last_message_snippet: 'Hi doctor' });
   });
@@ -75,7 +97,9 @@ describe('planWhatsappImport', () => {
   it('creates warm rows only for doctors who replied within 60 days; a phone-titled chat keeps its number', () => {
     expect(plan.creates.map((c) => c.source_ref).sort()).toEqual(['p@lid', 't@lid']);
     const tan = plan.creates.find((c) => c.source_ref === 't@lid');
-    expect(tan).toEqual({ name: 'Dr Tan Ke Ying', phone: null, stage: 'warm', source: 'whatsapp_personal', source_ref: 't@lid', last_message_at: '2026-11-23T13:27:00.000Z', last_message_from: 'me', last_message_snippet: '[call]' });
+    expect(tan).toEqual({ name: 'Dr Tan Ke Ying', phone: null, stage: 'warm', source: 'whatsapp_personal', source_ref: 't@lid', last_message_at: '2026-11-23T13:27:00.000Z', last_message_from: 'me', last_message_snippet: '[call]',
+      // The recent messages ride along for the 12-hourly live refresh.
+      metadata: { wa_recent: [{ t: '2026-11-21T02:00:00.000Z', from: 'them', text: 'Passed!' }, { t: '2026-11-23T13:27:00.000Z', from: 'me', text: '[call]' }] } });
     const ph = plan.creates.find((c) => c.source_ref === 'p@lid');
     expect(ph.phone).toBe('+447538373168');
     expect(ph.last_message_from).toBe('them');

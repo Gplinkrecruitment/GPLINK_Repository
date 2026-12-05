@@ -11853,6 +11853,71 @@ async function respondServerError(res, err, context) {
 // success AND error paths, including uncaught throws). The static map mirrors
 // vercel.json's crons so GET /api/admin/cron-health can flag silently-dead
 // (overdue / never-run) jobs. Keep in sync with vercel.json.
+// The CEO "Pipeline & money" board: every table it reads, then the builder
+// (lib/ceo-pipeline.js). Shared by GET /api/ceo/pipeline and the 12-hourly
+// live refresh (lib/pipeline-live-refresh.js), so the refresh works on exactly
+// the people the owner sees. Every read degrades to [] so the board still
+// draws the app's own people when a table is missing.
+// Returns { board, rows (pipeline_people), events (pipeline_events) }.
+async function loadCeoPipelineBoard(nowMs, tz) {
+  var plLib = require('./lib/ceo-pipeline.js');
+  var plRows = function (p) { return p.then(function (r) { return (r && r.ok && Array.isArray(r.data)) ? r.data : []; }, function () { return []; }); };
+  var plDtSince = new Date(nowMs - 14 * 86400000).toISOString();
+  var [plPeople, plEvents, plApps, plPlacements, plCases, plProfiles, plContracts, plRoles, plSched, plDt, plInvoices, plFinds, plSync, plExpect] = await Promise.all([
+    plRows(supabaseDbRequest('pipeline_people', 'select=*&archived_at=is.null&order=created_at.asc&limit=3000')),
+    plRows(supabaseDbRequest('pipeline_events', 'select=id,person_id,kind,text,created_by,created_at&order=created_at.desc&limit=3000')),
+    // select=* : gp_applications has drifted columns in prod, and one unknown
+    // column name 400s the whole read (supabase-schema-drift-silent-400).
+    plRows(supabaseDbRequest('gp_applications', 'select=*&order=updated_at.desc&limit=5000')),
+    plRows(supabaseDbRequest('placements', 'select=*&order=created_at.desc&limit=1000')),
+    plRows(supabaseDbRequest('registration_cases', 'select=id,user_id,stage,status,updated_at&limit=5000')),
+    plRows(supabaseDbRequest('user_profiles', 'select=user_id,first_name,last_name,email,phone,created_at,onboarding_completed_at,account_status,target_arrival_date&order=created_at.desc&limit=3000')),
+    plRows(supabaseDbRequest('career_contracts', 'select=id,user_id,application_id,status,created_at&order=created_at.desc&limit=2000')),
+    plRows(supabaseDbRequest('career_roles', 'select=id,practice_name&limit=5000')),
+    plRows(supabaseDbRequest('scheduled_calls', 'select=id,user_id,invitee_email,application_id,meeting_kind,status,scheduled_at,completed_at&meeting_kind=in.(consultation,interview)&order=scheduled_at.desc&limit=3000')),
+    plRows(supabaseDbRequest('doubletick_messages', 'select=id,user_id,from_phone,contact_name,message_body,direction,created_at&direction=eq.inbound&created_at=gte.' + encodeURIComponent(plDtSince) + '&order=created_at.desc&limit=1000')),
+    plRows(supabaseDbRequest('xero_invoices', 'select=invoice_id,invoice_number,type,status,contact_name,reference,line_text,invoice_date,due_date,total,amount_due,amount_paid,fully_paid_on,doctor_name,pipeline_person_id,user_id,owner_status,owner_note,owner_set_at,owner_set_by&type=eq.ACCREC&limit=5000')),
+    plRows(supabaseDbRequest('email_contract_finds', 'select=gmail_message_id,thread_id,subject,doctor_name,practice_name,signed_date,ai_summary,status,pipeline_person_id&status=eq.proposed&limit=300')),
+    plRows(supabaseDbRequest('pipeline_sync_state', 'select=*')),
+    // The forecast's hand-added money (20261126140000); [] before the migration.
+    plRows(supabaseDbRequest('income_expectations', 'select=*&archived_at=is.null&order=created_at.asc&limit=500'))
+  ]);
+  var plBoard = plLib.buildPipelineBoard({
+    pipeline_people: plPeople, pipeline_events: plEvents, gp_applications: plApps, placements: plPlacements,
+    registration_cases: plCases, user_profiles: plProfiles, career_contracts: plContracts, career_roles: plRoles,
+    scheduled_calls: plSched, doubletick_messages: plDt, xero_invoices: plInvoices, email_contract_finds: plFinds,
+    pipeline_sync_state: plSync, income_expectations: plExpect, nowMs: nowMs, tz: tz
+  });
+  return { board: plBoard, rows: plPeople, events: plEvents };
+}
+
+// The 12-hourly live refresh of that board: reads each doctor's recent email
+// (READ-ONLY search of hello@ — never a watch, never a task), business WhatsApp
+// (DoubleTick, both directions), personal-WhatsApp notes and Zoom summaries,
+// and updates the card. All logic lives in lib/pipeline-live-refresh.js; this
+// only wires the server's helpers in. opts: { timeBudgetMs, force }.
+async function runCeoPipelineLiveRefresh(opts) {
+  var lrLib = require('./lib/pipeline-live-refresh.js');
+  var lrOpts = opts || {};
+  var lrMailbox = String(process.env.PIPELINE_REFRESH_MAILBOX || process.env.CONTRACT_SCAN_MAILBOX || lrLib.DEFAULT_MAILBOX).trim().toLowerCase() || lrLib.DEFAULT_MAILBOX;
+  var lrGmail = null;
+  try { lrGmail = isGmailConfigured() ? await getGmailClient(lrMailbox) : null; } catch (e) { lrGmail = null; }
+  var lrTz = metaAds.adsConfig(process.env).accountTimeZone;
+  var lrModel = String(process.env.PIPELINE_REFRESH_MODEL || ANTHROPIC_SUMMARY_MODEL).trim() || ANTHROPIC_SUMMARY_MODEL;
+  return lrLib.runPipelineLiveRefresh({
+    sb: supabaseDbRequest,
+    loadBoard: function () { return loadCeoPipelineBoard(Date.now(), lrTz); },
+    gmail: lrGmail,
+    extractEmailMeta: extractEmailMeta,
+    doubletick: DOUBLETICK_API_KEY ? { fetch: fetch, baseUrl: DOUBLETICK_BASE_URL, apiKey: DOUBLETICK_API_KEY, wabaNumber: HAZEL_WHATSAPP_NUMBER } : null,
+    read: lrLib.createAnthropicReader({ apiKey: ANTHROPIC_API_KEY, model: lrModel, url: ANTHROPIC_MESSAGES_URL, checkBudget: checkAnthropicBudget, recordSpend: recordAnthropicSpend }),
+    tz: lrTz,
+    timeBudgetMs: lrOpts.timeBudgetMs,
+    force: lrOpts.force === true,
+    log: function (m) { console.error(m); }
+  });
+}
+
 const CRON_SCHEDULES = {
   // Every 15 min. This is the safety net behind the realtime Gmail watch, so its job is
   // to close the gap when a Pub/Sub push is missed. It used to be hourly here with a
@@ -11891,6 +11956,9 @@ const CRON_SCHEDULES = {
   // Hourly read-only search of the master archive for SIGNED placement contracts
   // (lib/contract-email-scan.js) — proposes them on the CEO pipeline board.
   'contract-scan': { schedule: '23 * * * *', cadenceMinutes: 60 },
+  // Twice a day (08:05 + 20:05 UTC = 7:05am / 7:05pm Sydney in summer), with two
+  // follow-up firings that only pick up doctors the first one ran out of time for.
+  'pipeline-refresh': { schedule: '5,20,35 8,20 * * *', cadenceMinutes: 720 },
   'renew-gmail-watch': { schedule: '0 6 * * *', cadenceMinutes: 1440 },
   'reconcile-followups': { schedule: '0 20 * * *', cadenceMinutes: 1440 },
   'interview-reminders': { schedule: '0 * * * *', cadenceMinutes: 60 },
@@ -85932,32 +86000,7 @@ Return ONLY valid JSON with no markdown formatting:
       var plTz = metaAds.adsConfig(process.env).accountTimeZone;
       var plTzReq = String(url.searchParams.get('tz') || '').trim();
       if (plTzReq && /^[A-Za-z_+\-\/0-9]{1,64}$/.test(plTzReq)) { try { new Intl.DateTimeFormat('en-US', { timeZone: plTzReq }); plTz = plTzReq; } catch (e) { /* keep the account zone */ } }
-      var plDtSince = new Date(plT0 - 14 * 86400000).toISOString();
-      var [plPeople, plEvents, plApps, plPlacements, plCases, plProfiles, plContracts, plRoles, plSched, plDt, plInvoices, plFinds, plSync, plExpect] = await Promise.all([
-        plRows(supabaseDbRequest('pipeline_people', 'select=*&archived_at=is.null&order=created_at.asc&limit=3000')),
-        plRows(supabaseDbRequest('pipeline_events', 'select=id,person_id,kind,text,created_at&order=created_at.desc&limit=3000')),
-        // select=* : gp_applications has drifted columns in prod, and one unknown
-        // column name 400s the whole read (supabase-schema-drift-silent-400).
-        plRows(supabaseDbRequest('gp_applications', 'select=*&order=updated_at.desc&limit=5000')),
-        plRows(supabaseDbRequest('placements', 'select=*&order=created_at.desc&limit=1000')),
-        plRows(supabaseDbRequest('registration_cases', 'select=id,user_id,stage,status,updated_at&limit=5000')),
-        plRows(supabaseDbRequest('user_profiles', 'select=user_id,first_name,last_name,email,phone,created_at,onboarding_completed_at,account_status,target_arrival_date&order=created_at.desc&limit=3000')),
-        plRows(supabaseDbRequest('career_contracts', 'select=id,user_id,application_id,status,created_at&order=created_at.desc&limit=2000')),
-        plRows(supabaseDbRequest('career_roles', 'select=id,practice_name&limit=5000')),
-        plRows(supabaseDbRequest('scheduled_calls', 'select=id,user_id,invitee_email,application_id,meeting_kind,status,scheduled_at,completed_at&meeting_kind=in.(consultation,interview)&order=scheduled_at.desc&limit=3000')),
-        plRows(supabaseDbRequest('doubletick_messages', 'select=id,user_id,from_phone,contact_name,message_body,direction,created_at&direction=eq.inbound&created_at=gte.' + encodeURIComponent(plDtSince) + '&order=created_at.desc&limit=1000')),
-        plRows(supabaseDbRequest('xero_invoices', 'select=invoice_id,invoice_number,type,status,contact_name,reference,line_text,invoice_date,due_date,total,amount_due,amount_paid,fully_paid_on,doctor_name,pipeline_person_id,user_id,owner_status,owner_note,owner_set_at,owner_set_by&type=eq.ACCREC&limit=5000')),
-        plRows(supabaseDbRequest('email_contract_finds', 'select=gmail_message_id,thread_id,subject,doctor_name,practice_name,signed_date,ai_summary,status,pipeline_person_id&status=eq.proposed&limit=300')),
-        plRows(supabaseDbRequest('pipeline_sync_state', 'select=*')),
-        // The forecast's hand-added money (20261126140000); [] before the migration.
-        plRows(supabaseDbRequest('income_expectations', 'select=*&archived_at=is.null&order=created_at.asc&limit=500'))
-      ]);
-      var plOut = plLib.buildPipelineBoard({
-        pipeline_people: plPeople, pipeline_events: plEvents, gp_applications: plApps, placements: plPlacements,
-        registration_cases: plCases, user_profiles: plProfiles, career_contracts: plContracts, career_roles: plRoles,
-        scheduled_calls: plSched, doubletick_messages: plDt, xero_invoices: plInvoices, email_contract_finds: plFinds,
-        pipeline_sync_state: plSync, income_expectations: plExpect, nowMs: plT0, tz: plTz
-      });
+      var plOut = (await loadCeoPipelineBoard(plT0, plTz)).board;
       plOut.generated_in_ms = Date.now() - plT0;
       sendJson(res, 200, plOut);
       return;
@@ -86000,9 +86043,14 @@ Return ONLY valid JSON with no markdown formatting:
       if (ppId) {
         if (!plUuidRe.test(ppId)) { sendJson(res, 400, { ok: false, message: 'Bad id.' }); return; }
         if (ppPatch.name === null) { sendJson(res, 400, { ok: false, message: 'Name cannot be empty.' }); return; }
-        var ppPrev = await supabaseDbRequest('pipeline_people', 'select=id,stage&id=eq.' + encodeURIComponent(ppId) + '&limit=1');
+        var ppPrev = await supabaseDbRequest('pipeline_people', 'select=id,stage,metadata&id=eq.' + encodeURIComponent(ppId) + '&limit=1');
         var ppPrevRow = (ppPrev && ppPrev.ok && Array.isArray(ppPrev.data)) ? ppPrev.data[0] : null;
         if (!ppPrevRow) { sendJson(res, 404, { ok: false, message: 'Not found.' }); return; }
+        // A hand edit of the card's notes: stamped so the 12-hourly live refresh
+        // (lib/pipeline-live-refresh.js) leaves them alone until something newer is said.
+        if (['status_note', 'next_step', 'wait_note', 'waiting_on_owner', 'stage'].some(function (k) { return ppPatch[k] !== undefined; })) {
+          ppPatch.metadata = Object.assign({}, (ppPrevRow.metadata && typeof ppPrevRow.metadata === 'object' && !Array.isArray(ppPrevRow.metadata)) ? ppPrevRow.metadata : {}, { owner_edit_at: new Date().toISOString() });
+        }
         var ppUpd = await plPatchPerson(ppId, ppPatch);
         if (!ppUpd || !ppUpd.ok) { sendJson(res, 500, { ok: false, message: 'Could not save.' }); return; }
         if (ppPatch.stage && ppPatch.stage !== ppPrevRow.stage) await plEvent(ppId, 'stage', ppPrevRow.stage + ' → ' + ppPatch.stage);
@@ -86129,7 +86177,7 @@ Return ONLY valid JSON with no markdown formatting:
       if (!wiBody) return;
       if (!Array.isArray(wiBody.chats)) { sendJson(res, 400, { ok: false, message: 'That file is not a WhatsApp export (no chats list).' }); return; }
       var wiLib = require('./lib/whatsapp-export-import.js');
-      var wiExisting = await supabaseDbRequest('pipeline_people', 'select=id,source_ref,phone,last_message_at,last_message_from,last_message_snippet&source=eq.whatsapp_personal&limit=10000');
+      var wiExisting = await supabaseDbRequest('pipeline_people', 'select=id,source_ref,phone,last_message_at,last_message_from,last_message_snippet,metadata&source=eq.whatsapp_personal&limit=10000');
       if (!wiExisting || !wiExisting.ok) { sendJson(res, 500, { ok: false, message: 'Could not read the pipeline (is the pipeline migration applied?).' }); return; }
       var wiPlan = wiLib.planWhatsappImport(wiBody, Array.isArray(wiExisting.data) ? wiExisting.data : [], Date.now());
       var wiCreated = 0, wiUpdated = 0, wiFailed = 0;
@@ -86413,6 +86461,39 @@ Return ONLY valid JSON with no markdown formatting:
       sendJson(res, xcrRes.ok ? 200 : 500, xcrRes);
       return;
     }
+  }
+
+  // ── Live refresh of the pipeline board (2026-12-03) ──────────────────────
+  // GET /api/cron/pipeline-refresh — every 12 hours (vercel.json +
+  // CRON_SCHEDULES). POST /api/ceo/pipeline/refresh-now — the board's "Check
+  // messages now" button: the same job with a one-minute budget, so one press
+  // may leave some doctors for the next press (the message says how many).
+  if (pathname === '/api/cron/pipeline-refresh' && req.method === 'GET') {
+    var lrCronSecret = String(process.env.CRON_SECRET || '').trim();
+    var lrCronAuth = req.headers['authorization'] || '';
+    if (!lrCronSecret || lrCronAuth !== 'Bearer ' + lrCronSecret) { sendJson(res, 401, { ok: false, error: 'Unauthorized' }); return; }
+    if (String(process.env.PIPELINE_REFRESH_DISABLED || '').trim().toLowerCase() === 'true') { res.gpCronDetail = 'skipped: disabled'; sendJson(res, 200, { ok: true, disabled: true }); return; }
+    if (!isSupabaseDbConfigured()) { res.gpCronDetail = 'skipped: no database'; sendJson(res, 200, { ok: true, skipped: 'no_database' }); return; }
+    var lrCronOut = await runCeoPipelineLiveRefresh({ timeBudgetMs: 230000 });
+    var lrCd = lrCronOut.detail || {};
+    res.gpCronDetail = lrCronOut.ok
+      ? ('checked ' + (lrCd.checked || 0) + ' of ' + (lrCd.due || 0) + ' due, updated ' + (lrCd.updated || 0) + (lrCd.remaining ? ', ' + lrCd.remaining + ' left' : '') + (lrCd.errors ? ', ' + lrCd.errors + ' failed' : ''))
+      : ('error: ' + String(lrCronOut.error || '').slice(0, 200));
+    sendJson(res, lrCronOut.ok ? 200 : 500, lrCronOut);
+    return;
+  }
+  if (pathname === '/api/ceo/pipeline/refresh-now' && req.method === 'POST') {
+    if (!isSupabaseDbConfigured()) { sendJson(res, 503, { ok: false, message: 'Requires Supabase.' }); return; }
+    var lrNowCtx = requireCeoSession(req, res);
+    if (!lrNowCtx) return;
+    var lrNowOut = await runCeoPipelineLiveRefresh({ timeBudgetMs: 50000, force: true });
+    var lrNd = lrNowOut.detail || {};
+    sendJson(res, 200, Object.assign({}, lrNowOut, {
+      message: lrNowOut.ok
+        ? 'Checked ' + (lrNd.checked || 0) + ' doctor' + (lrNd.checked === 1 ? '' : 's') + ': ' + (lrNd.updated || 0) + ' card' + (lrNd.updated === 1 ? '' : 's') + ' updated.' + (lrNd.remaining ? ' ' + lrNd.remaining + ' still to check, press again.' : '')
+        : 'The check failed: ' + lrNowOut.error
+    }));
+    return;
   }
 
   // ── Signed-contract email scan (CEO pipeline board, 2026-11-26) ──────────

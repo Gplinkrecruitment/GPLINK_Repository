@@ -102,6 +102,9 @@
 #pipelineRoot .pl-st.pl-dim { color: var(--text-dim); }
 #pipelineRoot .pl-wt { font-size: 11.5px; color: #fde68a; line-height: 1.4; overflow-wrap: anywhere; }
 #pipelineRoot .pl-mn { font-size: 11px; font-family: var(--mono); color: var(--text-dim); }
+/* "Updated 3 Dec from WhatsApp, email" — the 12-hourly live refresh (hover shows why). */
+#pipelineRoot .pl-lv { font-size: 10.5px; color: var(--text-dim); line-height: 1.4; margin-top: 2px; cursor: help; }
+#pipelineRoot .pl-freshrow { align-items: center; }
 #pipelineRoot .pl-acts { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
 #pipelineRoot .pl-acts .pl-btn { white-space: normal; text-align: left; }
 #pipelineRoot .pl-sec { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--text-dim); margin: 14px 0 4px; }

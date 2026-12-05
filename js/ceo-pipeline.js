@@ -38,7 +38,7 @@
   var FC_STAGE = { warm: 'Warm', consult: 'Consult', matched: 'Matched', signed: 'Signed', visa: 'Visa', started: 'Started' };
   var STAGE_CHOICES = [['warm', 'Warm, not in app'], ['consult', 'Consult / signing up'], ['matched', 'Matched / interview'], ['signed', 'Signed'], ['visa', 'Visa'], ['started', 'Started work'], ['later', 'Come back to later'], ['closed', 'Closed (take off the board)']];
 
-  var state = { data: null, loadedAt: 0, inflight: null, timer: null, error: '', form: null, importMsg: '', pendingRender: false, xeroBanner: readXeroReturn(), syncing: false, fcSel: null };
+  var state = { data: null, loadedAt: 0, inflight: null, timer: null, error: '', form: null, importMsg: '', pendingRender: false, xeroBanner: readXeroReturn(), syncing: false, refreshing: false, fcSel: null };
 
   // The Xero OAuth callback lands on ?xero=connected or ?xero=error&reason=…
   // Read it once, then strip it so a reload does not show it again.
@@ -409,7 +409,8 @@
     }).join('');
     return '<div class="pl-card"><div class="pl-card-h"><h3>Every live candidate and deal</h3><div class="pl-right"><span class="pl-small pl-muted">' +
       plural(c.people || 0, 'person', 'people') + ' · <span class="pl-redtxt">' + (c.red || 0) + ' waiting on you</span> · <span class="pl-ambertxt">' + (c.amber || 0) + ' stuck</span></span></div></div>' +
-      '<div class="pl-freshrow">' + fresh(F.whatsapp_export) + fresh(F.doubletick) + fresh(F.email_scan) + '</div>' +
+      '<div class="pl-freshrow">' + fresh(F.live_refresh) + fresh(F.whatsapp_export) + fresh(F.doubletick) + fresh(F.email_scan) +
+        btn(state.refreshing ? 'Checking…' : 'Check messages now', 'live-refresh', 'pl-sm pl-ghost', state.refreshing ? 'disabled' : 'title="Reads email, WhatsApp and Zoom again and updates the cards. It also runs by itself every 12 hours."') + '</div>' +
       '<div class="pl-card-b"><div class="pl-board">' + cols + '</div>' +
       '<div class="pl-sec">Come back to later</div><div class="pl-later">' + (later || '<span class="pl-small pl-dim">Nobody parked.</span>') + '</div></div></div>';
   }
@@ -436,6 +437,7 @@
       (p.wait ? '<div class="pl-wt">' + esc(p.wait) + '</div>' : '<div class="pl-st pl-dim">Last: ' + esc(p.last || 'Unknown') + '</div>') +
       (p.money ? '<div class="pl-mn">' + esc(p.money) + '</div>' : '') +
       (p.start ? '<div class="pl-mn">' + esc(p.start) + '</div>' : '') +
+      (p.live && p.live.label ? '<div class="pl-lv"' + (p.live.why ? ' title="' + escAttr(p.live.why) + '"' : '') + '>' + esc(p.live.label) + '</div>' : '') +
       '<div class="pl-acts">' + acts + '</div></div>';
   }
 
@@ -677,6 +679,20 @@
         state.syncing = false;
         if (!d || !d.ok) ATS.toast('Xero sync failed: ' + ((d && (d.message || d.error)) || 'network error'), 'error');
         else ATS.toast(d.message || 'Xero synced.');
+        load(true);
+      });
+      return;
+    }
+    // Read email, WhatsApp and Zoom again now (the same job the 12-hourly cron
+    // runs). One press checks as many doctors as fit in a minute.
+    if (act === 'live-refresh') {
+      if (state.refreshing) return;
+      state.refreshing = true;
+      render();
+      ATS.api('/api/ceo/pipeline/refresh-now', { method: 'POST', body: {} }).then(function (d) {
+        state.refreshing = false;
+        if (!d || !d.ok) ATS.toast('Could not check messages: ' + ((d && (d.message || d.error)) || 'network error'), 'error');
+        else ATS.toast(d.message || 'Checked.');
         load(true);
       });
       return;
