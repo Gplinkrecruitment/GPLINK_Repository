@@ -75,8 +75,14 @@ fail-soft, summary returned `{ok, already, filed[], closed[], tasks[], stage, vi
    - `visa_stage` "Request passports from Dr <GP> and family (email + WhatsApp)":
      `metadata.gp_request` (email draft + WhatsApp template `gp_link_visa_passports`).
    - `followup` conditions tracker (status `waiting`, related_stage `commencement`):
-     acknowledge conditions (effective +30d), watch for the Compliance Team letter (+14d), and
-     from the commencement date: practice location form (+14d), 3-month supervision report,
+     ONE Compliance Team card (changed 2026-12-03, was two: "watch for the letter" +
+     "GP to acknowledge") — status `open`, due effective +14d, `metadata.tracker_key =
+     'compliance_acknowledgement'`, `ack_deadline` = effective +30d (AHPRA's date from the
+     schedule of conditions), `metadata.gp_message` = a draft email asking the doctor whether
+     the Compliance Team has written and whether they have acknowledged. The Compliance Team
+     writes to the doctor, not to us, so nothing can auto-close it: the RSO sends the draft
+     from the card (new thread, task → `waiting_on_gp`) and marks it complete when the doctor
+     confirms. Then from the commencement date: practice location form (+14d), 3-month supervision report,
      MSF/CFEP (5 months), workplace assessment (6 months), orientation + cultural safety
      (6 months), final 6-month report, renewal (expiry −30d).
 8. Timeline event "AHPRA registration granted — MED…, effective …, current to …".

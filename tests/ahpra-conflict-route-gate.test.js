@@ -136,7 +136,8 @@ describe('server.js wiring', () => {
   });
 
   it('a non-conflict request_from_practice goes to the s80 Who/How tray, where the AI names the document', () => {
-    expect(src).toMatch(/\(triage\.response_type === 'request_from_gp' \|\| triage\.response_type === 'request_from_practice'\)\) \{/);
+    expect(src).toMatch(/var _isAhpraRequestNotice = triage\.response_type === 'request_from_gp' \|\| triage\.response_type === 'request_from_practice';/);
+    expect(src).toMatch(/if \(_isAhpraRequestNotice\) \{/);
   });
 
   it('a confirmed conflict letter is never re-created from the template: no officer text means no new task', () => {

@@ -155,8 +155,10 @@ describe('buildConditionsTrackerDueDates', () => {
   it('builds every tracker item from the effective, commencement and expiry dates', () => {
     const items = buildConditionsTrackerDueDates({ effectiveDate: '2026-11-02', expiryDate: '2027-09-30', commencementDate: '2027-01-25' });
     const byKey = Object.fromEntries(items.map((i) => [i.key, i]));
-    expect(byKey.acknowledge_conditions).toMatchObject({ title: 'GP to acknowledge AHPRA conditions to the Compliance Team', due: '2026-12-02', status: 'waiting' });
-    expect(byKey.compliance_letter).toMatchObject({ title: 'Watch for the AHPRA Compliance Team letter and file it', due: '2026-11-16', status: 'open' });
+    // ONE Compliance Team card (owner 2026-12-03): open, due two weeks in, carrying AHPRA's 30 day date.
+    expect(byKey.compliance_acknowledgement).toMatchObject({ due: '2026-11-16', deadline: '2026-12-02', status: 'open', priority: 'high' });
+    expect(byKey.acknowledge_conditions).toBeUndefined();
+    expect(byKey.compliance_letter).toBeUndefined();
     expect(byKey.practice_location_form).toMatchObject({ title: 'Practice location form to Ahpra within 14 days of starting', due: '2027-02-08' });
     expect(byKey.supervision_report_3m).toMatchObject({ title: '3-month supervision report', due: '2027-04-25' });
     expect(byKey.msf_5m).toMatchObject({ title: 'Multi-source feedback (CFEP) within 5 months', due: '2027-06-25' });
@@ -164,15 +166,15 @@ describe('buildConditionsTrackerDueDates', () => {
     expect(byKey.orientation_6m).toMatchObject({ title: 'Orientation and cultural safety education within 6 months', due: '2027-07-25' });
     expect(byKey.supervision_report_6m).toMatchObject({ title: 'Final 6-month supervision report', due: '2027-07-25' });
     expect(byKey.renewal).toMatchObject({ title: 'AHPRA registration renewal before expiry', due: '2027-08-31' });
-    expect(items).toHaveLength(9);
+    expect(items).toHaveLength(8);
   });
   it('skips the commencement-anchored items when no commencement date is known, and the renewal without an expiry', () => {
     const items = buildConditionsTrackerDueDates({ effectiveDate: '2026-11-02' });
-    expect(items.map((i) => i.key)).toEqual(['acknowledge_conditions', 'compliance_letter']);
+    expect(items.map((i) => i.key)).toEqual(['compliance_acknowledgement']);
   });
-  it('anchors the two early items on `now` when the effective date is unknown', () => {
+  it('anchors the early item on `now` when the effective date is unknown', () => {
     const items = buildConditionsTrackerDueDates({ now: '2026-11-05', commencementDate: '2027-01-25' });
-    expect(items.find((i) => i.key === 'acknowledge_conditions').due).toBe('2026-12-05');
+    expect(items.find((i) => i.key === 'compliance_acknowledgement')).toMatchObject({ due: '2026-11-19', deadline: '2026-12-05' });
     expect(items.find((i) => i.key === 'practice_location_form').due).toBe('2027-02-08');
   });
   it('returns nothing without any anchor', () => {

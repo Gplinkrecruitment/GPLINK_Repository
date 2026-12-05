@@ -1,7 +1,7 @@
 // The two one-click drafts raised when AHPRA grants a registration
 // (lib/registration-granted-emails.js). Owner style rule: no dashes anywhere.
 import { describe, it, expect } from 'vitest';
-import { buildPracticeRegistrationEmail, buildGpPassportRequest, buildGpPassportReminder, passportStatusSummary, describeOutstanding, passportPeopleLabels, describeHousehold, greetingName, noDashes } from '../lib/registration-granted-emails.js';
+import { buildPracticeRegistrationEmail, buildGpPassportRequest, buildGpPassportReminder, buildGpComplianceAckMessage, passportStatusSummary, describeOutstanding, passportPeopleLabels, describeHousehold, greetingName, noDashes } from '../lib/registration-granted-emails.js';
 
 const DASH = /[-‐-―−]/;
 
@@ -209,5 +209,31 @@ describe('passportStatusSummary / describeOutstanding', () => {
     expect(describeOutstanding(['Child 1 passport'])).toBe("your child's passport");
     expect(describeOutstanding(['Your passport', "Partner's passport", 'Child 1 passport', 'Child 2 passport'])).toBe("your passport, your partner's passport and your 2 children's passports");
     expect(describeOutstanding([])).toBe('the passports');
+  });
+});
+
+describe('buildGpComplianceAckMessage (the one Compliance Team card, owner 2026-12-03)', () => {
+  const ctx = { gpFirstName: 'Mercy', gpLastName: 'Obanimoh', gpEmail: 'mercy@example.test', registrationNumber: 'MED0004091669', effectiveDate: '2026-11-02', deadline: '2026-12-02', senderName: 'Hazel Mwangi' };
+  it('asks the doctor the two questions, names the 30 day date and carries no dashes', () => {
+    const m = buildGpComplianceAckMessage({ ...ctx, today: '2026-11-16' });
+    expect(m.to).toBe('mercy@example.test');
+    expect(m.subject).toBe('Dr Obanimoh, have you acknowledged your AHPRA conditions?');
+    expect(m.bodyText).toContain('Hi Dr Obanimoh,');
+    expect(m.bodyText).toContain('within 30 days of 2 November 2026. That date is 2 December 2026.');
+    expect(m.bodyText).toContain('1. Has the Compliance Team written to you yet?');
+    expect(m.bodyText).toContain('2. Have you sent them your acknowledgement?');
+    expect(m.bodyText).toContain('Warm regards,\nHazel\nGP Link');
+    expect(m.bodyText).not.toMatch(DASH);
+    expect(m.subject).not.toMatch(DASH);
+    expect(m.bodyHtml).toContain('<p>Hi Dr Obanimoh,</p>');
+  });
+  it('says the date has passed once it has, and survives missing details', () => {
+    const late = buildGpComplianceAckMessage({ ...ctx, today: '2026-12-03' });
+    expect(late.bodyText).toContain('That date was 2 December 2026.');
+    expect(late.bodyText).toContain('get it done today.');
+    const bare = buildGpComplianceAckMessage({});
+    expect(bare.bodyText).toContain('Hi Doctor,');
+    expect(bare.bodyText).toContain('within 30 days.');
+    expect(bare.to).toBe('');
   });
 });

@@ -262,7 +262,7 @@ const emailSignatureName = require('./lib/email-signature-name.js');
 aiTextSafety.installAnthropicRequestGuard(globalThis);
 const agreementVariants = require('./lib/agreement-variants.js');
 const ahpraConflictLetterLib = require('./lib/ahpra-conflict-letter.js');
-const { buildConflictLetterEmail, isConflictLetterConfirmation, shouldEnsureConflictLetter, isConflictOfInterestItem, isConflictFollowupEmail } = ahpraConflictLetterLib;
+const { buildConflictLetterEmail, isConflictLetterConfirmation, shouldEnsureConflictLetter, isConflictOfInterestItem, isConflictFollowupEmail, splitOutConflictItems } = ahpraConflictLetterLib;
 const onboardingNudge = require('./lib/onboarding-nudge.js');
 const dropoffNudges = require('./lib/dropoff-nudges.js');
 const docAiReview = require('./lib/doc-ai-review.js');
@@ -5807,9 +5807,10 @@ async function _createAhpraS80Bundle(gpCase, emailMeta, currentMsgId, extraction
   var items = Array.isArray(extraction.items) ? extraction.items : [];
 
   // The conflict-of-interest item (if any) is owned by the ahpra_conflict_letter task,
-  // not the s80 tray. Drop ONLY that item; keep every other requested document.
+  // not the s80 tray. Drop ONLY that item; keep every other requested document, including an
+  // item that merely contains the conflict ask (the SPPA-00 amendments it was listed under).
   if (opts.skipConflictItems && items.length > 0) {
-    items = items.filter(function (it) { return !isConflictOfInterestItem(it); });
+    items = splitOutConflictItems(items).items;
     if (items.length === 0) {
       // The notice was purely the conflict ask — fully handled by the conflict letter.
       return { created: 0, skipped: true, reason: 'conflict_handled_by_letter' };
@@ -23105,24 +23106,37 @@ async function _processAhpraEmail(emailMeta, sourceMsgId, preMatchedCase, opts) 
     // extractAhpraActionItems now runs on the fast model, so this is safe to do synchronously at
     // inbound. _createAhpraS80Bundle's fail-loud path always leaves at least one tray entry, so a
     // notice is never lost; we only fall through to a card if the bundle genuinely created nothing.
-    if (!suppressedByConflictLetter && (triage.response_type === 'request_from_gp' || triage.response_type === 'request_from_practice')) {
+    //
+    // A conflict-of-interest ask does NOT skip this. The conflict letter owns only the conflict
+    // item; a full notice that also asks for other documents (Dr Akkas, 2026-11-30: English
+    // evidence, a Certificate of Good Standing and an amended SPPA-00 alongside the conflict
+    // statement) used to lose every one of them because the whole email was treated as "handled".
+    // skipConflictItems removes just the conflict ask from the tray.
+    var _isAhpraRequestNotice = triage.response_type === 'request_from_gp' || triage.response_type === 'request_from_practice';
+    var _s80ConflictOnly = false;
+    if (_isAhpraRequestNotice) {
       try {
         var _s80Country = await _resolveGpCountry(matchedGp.user_id);
         var _s80Officer = (triage.officer_name || triage.officer_email || emailMeta.sender)
           ? { name: triage.officer_name || '', email: triage.officer_email || emailMeta.sender || '' } : null;
         var _s80Extraction = await extractAhpraActionItems(emailMeta, { officer: _s80Officer, country: _s80Country });
         var _s80Bundle = await _createAhpraS80Bundle({ id: caseId, user_id: matchedGp.user_id }, emailMeta, sourceMsgId, _s80Extraction,
-          { sourceTrigger: 'ahpra_officer_email', officer: _s80Officer, country: _s80Country });
-        if (_s80Bundle && (_s80Bundle.created > 0 || _s80Bundle.skipped)) {
+          { sourceTrigger: 'ahpra_officer_email', officer: _s80Officer, country: _s80Country, skipConflictItems: suppressedByConflictLetter });
+        // The notice asked for nothing but the conflict statement: the conflict letter covers it.
+        _s80ConflictOnly = !!(_s80Bundle && _s80Bundle.reason === 'conflict_handled_by_letter');
+        if (_s80Bundle && !_s80ConflictOnly && (_s80Bundle.created > 0 || _s80Bundle.skipped)) {
           console.log('[AHPRA Email] request_from_gp -> s80 Who/How review tray:', JSON.stringify(_s80Bundle));
           await _logCaseEvent(caseId, null, 'system', 'AHPRA email received — documents requested',
             triage.summary, 'ahpra_email_pipeline', { officer_email: triage.officer_email || emailMeta.sender });
           return; // tray created — do NOT also create the lumped ahpra_correspondence card
         }
-        console.warn('[AHPRA Email] request_from_gp s80 bundle created nothing — falling back to a correspondence card');
+        if (!_s80ConflictOnly) console.warn('[AHPRA Email] request_from_gp s80 bundle created nothing — falling back to a correspondence card');
       } catch (_s80Err) {
         console.error('[AHPRA Email] request_from_gp s80-tray creation failed, falling back to a correspondence card:', _s80Err.message);
       }
+      // The tray could not be built for a notice that may hold more than the conflict ask: show
+      // the card after all. A visible overlap with the conflict letter beats a silent loss.
+      if (suppressedByConflictLetter && !_s80ConflictOnly) suppressedByConflictLetter = false;
     }
 
     var taskTitle = '';
@@ -23914,16 +23928,32 @@ async function handleAhpraRegistrationGranted(input) {
   var tracker = ahpraRegGranted.buildConditionsTrackerDueDates({ effectiveDate: effective, expiryDate: expiry, commencementDate: commencement, now: today });
   for (var ki = 0; ki < tracker.length; ki++) {
     var item = tracker[ki];
+    // The Compliance Team acknowledgement is the one tracker item that is work for the RSO
+    // now: one card that carries a ready message to the doctor (nothing is sent automatically).
+    var isAckItem = item.key === ahpraRegGranted.COMPLIANCE_ACK_KEY;
+    var trackerMeta = Object.assign({}, baseMeta, { conditions_tracker: true, tracker_key: item.key });
+    if (isAckItem) {
+      trackerMeta.ack_deadline = item.deadline || null;
+      trackerMeta.gp_message = registrationGrantedEmails.buildGpComplianceAckMessage({
+        gpFirstName: gpFirst, gpLastName: gpLast, gpName: gpName, gpEmail: profile.email,
+        registrationNumber: regNumber, effectiveDate: effective, deadline: item.deadline, today: today,
+        senderName: senderName
+      });
+    }
     await addTask('tracker:' + item.key, {
       task_type: 'followup',
-      title: item.title,
-      description: 'AHPRA conditions tracker (' + (regNumber || 'registration') + '). Due ' + fmt(item.due) + '.' +
-        (item.key === 'renewal' ? ' Registration expires ' + fmt(expiry) + '.' : '') +
-        (/_3m$|_5m$|_6m$|location/.test(item.key) && commencement ? ' Counted from commencement on ' + fmt(commencement) + '.' : '') +
-        (/acknowledge|compliance/.test(item.key) && effective ? ' Counted from the effective date ' + fmt(effective) + '.' : ''),
+      title: isAckItem ? 'Message ' + drLabel + ': have the AHPRA conditions been acknowledged to the Compliance Team?' : item.title,
+      description: isAckItem
+        ? 'The schedule of conditions gives the doctor 30 days' + (effective ? ' from ' + fmt(effective) : '') + ' to acknowledge the conditions to the AHPRA Compliance Team' +
+          (item.deadline ? ' (AHPRA deadline ' + fmt(item.deadline) + ')' : '') + '. The Compliance Team writes to the doctor, not to us, so ask the doctor: ' +
+          'has the Compliance Team written, and has the acknowledgement been sent? A draft message is ready on this card. ' +
+          'When the doctor confirms, file the Compliance Team email they forward and mark this complete.'
+        : 'AHPRA conditions tracker (' + (regNumber || 'registration') + '). Due ' + fmt(item.due) + '.' +
+          (item.key === 'renewal' ? ' Registration expires ' + fmt(expiry) + '.' : '') +
+          (/_3m$|_5m$|_6m$|location/.test(item.key) && commencement ? ' Counted from commencement on ' + fmt(commencement) + '.' : ''),
       priority: item.priority, status: item.status, due_date: item.due, related_stage: 'commencement',
       assignee: assignee, source_trigger: sourceTrigger,
-      metadata: Object.assign({}, baseMeta, { conditions_tracker: true, tracker_key: item.key }),
+      metadata: trackerMeta,
       _anyStatus: true,
       _actor: actor
     });
@@ -75823,6 +75853,31 @@ Return ONLY valid JSON with no markdown formatting:
     const rpMatch = await resolveAhpraCaseForEmail(rpMeta);
     if (!rpMatch.gpCase) { sendJson(res, 404, { ok: false, message: 'No GP case matched this email.', outcome: rpOutcome, subject: rpMeta.subject || '' }); return; }
     if (rpAdmin && !(await ensureAdminCaseAccess(rpAdmin, rpMatch.gpCase, res))) return;
+    // Repair: rebuild the Who/How review tray for a "provide further information" notice whose
+    // items were never created (Dr Akkas, 2026-11-30: the conflict-of-interest words routed the
+    // whole notice to the conflict letter and the other requests got no task). Same reader and
+    // same bundle as the live inbound path, keyed on the real Gmail message so it can never
+    // double up. When a conflict letter already exists the conflict ask is left to it.
+    if (rpBody && rpBody.rebuildTray === true) {
+      const rtCaseId = rpMatch.gpCase.id;
+      const rtLetter = await supabaseDbRequest('registration_tasks',
+        'select=id&case_id=eq.' + encodeURIComponent(rtCaseId) + '&task_type=eq.ahpra_conflict_letter&status=neq.cancelled&limit=1');
+      const rtHasLetter = !!(rtLetter.ok && Array.isArray(rtLetter.data) && rtLetter.data.length > 0);
+      const rtAddr = (String(rpMeta.sender || '').match(/[^\s<>"]+@[^\s<>"]+/) || [''])[0].toLowerCase();
+      const rtName = String(rpMeta.sender || '').replace(/<[^>]*>/g, '').replace(/"/g, '').trim();
+      const rtOfficer = rtAddr ? { name: rtName && rtName.indexOf('@') === -1 ? rtName : '', email: rtAddr } : null;
+      const rtCountry = await _resolveGpCountry(rpMatch.gpCase.user_id);
+      const rtExtraction = await extractAhpraActionItems(rpMeta, { officer: rtOfficer, country: rtCountry });
+      const rtBundle = await _createAhpraS80Bundle({ id: rtCaseId, user_id: rpMatch.gpCase.user_id }, rpMeta, rpMsgId, rtExtraction,
+        { sourceTrigger: 'ahpra_officer_email', officer: rtOfficer, country: rtCountry, skipConflictItems: rtHasLetter });
+      const rtCreated = (rtBundle && rtBundle.created) || 0;
+      if (rtCreated > 0) {
+        await _logCaseEvent(rtCaseId, null, 'note', 'AHPRA notice re-read', 'Created ' + rtCreated + ' item(s) in the review tray from the officer\'s email.', rpAdmin ? rpAdmin.email : 'reprocess');
+      }
+      const rtOk = rtCreated > 0 || !!(rtBundle && rtBundle.skipped);
+      sendJson(res, rtOk ? 200 : 502, { ok: rtOk, rebuildTray: true, created: rtCreated, skipped: !!(rtBundle && rtBundle.skipped), reason: (rtBundle && rtBundle.reason) || null, bundle_id: (rtBundle && rtBundle.bundleId) || null, deadline: (rtBundle && rtBundle.deadline) || null, extraction_failed: !!(rtExtraction && rtExtraction.failed), conflict_left_to_letter: rtHasLetter, matched: { case_id: rtCaseId, user_id: rpMatch.gpCase.user_id, method: rpMatch.method }, subject: rpMeta.subject || '' });
+      return;
+    }
     if (rpOutcome.kind !== 'granted') {
       sendJson(res, 409, { ok: false, message: 'This email is not a registration grant (' + (rpOutcome.kind || 'no outcome detected') + ').', outcome: rpOutcome, matched: { case_id: rpMatch.gpCase.id, user_id: rpMatch.gpCase.user_id, method: rpMatch.method }, subject: rpMeta.subject || '' });
       return;
