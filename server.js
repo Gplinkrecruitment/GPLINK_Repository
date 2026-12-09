@@ -43386,8 +43386,12 @@ async function sendStalledNudgeForPosition(pos) {
 // matching email (awaited, so it survives the serverless freeze at sendJson).
 // opts: { days, sourceTrigger, titlePrefix, actor }. Returns { position, email };
 // a failed send never throws, the caller decides whether to report it.
+// A doctor who has stopped proceeding (withdrew from their last live
+// application) is never chased: { skipped: 'not_proceeding' }, no task, no
+// email. Dr Deepika Ganesh got twelve weekly check-ins this way (2026-12-09).
 async function chaseStalledCase(c, opts) {
   var o = opts || {};
+  if (await gpHasStoppedProceeding(c.user_id)) return { skipped: 'not_proceeding' };
   var pos = await resolveGpJourneyPosition(c.user_id, c.stage, c.substage);
   var d = stalledChaseDescriptor(pos, o.days);
   await _createRegTask(c.id, {
@@ -44436,6 +44440,154 @@ function atsApplicationAwaitsPracticeDecision(a) {
   if (isCareerPlacementSecuredStatus(stat)) return false;
   return true;
 }
+
+// ── When an application ends, the work hanging off it ends too ──────────────
+// Owner 2026-12-09 (Dr Deepika Ganesh): her PKG application was moved to "Not
+// proceeding" on 5 Nov (reason gp_withdrew), yet five weeks later the Contracts
+// tab still listed both her contract rows ("Sent to GP" and "Awaiting practice
+// upload"), the Overview's "Do today" still asked the owner to review that
+// contract, and the weekly sweep had opened twelve identical "Weekly check-in"
+// tasks for her, emailing her a registration nudge each time. A kanban move only
+// ever rewrote ats_stage: nothing closed the contracts, interviews or practice
+// link, and the doctor-side contract guards read only `status` (still 'offer'),
+// so the contract was still signable.
+
+// True once an application is over without a placement: the doctor withdrew,
+// the practice declined, staff moved the card to Not proceeding, or the opening
+// was filled by someone else. Each signal is checked on its own because they
+// are written by different handlers; a staff kanban move rewrites ats_stage
+// only and leaves `status` as it was.
+function careerApplicationHasEnded(a) {
+  if (!a) return false;
+  if (a.withdrawn_at) return true;
+  if (String(a.ats_stage || '') === 'not_proceeding') return true;
+  var stat = normalizeCareerApplicationStatusKey(a.status);
+  return stat === 'withdrawn' || stat === 'not_proceeding' || stat === 'rejected' || stat === 'declined' || stat === 'offer_declined';
+}
+// Contract rows still in play. 'signed' is a placement record and 'void' is
+// already closed; neither is ever touched by the close-out.
+var CAREER_CONTRACT_OPEN_STATUSES = ['awaiting_upload', 'uploaded', 'sent_to_gp', 'changes_requested', 'practice_review'];
+// The chase tasks the stalled-GP sweeps open (weekly sweep + chase-nonresponders).
+var STALL_CHASE_SOURCE_TRIGGERS = ['weekly_checkin', 'stall_chase'];
+// The stage-event reasons that mean the DOCTOR walked away: the staff-recorded
+// one and the self-service one (kept distinct on purpose, see
+// ATS_GP_SELF_WITHDRAW_REASON).
+function atsIsGpWithdrawalReason(reason) {
+  var r = String(reason || '').trim();
+  return r === 'gp_withdrew' || r === ATS_GP_SELF_WITHDRAW_REASON;
+}
+function _closeoutTime(row) {
+  var t = Date.parse((row && (row.ats_stage_updated_at || row.updated_at || row.created_at)) || '');
+  return isNaN(t) ? 0 : t;
+}
+
+// A doctor has stopped proceeding when they have applied at least once, every
+// application has ended without a placement, and the most recent one ended
+// because THEY withdrew. A practice decline, an expired match or a filled
+// position leaves them still looking, so they keep their check-ins. Fails
+// open to false: a read error must never silence a real chase.
+async function gpHasStoppedProceeding(userId) {
+  if (!userId || !isSupabaseDbConfigured()) return false;
+  try {
+    var r = await supabaseDbRequest('gp_applications', 'select=id,status,ats_stage,withdrawn_at,match_outcome,ats_stage_updated_at,updated_at&user_id=eq.' + encodeURIComponent(userId) + '&limit=500');
+    if (!r.ok || !Array.isArray(r.data) || !r.data.length) return false;
+    var apps = r.data;
+    for (var i = 0; i < apps.length; i++) {
+      if (!careerApplicationHasEnded(apps[i])) return false; // still live, or placed
+    }
+    var latest = apps.slice().sort(function (a, b) { return _closeoutTime(b) - _closeoutTime(a); })[0];
+    if (latest.withdrawn_at || normalizeCareerApplicationStatusKey(latest.status) === 'withdrawn') return true;
+    var ev = await supabaseDbRequest('ats_stage_events', 'select=reason,created_at&application_id=eq.' + encodeURIComponent(latest.id) + '&to_stage=eq.not_proceeding&order=created_at.desc&limit=20');
+    var evs = (ev.ok && Array.isArray(ev.data)) ? ev.data.slice() : [];
+    if (!evs.length) return false;
+    evs.sort(function (a, b) { return _closeoutTime(b) - _closeoutTime(a); });
+    return atsIsGpWithdrawalReason(evs[0].reason);
+  } catch (e) {
+    console.error('[closeout] stopped-proceeding check failed for', userId, ':', e && e.message);
+    return false;
+  }
+}
+
+// Close the open stalled-GP chase tasks (weekly check-ins + stall chases) on a
+// doctor's case(s), with one timeline note per case. Returns how many closed.
+async function closeStallChasesForGp(userId, actor) {
+  var closed = 0;
+  if (!userId || !isSupabaseDbConfigured()) return closed;
+  var cr = await supabaseDbRequest('registration_cases', 'select=id&user_id=eq.' + encodeURIComponent(userId) + '&limit=20');
+  var cases = (cr.ok && Array.isArray(cr.data)) ? cr.data : [];
+  for (var i = 0; i < cases.length; i++) {
+    var caseId = cases[i].id;
+    var nowIso = new Date().toISOString();
+    var tr = await supabaseDbRequest('registration_tasks',
+      'case_id=eq.' + encodeURIComponent(caseId) + '&task_type=eq.chase&source_trigger=in.(' + STALL_CHASE_SOURCE_TRIGGERS.join(',') + ')&status=not.in.(completed,cancelled)', {
+        method: 'PATCH', headers: { Prefer: 'return=representation' },
+        body: { status: 'cancelled', completed_at: nowIso, completed_by: actor || 'system:not_proceeding', updated_at: nowIso }
+      });
+    var n = (tr.ok && Array.isArray(tr.data)) ? tr.data.length : 0;
+    if (!n) continue;
+    closed += n;
+    try {
+      await _logCaseEvent(caseId, null, 'note',
+        'Doctor not proceeding: ' + n + ' check-in task' + (n === 1 ? '' : 's') + ' closed',
+        'Every application has ended and the doctor withdrew from the last one, so the stalled-GP check-ins stop. They start again if the doctor applies for a new role.',
+        actor || 'system:not_proceeding');
+    } catch (e) { /* the note is a courtesy; the tasks are already closed */ }
+  }
+  return closed;
+}
+
+// Everything that hangs off an application which has just ended:
+//   1. open contract rows → 'void' (they leave the Contracts tab's live list,
+//      the Overview's "Do today", and can no longer be signed or uploaded);
+//   2. live interviews → cancelled, in both stores, with the Zoom meeting
+//      deleted (the same cancellation the doctor's own withdrawal does);
+//   3. the practice's approve / turn-down link → dead, unless the practice is
+//      the one who just ended it (their confirmation page must still load);
+//   4. when the doctor walked away from their last live application, their
+//      stalled-GP check-in tasks close as well.
+// Idempotent and never throws: every step is its own try/catch so one failure
+// cannot block the rest, or the stage move that called it.
+// opts: { actor, reason, userId }.
+async function closeOutEndedApplication(appId, opts) {
+  var o = opts || {};
+  var out = { contracts_voided: 0, interviews_cancelled: 0, chases_closed: 0 };
+  if (!appId || !isSupabaseDbConfigured()) return out;
+  var enc = encodeURIComponent(appId);
+  try {
+    var cr = await supabaseDbRequest('career_contracts', 'application_id=eq.' + enc + '&status=in.(' + CAREER_CONTRACT_OPEN_STATUSES.join(',') + ')', {
+      method: 'PATCH', headers: { Prefer: 'return=representation' },
+      body: { status: 'void', updated_at: new Date().toISOString() }
+    });
+    if (cr.ok && Array.isArray(cr.data)) out.contracts_voided = cr.data.length;
+  } catch (e) { console.error('[closeout] contract void failed for app', appId, ':', e && e.message); }
+  try {
+    var iv = await supabaseDbRequest('career_interviews', 'select=id,zoom_meeting_id&application_id=eq.' + enc + '&status=in.(scheduled,confirmed)');
+    var ivRows = (iv.ok && Array.isArray(iv.data)) ? iv.data : [];
+    var sc = await supabaseDbRequest('scheduled_calls', 'select=id,zoom_meeting_id&application_id=eq.' + enc + '&meeting_kind=eq.interview&status=in.(booked,invited)');
+    var scRows = (sc.ok && Array.isArray(sc.data)) ? sc.data : [];
+    var cancelIn = async function (table, row) {
+      var u = await supabaseDbRequest(table, 'id=eq.' + encodeURIComponent(row.id), { method: 'PATCH', body: { status: 'cancelled', updated_at: new Date().toISOString() } });
+      if (u && u.ok) out.interviews_cancelled++;
+      if (row.zoom_meeting_id && isZoomConfigured()) deleteZoomMeeting(row.zoom_meeting_id).catch(function () {});
+    };
+    for (var a = 0; a < ivRows.length; a++) await cancelIn('career_interviews', ivRows[a]);
+    for (var b = 0; b < scRows.length; b++) await cancelIn('scheduled_calls', scRows[b]);
+  } catch (e) { console.error('[closeout] interview cancel failed for app', appId, ':', e && e.message); }
+  if (!/^practice_/.test(String(o.actor || ''))) {
+    try {
+      await supabaseDbRequest('gp_applications', 'id=eq.' + enc, { method: 'PATCH', body: { practice_action_token: null } });
+    } catch (e) { console.error('[closeout] practice link clear failed for app', appId, ':', e && e.message); }
+  }
+  if (o.userId && atsIsGpWithdrawalReason(o.reason)) {
+    try {
+      if (await gpHasStoppedProceeding(o.userId)) out.chases_closed = await closeStallChasesForGp(o.userId, 'system:not_proceeding');
+    } catch (e) { console.error('[closeout] chase close failed for', o.userId, ':', e && e.message); }
+  }
+  if (out.contracts_voided || out.interviews_cancelled || out.chases_closed) {
+    console.log('[closeout] app ' + appId + ' ended (' + (o.reason || o.actor || 'no reason') + '): ' + JSON.stringify(out));
+  }
+  return out;
+}
 // Contact/location from a career_roles row's Zoho source_payload (mirrors the Medical Centres view).
 function atsPracticeContactFromJob(job) {
   var sp = (job && job.source_payload && typeof job.source_payload === 'object') ? job.source_payload : {};
@@ -45110,7 +45262,15 @@ async function atsUpdateApplicationStageRow(appId, stage, notes, actor, reason) 
     if (a) { prevStage = a.ats_stage || ''; Object.assign(a, patch); updated = a; }
   }
   if (updated) await atsRecordStageEvent(appId, prevStage, stage, actor, reason);
-  return updated ? { row: updated, prevStage: prevStage } : null;
+  // Every road into Not proceeding (the staff dropdown, the doctor's own
+  // withdrawal, a practice decline) closes the work hanging off the
+  // application. A no-op resave of an already-closed card does nothing.
+  var closedOut = null;
+  if (updated && stage === 'not_proceeding' && prevStage !== 'not_proceeding') {
+    try { closedOut = await closeOutEndedApplication(appId, { actor: actor, reason: reason, userId: updated.user_id }); }
+    catch (e) { console.error('[ats] close-out failed for app', appId, ':', e && e.message); }
+  }
+  return updated ? { row: updated, prevStage: prevStage, closedOut: closedOut } : null;
 }
 // AI Matching (Task 7): optional `reason` — a free-text (or fixed-vocabulary,
 // e.g. 'gp_withdrew') string stored on the stage-event row when staff move a
@@ -46811,6 +46971,10 @@ async function redirectOthersForJob(jobId, hiredAppId) {
 
         await atsRecordStageEvent(roRow.id, roRow.ats_stage, 'not_proceeding', 'system');
         result.redirected++;
+        // Their contracts and practice link close with the opening (this patch
+        // bypasses atsUpdateApplicationStageRow, which does it for every other
+        // road into not_proceeding). Never throws.
+        await closeOutEndedApplication(roRow.id, { actor: 'system', reason: 'position_filled', userId: roRow.user_id });
 
         // Cancel any live scheduled interviews for this application (review
         // fix, IMPORTANT #2) — an interview for a filled position must not
@@ -54060,7 +54224,8 @@ async function handleApi(req, res, pathname) {
         // Resolve where the GP really is before opening the task and emailing:
         // the stored stage is 'myintealth' from signup even for a doctor who
         // never finished the onboarding wizard (see resolveGpJourneyPosition).
-        await chaseStalledCase(wsC, { days: 14, sourceTrigger: 'weekly_checkin', titlePrefix: 'Weekly check-in \u2014 ', actor: 'system' });
+        var wsRun = await chaseStalledCase(wsC, { days: 14, sourceTrigger: 'weekly_checkin', titlePrefix: 'Weekly check-in \u2014 ', actor: 'system' });
+        if (wsRun && wsRun.skipped) { wsSkipped++; continue; }
         wsCreated++;
       }
 
@@ -54543,6 +54708,7 @@ async function handleApi(req, res, pathname) {
           // for the stage the GP is REALLY on; an onboarding dropout gets the
           // step-accurate wizard email instead (see chaseStalledCase).
           var stRun = await chaseStalledCase(stCase, { days: chStallDays, sourceTrigger: 'stall_chase', actor: 'system:chase' });
+          if (stRun && stRun.skipped) continue; // doctor not proceeding: no task, no email
           if (!stRun.email || (!stRun.email.ok && !stRun.email.skipped)) chErrors.push('gp_mail:' + stCase.id);
           chChased.gp++;
         }
@@ -58348,7 +58514,7 @@ async function handleApi(req, res, pathname) {
     // would still report 'upload', letting a stale link keep driving an
     // upload flow for an application that is no longer active.
     const poStatusKey = normalizeCareerApplicationStatusKey(poCtx.app.status);
-    const poAppTerminal = poStatusKey === 'not_proceeding' || isCareerPlacementSecuredStatus(poStatusKey);
+    const poAppTerminal = careerApplicationHasEnded(poCtx.app) || isCareerPlacementSecuredStatus(poStatusKey);
     let poState = 'done', poContractId, poUploadToken;
     if (poAppTerminal) {
       poState = 'done';
@@ -59139,11 +59305,32 @@ async function handleApi(req, res, pathname) {
     if (!ccRes.ok) { sendJson(res, 502, { ok: false, message: 'Could not load contracts.' }); return; }
     const ccRows = Array.isArray(ccRes.data) ? ccRes.data.slice() : [];
 
+    // Closed rows (owner 2026-12-09, Dr Deepika Ganesh): a void row, or an
+    // unsigned contract whose application has ended (the doctor is not
+    // proceeding), is history, not work. It stays readable under "Closed" on
+    // the tab but never sorts first or counts towards the red "!".
+    const ccAppIds = Array.from(new Set(ccRows.map((r) => r.application_id).filter(Boolean)));
+    const ccAppMap = {};
+    for (let cai = 0; cai < ccAppIds.length; cai += 200) {
+      const caChunk = ccAppIds.slice(cai, cai + 200);
+      const caList = caChunk.map((id) => '"' + String(id).replace(/"/g, '') + '"').join(',');
+      const caRes = await supabaseDbRequest('gp_applications', 'select=id,status,ats_stage,withdrawn_at&id=in.(' + encodeURIComponent(caList) + ')&limit=2000');
+      ((caRes.ok && caRes.data) || []).forEach((a) => { ccAppMap[a.id] = a; });
+    }
+    const ccClosedReason = (row) => {
+      if (String(row.status) === 'void') return 'void';
+      if (String(row.status) !== 'signed' && careerApplicationHasEnded(ccAppMap[row.application_id])) return 'not_proceeding';
+      return '';
+    };
+
     // The `order` param above is a no-op against the in-test PostgREST
     // emulator (it ignores `order`, same as every other career_contracts
     // helper in this file), so this JS sort is load-bearing, not decorative.
     const CC_PRIORITY_STATUSES = new Set(['uploaded', 'changes_requested']);
     ccRows.sort((a, b) => {
+      const ac = ccClosedReason(a) ? 1 : 0;
+      const bc = ccClosedReason(b) ? 1 : 0;
+      if (ac !== bc) return ac - bc;
       const ap = CC_PRIORITY_STATUSES.has(String(a.status)) ? 0 : 1;
       const bp = CC_PRIORITY_STATUSES.has(String(b.status)) ? 0 : 1;
       if (ap !== bp) return ap - bp;
@@ -59210,13 +59397,16 @@ async function handleApi(req, res, pathname) {
         offerLetterSignedUrl: offerLetterSignedUrl,
         contractSignedAt: row.contract_signed_at || null,
         offerLetterSignedAt: row.offer_letter_signed_at || null,
-        documents: careerContractDocuments(row).map((d) => ({ key: d.key, label: d.label, signed: d.signed }))
+        documents: careerContractDocuments(row).map((d) => ({ key: d.key, label: d.label, signed: d.signed })),
+        closed: !!ccClosedReason(row),
+        closedReason: ccClosedReason(row)
       };
     }));
 
     // `needsReview` drives the red "!" on the Contracts nav tab — the count of
-    // rows the CEO must act on right now. Same statuses the list sorts first by.
-    const ccNeedsReview = ccContracts.filter((c) => CC_PRIORITY_STATUSES.has(String(c.status))).length;
+    // rows the CEO must act on right now. Same statuses the list sorts first by,
+    // and never a closed row.
+    const ccNeedsReview = ccContracts.filter((c) => !c.closed && CC_PRIORITY_STATUSES.has(String(c.status))).length;
 
     sendJson(res, 200, { ok: true, contracts: ccContracts, needsReview: ccNeedsReview });
     return;
@@ -59327,7 +59517,7 @@ async function handleApi(req, res, pathname) {
       // to 'offer' and email out a contract for a dead application.
       if (cdApp) {
         const cdAppStatusKey = normalizeCareerApplicationStatusKey(cdApp.status);
-        if (cdAppStatusKey === 'withdrawn' || cdAppStatusKey === 'not_proceeding' || isCareerPlacementSecuredStatus(cdAppStatusKey)) {
+        if (careerApplicationHasEnded(cdApp) || isCareerPlacementSecuredStatus(cdAppStatusKey)) {
           sendJson(res, 409, { ok: false, code: 'application_terminal', message: 'This application is no longer active — the contract cannot be sent.' });
           return;
         }
@@ -59480,7 +59670,7 @@ async function handleApi(req, res, pathname) {
     // to practice_review and email out a consent request for a dead application.
     if (chdApp) {
       const chdAppStatusKey = normalizeCareerApplicationStatusKey(chdApp.status);
-      if (chdAppStatusKey === 'withdrawn' || chdAppStatusKey === 'not_proceeding' || isCareerPlacementSecuredStatus(chdAppStatusKey)) {
+      if (careerApplicationHasEnded(chdApp) || isCareerPlacementSecuredStatus(chdAppStatusKey)) {
         sendJson(res, 409, { ok: false, code: 'application_terminal', message: 'This application is no longer active.' });
         return;
       }
@@ -63899,7 +64089,7 @@ async function handleApi(req, res, pathname) {
     // secured application — that's the legitimate post-placement state, so it
     // keeps being returned (offer-review needs it to show the signed copy).
     const ccAppStatusKey = normalizeCareerApplicationStatusKey(ccApp.status);
-    const ccAppTerminal = ccAppStatusKey === 'withdrawn' || ccAppStatusKey === 'not_proceeding' || isCareerPlacementSecuredStatus(ccAppStatusKey);
+    const ccAppTerminal = careerApplicationHasEnded(ccApp) || isCareerPlacementSecuredStatus(ccAppStatusKey);
     if (ccAppTerminal && String(ccContract.status) !== 'signed') {
       sendJson(res, 200, { ok: true, contract: null });
       return;
@@ -63985,7 +64175,7 @@ async function handleApi(req, res, pathname) {
     // Terminal-application guard — a withdrawn/not_proceeding/secured GP must
     // never mint a fresh sign-upload URL. Runs before any storage/DB work.
     const suAppStatusKey = normalizeCareerApplicationStatusKey(suApp.status);
-    if (suAppStatusKey === 'withdrawn' || suAppStatusKey === 'not_proceeding' || isCareerPlacementSecuredStatus(suAppStatusKey)) {
+    if (careerApplicationHasEnded(suApp) || isCareerPlacementSecuredStatus(suAppStatusKey)) {
       sendJson(res, 409, { ok: false, code: 'application_terminal', message: 'This application is no longer active.' });
       return;
     }
@@ -64119,7 +64309,7 @@ async function handleApi(req, res, pathname) {
     const siApp = await getOwnedCareerApplicationRow(siAppId, siUserId);
     if (!siApp) { sendJson(res, 404, { ok: false, message: 'Application not found.' }); return; }
     const siAppStatusKey = normalizeCareerApplicationStatusKey(siApp.status);
-    if (siAppStatusKey === 'withdrawn' || siAppStatusKey === 'not_proceeding' || isCareerPlacementSecuredStatus(siAppStatusKey)) {
+    if (careerApplicationHasEnded(siApp) || isCareerPlacementSecuredStatus(siAppStatusKey)) {
       sendJson(res, 409, { ok: false, code: 'application_terminal', message: 'This application is no longer active.' });
       return;
     }
@@ -64253,7 +64443,7 @@ async function handleApi(req, res, pathname) {
     // call would overwrite a withdrawn application and secure the placement
     // anyway. Runs before ANY storage/DB work, including the CAS PATCH below.
     const fsAppStatusKey = normalizeCareerApplicationStatusKey(fsApp.status);
-    if (fsAppStatusKey === 'withdrawn' || fsAppStatusKey === 'not_proceeding' || isCareerPlacementSecuredStatus(fsAppStatusKey)) {
+    if (careerApplicationHasEnded(fsApp) || isCareerPlacementSecuredStatus(fsAppStatusKey)) {
       sendJson(res, 409, { ok: false, code: 'application_terminal', message: 'This application is no longer active.' });
       return;
     }
@@ -64518,7 +64708,7 @@ async function handleApi(req, res, pathname) {
     // never be able to open a change-request round-trip. Runs before any
     // storage/DB work.
     const rcAppStatusKey = normalizeCareerApplicationStatusKey(rcApp.status);
-    if (rcAppStatusKey === 'withdrawn' || rcAppStatusKey === 'not_proceeding' || isCareerPlacementSecuredStatus(rcAppStatusKey)) {
+    if (careerApplicationHasEnded(rcApp) || isCareerPlacementSecuredStatus(rcAppStatusKey)) {
       sendJson(res, 409, { ok: false, code: 'application_terminal', message: 'This application is no longer active.' });
       return;
     }
@@ -78642,7 +78832,8 @@ Return ONLY valid JSON with no markdown formatting:
       if (existingRes.ok && Array.isArray(existingRes.data) && existingRes.data.length > 0) { skipped++; continue; }
       // Same chase as the daily cron: resolve the GP's real position first so an
       // onboarding dropout is never told to "Continue MyIntealth".
-      await chaseStalledCase(c, { days: 14, sourceTrigger: 'weekly_checkin', titlePrefix: 'Weekly check-in — ', actor: 'system' });
+      const run = await chaseStalledCase(c, { days: 14, sourceTrigger: 'weekly_checkin', titlePrefix: 'Weekly check-in — ', actor: 'system' });
+      if (run && run.skipped) { skipped++; continue; }
       created++;
     }
     // Auto-escalate tasks 3+ days past due
@@ -86106,7 +86297,7 @@ Return ONLY valid JSON with no markdown formatting:
       ovRows(supabaseDbRequest('career_roles', 'select=id,job_status,is_active&limit=3000')),
       ovRows(supabaseDbRequest('practices', 'select=id,is_active&limit=3000')),
       ovRows(supabaseDbRequest('placements', 'select=id,practice_name,location,start_date,status,placed_at,created_at&order=created_at.desc&limit=200')),
-      ovRows(supabaseDbRequest('career_contracts', 'select=id,user_id,status,contract_filename,ai_review,sent_to_gp_at,created_at&order=created_at.desc&limit=50')),
+      ovRows(supabaseDbRequest('career_contracts', 'select=id,user_id,application_id,status,contract_filename,ai_review,sent_to_gp_at,created_at&order=created_at.desc&limit=50')),
       ovRows(supabaseDbRequest('incoming_email_todos', 'select=id,sender_email,subject,ai_urgency,ai_summary,matched_user_id,gmail_message_id,created_at,resolved_at&resolved_at=is.null&ai_urgency=eq.urgent&order=created_at.desc&limit=10')),
       // limit 3 (spec says 1): a manual review saved without a snapshot must
       // not hide the campaign numbers from the one just before it.
@@ -86117,6 +86308,18 @@ Return ONLY valid JSON with no markdown formatting:
       // Documents waiting on a human = the review queue's definition (open doc_review / flagged_doc tasks).
       ovRows(supabaseDbRequest('registration_tasks', 'select=id,case_id,title,task_type,related_document_key,created_at&' + ATS_DOC_REVIEW_OPEN_FILTER + '&order=created_at.desc&limit=500'))
     ]);
+    // A contract on an application that has ended (the doctor is not
+    // proceeding) is not "Do today" work: tag it so the builder drops it.
+    try {
+      var ovContractAppIds = Array.from(new Set(ovContracts.map(function (k) { return k && k.application_id; }).filter(Boolean)));
+      if (ovContractAppIds.length) {
+        var ovCaList = ovContractAppIds.map(function (id) { return '"' + String(id).replace(/"/g, '') + '"'; }).join(',');
+        var ovCaRows = await ovRows(supabaseDbRequest('gp_applications', 'select=id,status,ats_stage,withdrawn_at&id=in.(' + encodeURIComponent(ovCaList) + ')&limit=200'));
+        var ovCaMap = {};
+        ovCaRows.forEach(function (a) { ovCaMap[a.id] = a; });
+        ovContracts.forEach(function (k) { if (k && ovCaMap[k.application_id]) k.application_ended = careerApplicationHasEnded(ovCaMap[k.application_id]); });
+      }
+    } catch (e) { /* the overview carries on; void rows are still filtered */ }
     var ovHazelStatus = null;
     if (ovHazelCfg) { try { ovHazelStatus = await ceoHazelStatus(ovHazelCfg); } catch (e) { ovHazelStatus = null; } }
     var ovSnapshot = (ovSnapRes && Array.isArray(ovSnapRes.rows) ? ovSnapRes.rows : []).find(function (r) { return r && r.snapshot; }) || null;
@@ -89744,6 +89947,7 @@ Return ONLY valid JSON with no markdown formatting:
       }
     }
     sendJson(res, 200, Object.assign({ ok: true, application: updatedAP ? atsApplicationToCard(updatedAP, null) : null },
+      (upAP && upAP.closedOut) ? { closed_out: upAP.closedOut } : {},
       apJustHired ? { redirected: apRedirected, positions: apPositions } : {}));
     return;
   }
@@ -95067,6 +95271,11 @@ module.exports.__testUtils = {
   atsCandidateListRow,
   atsUpdateApplicationStageRow,
   atsRecordStageEvent,
+  careerApplicationHasEnded,
+  gpHasStoppedProceeding,
+  closeOutEndedApplication,
+  closeStallChasesForGp,
+  chaseStalledCase,
   isCareerLocked,
   computeCareerStrikes,
   evaluateCareerLocks,

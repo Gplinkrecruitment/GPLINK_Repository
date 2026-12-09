@@ -462,8 +462,10 @@ describe('after-action refreshes repaint in place', () => {
   });
 
   it('every modified bundle carries the 20261029b buster (js/* is immutable-cached for a year)', () => {
-    ['ceo-ats-shared', 'ceo-ats-jobs', 'ceo-ats-practices', 'ceo-ats-meetings', 'ceo-ats-matching', 'ceo-ats-contracts', 'ceo-review-queue']
+    ['ceo-ats-shared', 'ceo-ats-jobs', 'ceo-ats-practices', 'ceo-ats-meetings', 'ceo-ats-matching', 'ceo-review-queue']
       .forEach((f) => expect(html).toContain('<script src="/js/' + f + '.js?v=20261029b"></script>'));
+    // ceo-ats-contracts moved on alone (2026-12-09, closed contracts fold).
+    expect(html).toContain('<script src="/js/ceo-ats-contracts.js?v=20261209a"></script>');
     // ceo-ats-candidates moved on alone (2026-11-27, "Release · ID to follow").
     expect(html).toContain('<script src="/js/ceo-ats-candidates.js?v=20261129a"></script>');
     // The Leads tab was rebuilt on 2026-10-30 (around Hazel) and keeps being

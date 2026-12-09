@@ -481,9 +481,27 @@
     });
   }
 
+  // Closed rows (server `closed`: void, or the doctor is not proceeding) are
+  // history, not work: they sit in a folded "Closed" section under the live
+  // list instead of mixing in with it (owner 2026-12-09, Dr Deepika Ganesh).
+  function listHtml() {
+    var live = state.contracts.filter(function (c) { return !c.closed; });
+    var closed = state.contracts.filter(function (c) { return !!c.closed; });
+    var hasOpenClosed = closed.some(function (c) { return c.id === state.expanded; });
+    return (live.length
+        ? '<div style="display:grid;gap:12px">' + live.map(cardHtml).join('') + '</div>'
+        : ATS.emptyHtml('No contracts need you right now.')) +
+      (closed.length
+        ? '<details class="ats-contracts-closed" style="margin-top:18px"' + (hasOpenClosed ? ' open' : '') + '>' +
+            '<summary style="cursor:pointer;font-size:13px;color:var(--ats-dim)">Closed · ' + closed.length + '</summary>' +
+            '<div style="display:grid;gap:12px;margin-top:12px;opacity:.75">' + closed.map(cardHtml).join('') + '</div>' +
+          '</details>'
+        : '');
+  }
+
   function render(el) {
     if (!state.contracts.length) { el.innerHTML = ATS.emptyHtml('No contracts yet.'); return; }
-    el.innerHTML = '<div style="display:grid;gap:12px">' + state.contracts.map(cardHtml).join('') + '</div>';
+    el.innerHTML = listHtml();
     // Load the inline contract for whichever card is open. Deliberately only
     // the expanded one — fetching + text-extracting every contract in the list
     // on every render would be a lot of storage reads for documents nobody
@@ -516,6 +534,8 @@
     if (withLetter && c.status === 'sent_to_gp' && !!c.contractSignedAt !== !!c.offerLetterSignedAt) {
       smLabel += c.offerLetterSignedAt ? ' · letter signed' : ' · contract signed';
     }
+    // Closed because the doctor is not proceeding: say that, not the stale status.
+    if (c.closedReason === 'not_proceeding') { sm = { label: 'Doctor not proceeding', mod: 'muted' }; smLabel = sm.label; }
     var vm = verdictMeta(c.ai_review && c.ai_review.overall);
     var head = '' +
       '<div class="ats-card-title" style="justify-content:space-between;cursor:pointer" data-toggle="' + ATS.escAttr(c.id) + '">' +

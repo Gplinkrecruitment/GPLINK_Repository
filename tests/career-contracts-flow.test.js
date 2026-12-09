@@ -940,14 +940,14 @@ describe('practice offer decision + contract upload (Task 10, live-boot)', () =>
     const uploadToken = ext.body.uploadToken;
     expect(db.career_contracts.find((c) => c.id === contractId).status).toBe('awaiting_upload');
 
-    // 2. The practice (or CEO/GP path) later declines the application. The
-    // decline branch only touches gp_applications/ats_stage — it never voids
-    // or otherwise touches the career_contracts row, so the contract is left
-    // sitting in awaiting_upload while the application itself is terminal.
+    // 2. The practice (or CEO/GP path) later declines the application. Since
+    // 2026-12-09 (Dr Deepika Ganesh) every move into not_proceeding closes the
+    // work hanging off the application, so the awaiting_upload contract is
+    // voided instead of being left behind on a terminal application.
     const dec = await apiPost('/api/practice/offer/decision', { token: tok, action: 'decline' });
     expect(dec.status).toBe(200);
     expect(appRow(APP_DECLINE_AFTER_OFFER).status).toBe('not_proceeding');
-    expect(db.career_contracts.find((c) => c.id === contractId).status).toBe('awaiting_upload');
+    expect(db.career_contracts.find((c) => c.id === contractId).status).toBe('void');
 
     // 3. Application-scoped context (the post-interview token) must report the
     // application-terminal state, NOT 'upload' — a declined application can
@@ -1584,7 +1584,9 @@ describe('CEO Contracts queue — wiring (Task 12)', () => {
     const idx = SERVER_SRC.indexOf("if (cdAction === 'submit_to_gp')");
     expect(idx).toBeGreaterThan(-1);
     const branch = SERVER_SRC.slice(idx, idx + 3000);
-    const guardIdx = branch.search(/cdAppStatusKey === 'withdrawn' \|\| cdAppStatusKey === 'not_proceeding' \|\| isCareerPlacementSecuredStatus\(cdAppStatusKey\)/);
+    // careerApplicationHasEnded covers withdrawn / not_proceeding by status AND
+    // a card staff moved to not_proceeding whose status was never rewritten.
+    const guardIdx = branch.search(/careerApplicationHasEnded\(cdApp\) \|\| isCareerPlacementSecuredStatus\(cdAppStatusKey\)/);
     const contractPatchIdx = branch.indexOf("status: 'sent_to_gp'");
     expect(guardIdx).toBeGreaterThan(-1);
     expect(contractPatchIdx).toBeGreaterThan(-1);
@@ -1646,7 +1648,7 @@ describe('CEO Contracts tab UI (Task 12)', () => {
     // Bumped 2026-08-05 for the inline contract reader + red highlighting.
     // JS is served with max-age=3600, so a stale pin here means the owner keeps
     // getting the previous file for an hour after a deploy.
-    expect(CEO_HTML).toContain('/js/ceo-ats-contracts.js?v=20261029b');
+    expect(CEO_HTML).toContain('/js/ceo-ats-contracts.js?v=20261209a');
     expect(CEO_HTML).not.toContain('/js/ceo-ats-contracts.js?v=20260805c');
   });
 
@@ -1895,11 +1897,17 @@ describe('CEO Contracts queue — live-boot (Task 12)', () => {
     expect(ids).toEqual([
       'contract-t12-return',          // uploaded, 20 min ago — priority group, newest
       'contract-t12-changes',         // changes_requested, 40 min ago — priority group
-      'contract-t12-withdrawn-app',   // uploaded, 45 min ago — priority group
       'contract-t12-uploaded',        // uploaded, 50 min ago — priority group, oldest
-      'contract-t12-void',            // void, 30 min ago — non-priority, but newer than "signed" below
-      'contract-t12-signed'           // signed, 60 min ago — non-priority, oldest overall
+      'contract-t12-signed',          // signed, 60 min ago — non-priority
+      // Closed rows last (2026-12-09); inside that group the usual ordering
+      // still applies (uploaded before void).
+      'contract-t12-withdrawn-app',   // uploaded, 45 min ago, application withdrawn — closed
+      'contract-t12-void'             // void, 30 min ago — closed
     ]);
+    const byId = Object.fromEntries(r.body.contracts.map((c) => [c.id, c]));
+    expect(byId['contract-t12-withdrawn-app']).toMatchObject({ closed: true, closedReason: 'not_proceeding' });
+    expect(byId['contract-t12-void']).toMatchObject({ closed: true, closedReason: 'void' });
+    expect(byId['contract-t12-uploaded']).toMatchObject({ closed: false, closedReason: '' });
 
     const uploaded = r.body.contracts.find((c) => c.id === 'contract-t12-uploaded');
     expect(uploaded.gpName).toBe('Priya Nair');
