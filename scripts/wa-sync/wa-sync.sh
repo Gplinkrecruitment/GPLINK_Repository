@@ -17,6 +17,7 @@ say() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" | tee -a "$LOG"; }
 if [ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -gt 400 ]; then tail -200 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"; fi
 
 read_tab() { /usr/bin/osascript -l JavaScript "$DIR/run.jxa.js" "$DIR/export-in-page.js" "$1" > "$OUT" 2>"$CONF/last-error.txt"; }
+detail_of() { sed -n 's/.*"detail":"\([^"]*\)".*/\1/p' "$OUT" 2>/dev/null | head -1 | cut -c1-240; }
 err_of() { sed -n 's/^{"error":"\([a-z_]*\)".*/\1/p' "$OUT" | head -1; }
 
 read_tab open
@@ -37,7 +38,8 @@ if ! grep -q '"chats":\[' "$OUT" 2>/dev/null; then
   case "$E" in
     chrome_not_running) say "skipped: Chrome is not open" ;;
     no_whatsapp_tab)    say "skipped: no WhatsApp Web tab and no Chrome window to open one in" ;;
-    apple_events_off)   say "BLOCKED: in Chrome turn on View > Developer > Allow JavaScript from Apple Events" ;;
+    apple_events_off)   say "BLOCKED: Chrome refused. Check View > Developer > Allow JavaScript from Apple Events in the profile that has WhatsApp open. Chrome said: $(detail_of)" ;;
+    execute_failed)     say "failed: Chrome would not run the reader. Chrome said: $(detail_of)" ;;
     not_ready|no_chats|opened_tab) say "skipped: WhatsApp Web is not loaded or not signed in (open web.whatsapp.com and link the phone)" ;;
     *) say "failed: ${E:-no output} $(head -c 200 "$CONF/last-error.txt" 2>/dev/null)" ;;
   esac

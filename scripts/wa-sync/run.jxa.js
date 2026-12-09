@@ -31,17 +31,17 @@ function run(argv) {
   var se = Application('System Events');
   if (!se.processes.whose({ name: 'Google Chrome' }).length) return mayOpen ? openBackground() : out({ error: 'chrome_not_running' });
   var chrome = Application('Google Chrome');
-  var tab = null;
+  var found = [];
   var wins = chrome.windows();
-  for (var i = 0; i < wins.length && !tab; i++) {
+  for (var i = 0; i < wins.length; i++) {
     var tabs = wins[i].tabs();
     for (var j = 0; j < tabs.length; j++) {
       var url = '';
       try { url = String(tabs[j].url()); } catch (e) { url = ''; }
-      if (/^https:\/\/web\.whatsapp\.com\//.test(url)) { tab = tabs[j]; break; }
+      if (/^https:\/\/web\.whatsapp\.com\//.test(url)) found.push(tabs[j]);
     }
   }
-  if (!tab) {
+  if (!found.length) {
     if (!mayOpen) return out({ error: 'no_whatsapp_tab' });
     if (!wins.length) return openBackground();
     // A new tab at the end of the first window, without switching to it.
@@ -61,11 +61,19 @@ function run(argv) {
     'if(n)s.nonce=n.nonce||n.getAttribute("nonce")||"";s.textContent=' + JSON.stringify(pageCode) + ';' +
     '(document.head||d).appendChild(s);s.remove();var r=d.getAttribute("' + ATTR + '");d.removeAttribute("' + ATTR + '");' +
     'return r||JSON.stringify({error:(document.readyState==="complete"&&n)?"blocked_by_page":"not_ready"});})();';
-  try {
-    var res = tab.execute({ javascript: loader });
-    return (typeof res === 'string' && res) ? res : out({ error: 'no_result' });
-  } catch (e) {
-    var msg = String((e && e.message) || e);
-    return out({ error: /Apple ?Events|JavaScript/i.test(msg) ? 'apple_events_off' : 'execute_failed', detail: msg.slice(0, 200) });
+  // Try every WhatsApp tab: the Apple-Events setting is per Chrome profile, so
+  // a tab in another profile's window can refuse while another one works.
+  // Chrome's own words are kept in "detail" so the log says what really happened.
+  var last = out({ error: 'no_result' });
+  for (var k = 0; k < found.length; k++) {
+    try {
+      var res = found[k].execute({ javascript: loader });
+      if (typeof res === 'string' && /"chats":\[/.test(res)) return res;
+      if (typeof res === 'string' && res) last = res;
+    } catch (e) {
+      var msg = String((e && e.message) || e);
+      last = out({ error: /through AppleScript is turned off|Allow JavaScript from Apple Events/i.test(msg) ? 'apple_events_off' : 'execute_failed', detail: msg.replace(/["\\]/g, "'").slice(0, 300), tabs: found.length });
+    }
   }
+  return last;
 }
