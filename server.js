@@ -44292,6 +44292,9 @@ async function sendAccountReleasedWhatsApp(userId) {
 // whole idVerification object on every upload, so a marker there would vanish.
 const ID_REQUEST_TASK_KIND = 'id_request';
 const ID_REQUEST_UPLOAD_PATH = '/pages/onboarding.html?id=1';
+// Actor recorded when the DOCTOR deferred the ID in the wizard ("I'll add my
+// ID later", Dec 2026) rather than staff releasing a held account.
+const ID_REQUEST_ACTOR_ONBOARDING = 'system:onboarding';
 
 async function findOpenIdRequestTasks(caseId) {
   if (!caseId) return [];
@@ -44311,7 +44314,9 @@ async function openIdRequestTask(userId, actor, reason) {
   return _createRegTask(regCase.id, {
     task_type: 'chase',
     title: 'Upload a copy of your passport or driver\'s licence',
-    description: 'Account released before the ID check was complete. The doctor still needs to upload a clear copy of their passport or driver\'s licence.' + (reason ? ' Reason: ' + reason : ''),
+    description: (actor === ID_REQUEST_ACTOR_ONBOARDING
+      ? 'The doctor finished onboarding and chose to add their ID later. They still need to upload a clear copy of their passport or driver\'s licence before they are introduced to a practice.'
+      : 'Account released before the ID check was complete. The doctor still needs to upload a clear copy of their passport or driver\'s licence.' + (reason ? ' Reason: ' + reason : '')),
     priority: 'high',
     status: 'waiting_on_gp',
     related_stage: 'onboarding',
@@ -50826,7 +50831,9 @@ async function atsProdCandidateFacts(regCase) {
       fieldsFilled: completed ? 1 : atsOnboardingFractionFilled(ob),
       qualCountry: prof.qualification_country || ob.country || prof.registration_country || '',
       specialty: atsSpecialtyFromOnboarding(ob),
-      target: prof.target_arrival_date || ob.targetDate || 'Not set',
+      // "I'm not sure yet" (Dec 2026) only means something while no date is set:
+      // the account page can add a date later without clearing the flag.
+      target: prof.target_arrival_date || ob.targetDate || (ob.targetDateUnsure === true ? 'Not sure yet' : 'Not set'),
       city: prof.preferred_city || ob.preferredCity || '',
       family: ob.whoMoving || (prof.who_moving || ''),
       // A file on record only counts as verified when the onboarding scan did
@@ -50839,11 +50846,14 @@ async function atsProdCandidateFacts(regCase) {
       })(),
       idNeedsReview: (function () {
         var idSt = String((ob.idVerification && ob.idVerification.status) || '');
-        return !!idSt && idSt !== 'verified' && idSt !== 'approved' && idSt !== 'scanning';
+        // 'requested' = the ID is owed by the doctor ("I'll add my ID later",
+        // or staff "Release · ID to follow"). Nothing for staff to review
+        // yet, so it reads "Pending", not a red "Needs review".
+        return !!idSt && idSt !== 'verified' && idSt !== 'approved' && idSt !== 'scanning' && idSt !== 'requested';
       })(),
       idExpired: !!(ob.idVerification && ob.idVerification.expired),
       idStatus: String((ob.idVerification && ob.idVerification.status) || ''),
-      idRequestedAt: (ob.idVerification && ob.idVerification.rejectedAt) || '',
+      idRequestedAt: (ob.idVerification && (ob.idVerification.rejectedAt || ob.idVerification.requestedAt)) || '',
       idRejectReason: (ob.idVerification && ob.idVerification.rejectReason) || '',
       idStaffUploadedAt: (ob.idVerification && ob.idVerification.staffUploadedAt) || '',
       accountReviewReason: ceoReviewQueue.accountReviewReason(ob),
@@ -69517,6 +69527,9 @@ async function handleApi(req, res, pathname) {
         }
         if (body.preferredCity) profileUpdate.preferred_city = body.preferredCity;
         if (body.targetDate) profileUpdate.target_arrival_date = body.targetDate;
+        // "I'm not sure yet" (Dec 2026): no date is a valid answer. Clear any
+        // date left from an earlier pass so staff never read a stale one.
+        else if (body.targetDateUnsure === true) profileUpdate.target_arrival_date = ''; // column is NOT NULL: null would reject the whole profile save
         if (body.whoMoving) profileUpdate.who_moving = body.whoMoving;
         // A "Just me" / "Me & partner" GP was saved with children_count 1-2
         // (the counter defaults to 1), skewing housing + staff summaries.
@@ -69532,6 +69545,24 @@ async function handleApi(req, res, pathname) {
           headers: { Prefer: 'return=minimal' },
           body: profileUpdate
         });
+        // "I'll add my ID later" (Dec 2026): a doctor may finish onboarding
+        // with the ID still owed. Open the same dashboard to-do staff use for
+        // "Release · ID to follow" (one open task per doctor; a passing scan
+        // or a staff-filed ID closes it). Decided HERE from the stored status,
+        // not from a client flag, so any completion without a settled ID gets
+        // the to-do. A doctor who asked support to check a failed scan is
+        // already in the account-review queue and is left to that flow.
+        // Best-effort: a task failure must never fail the completion.
+        try {
+          const obIdv = (body.idVerification && typeof body.idVerification === 'object') ? body.idVerification : null;
+          const obIdStatus = obIdv ? String(obIdv.status || '') : '';
+          if (obIdStatus !== 'verified' && obIdStatus !== 'approved' && obIdStatus !== 'support_requested' && obIdStatus !== 'manual_review') {
+            await openIdRequestTask(userId, ID_REQUEST_ACTOR_ONBOARDING, '');
+          }
+        } catch (obIdTaskErr) {
+          console.error('[Onboarding] ID to-do not opened (tolerated):', obIdTaskErr && obIdTaskErr.message);
+        }
+
         // Optional "How did you hear about us?" (Phase 6 H2) — whitelisted keys
         // only; skipping the question never blocks onboarding (no value = no
         // write). Sent as a SEPARATE best-effort PATCH so a DB that doesn't
@@ -70628,13 +70659,27 @@ Return ONLY valid JSON, no markdown:
       return;
     }
 
-    const normalizedImage = await normalizeImageForAi(imageBase64, mimeType || 'image/jpeg');
-    if (!normalizedImage.ok) {
-      sendJson(res, 400, { ok: false, message: normalizedImage.message || 'Unsupported image type.' });
-      return;
+    // A PDF passport scan is accepted as well as a photo (Dec 2026): many
+    // doctors only have their passport as a PDF on their computer, and the
+    // wizard used to refuse it. Detected from the bytes ("%PDF"), not just the
+    // declared type. A PDF skips the image normaliser and the photo-framing
+    // rules (those are about a camera shot) and goes to the model as a document.
+    const idRawBase64 = stripBase64DataUrlPrefix(imageBase64);
+    const idIsPdf = String(idRawBase64 || '').slice(0, 7) === 'JVBERi0';
+    let mediaType;
+    let aiImageBase64;
+    if (idIsPdf) {
+      mediaType = 'application/pdf';
+      aiImageBase64 = idRawBase64;
+    } else {
+      const normalizedImage = await normalizeImageForAi(imageBase64, mimeType || 'image/jpeg');
+      if (!normalizedImage.ok) {
+        sendJson(res, 400, { ok: false, message: normalizedImage.message || 'Unsupported image type.' });
+        return;
+      }
+      mediaType = normalizedImage.mediaType;
+      aiImageBase64 = normalizedImage.base64;
     }
-    const mediaType = normalizedImage.mediaType;
-    const aiImageBase64 = normalizedImage.base64;
 
     const idSystemPrompt = `You are an automated identity document reader for a licensed GP recruitment platform. The user has given full consent to upload their ID for name verification. This is a routine, authorized identity check.
 
@@ -70681,7 +70726,9 @@ Return ONLY valid JSON with no markdown formatting:
           messages: [{
             role: 'user',
             content: [
-              { type: 'image', source: { type: 'base64', media_type: mediaType, data: aiImageBase64 } },
+              idIsPdf
+                ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: aiImageBase64 } }
+                : { type: 'image', source: { type: 'base64', media_type: mediaType, data: aiImageBase64 } },
               { type: 'text', text: idUserPrompt }
             ]
           }]
@@ -70718,11 +70765,12 @@ Return ONLY valid JSON with no markdown formatting:
         return;
       }
 
-      // The ID is always a photo here (no PDF branch on this endpoint), so the
-      // framing rules apply to every upload: whole card/page in shot, nothing on
-      // top of it. Run it before the type check so a half-covered passport is
-      // sent back as "retake the photo" rather than "this is not an ID".
-      applyPhotoFramingPolicy(verification, { isImage: true, passKey: 'verified' });
+      // The framing rules apply to every PHOTO: whole card/page in shot, nothing
+      // on top of it. Run it before the type check so a half-covered passport is
+      // sent back as "retake the photo" rather than "this is not an ID". A PDF
+      // scan is not a camera shot, so it is exempt (applyPhotoFramingPolicy
+      // does nothing unless isImage is true).
+      applyPhotoFramingPolicy(verification, { isImage: !idIsPdf, passKey: 'verified' });
 
       // Check document type is passport or licence
       const docType = String(verification.documentType || '').toLowerCase();
@@ -70927,6 +70975,15 @@ Return ONLY valid JSON with no markdown formatting:
     const waNumber = String(HAZEL_WHATSAPP_NUMBER || '').replace(/[^\d]/g, '');
     const waUrl = waNumber ? 'https://wa.me/' + waNumber : '';
 
+    // The onboarding wizard's "Stuck? Message us" link sends which step the
+    // doctor was on, so the task tells staff where they stalled. Every other
+    // caller posts an empty body and is unaffected.
+    let waOnboardingStep = '';
+    try {
+      const waBody = await readJsonBody(req);
+      if (waBody && waBody.source === 'onboarding') waOnboardingStep = sanitizeUserString(waBody.step, 80) || 'Sign-up';
+    } catch (waBodyErr) { /* no body is fine */ }
+
     let waRouted = null;
     try {
       const waProfile = await getSupabaseUserProfile(waEmail, waSession && waSession.userProfile && waSession.userProfile.user_id);
@@ -70971,8 +71028,10 @@ Return ONLY valid JSON with no markdown formatting:
               body: [{
                 case_id: waCaseId,
                 task_type: 'whatsapp_help',
-                title: 'GP opened WhatsApp — ' + waName,
-                description: waName + ' tapped "Chat to your officer via WhatsApp" in the app. '
+                title: (waOnboardingStep ? 'GP stuck in sign-up — ' : 'GP opened WhatsApp — ') + waName,
+                description: (waOnboardingStep
+                  ? waName + ' tapped "Stuck? Message us" during sign-up, on the step "' + waOnboardingStep + '". They have not finished onboarding. '
+                  : waName + ' tapped "Chat to your officer via WhatsApp" in the app. ')
                   + (routed.placed ? 'Placed — routed to their assigned RSO.' : 'Not yet placed — routed to the admin pool.'),
                 priority: 'normal',
                 status: 'open',

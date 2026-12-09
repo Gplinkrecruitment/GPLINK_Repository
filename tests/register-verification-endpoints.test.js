@@ -178,7 +178,9 @@ describe('POST /api/onboarding/complete persists the register number', () => {
   it('stamps register_body/number pending verification alongside completion', async () => {
     const res = await httpReq('POST', '/api/onboarding/complete', {
       cookie: userCookie('reg-gp@example.com', 'u-reg-1'),
-      body: { country: 'GB', registerNumber: 'GMC 765-4321', targetDate: '2027-03', preferredCity: 'Sydney', whoMoving: 'just_me' }
+      // ID already verified: completion without one opens an "upload your ID"
+      // to-do (covered in its own describe below), which is not this test.
+      body: { country: 'GB', registerNumber: 'GMC 765-4321', targetDate: '2027-03', preferredCity: 'Sydney', whoMoving: 'just_me', idVerification: { status: 'verified' } }
     });
     expect(res.status).toBe(200);
     const prof = db.user_profiles.find((p) => p.user_id === 'u-reg-1');
@@ -191,7 +193,7 @@ describe('POST /api/onboarding/complete persists the register number', () => {
   it('never blocks completion on a malformed number — it is simply not stamped', async () => {
     const res = await httpReq('POST', '/api/onboarding/complete', {
       cookie: userCookie('noreg-gp@example.com', 'u-noreg-2'),
-      body: { country: 'GB', registerNumber: '12', targetDate: '2027-03' }
+      body: { country: 'GB', registerNumber: '12', targetDate: '2027-03', idVerification: { status: 'verified' } }
     });
     expect(res.status).toBe(200);
     const prof = db.user_profiles.find((p) => p.user_id === 'u-noreg-2');
@@ -539,5 +541,102 @@ describe('POST /api/ats/candidate/account-review action=release_id_later', () =>
     const onb = fs.readFileSync(new URL('../js/onboarding.js', import.meta.url), 'utf8');
     expect(onb).toContain('get("id") === "1"');
     expect(onb).toContain('if (ID_ONLY_MODE) {\n      var idOnlyStatus');
+  });
+});
+
+// "I'll add my ID later" (Dec 2026): four doctors with a verified GMC number
+// stopped at the ID step without ever trying an upload. A doctor may now finish
+// onboarding with the ID still owed; completion opens the SAME dashboard to-do
+// staff use for "Release · ID to follow". Kept last in this file on purpose:
+// the describes above look id_request tasks up without a user filter.
+describe('POST /api/onboarding/complete with the ID still owed ("I\'ll add my ID later")', () => {
+  const caseIdOf = (userId) => (db.registration_cases.find((c) => c.user_id === userId) || {}).id;
+  const idTasksOf = (userId) => db.registration_tasks.filter((t) => t.metadata && t.metadata.kind === 'id_request' && t.case_id === caseIdOf(userId));
+
+  it('finishes onboarding, keeps the account active, and opens ONE to-do waiting on the doctor', async () => {
+    db.user_profiles.push({ user_id: 'u-later-7', email: 'later-gp@example.com', first_name: 'Lena', last_name: 'Later', registration_country: 'uk', account_status: 'active' });
+    const body = {
+      country: 'GB', registerNumber: '7654399', targetDate: '', targetDateUnsure: true, preferredCity: 'Open to anywhere', whoMoving: 'just_me',
+      idVerification: { status: 'requested', deferred: true, requestedBy: 'doctor', requestedAt: '2026-12-09T10:00:00.000Z' }
+    };
+    const res = await httpReq('POST', '/api/onboarding/complete', { cookie: userCookie('later-gp@example.com', 'u-later-7'), body });
+    expect(res.status).toBe(200);
+    expect(res.body.ok).not.toBe(false);
+
+    const prof = db.user_profiles.find((p) => p.user_id === 'u-later-7');
+    expect(prof.onboarding_completed_at).toBeTruthy();
+    expect(prof.account_status).toBe('active'); // never held for a deferred ID
+    const st = db.user_state.find((r) => r.user_id === 'u-later-7').state;
+    expect(st.gp_onboarding_complete).toBe(true);
+    expect(st.account_status).not.toBe('under_review');
+
+    const tasks = idTasksOf('u-later-7');
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0].status).toBe('waiting_on_gp');
+    expect(tasks[0].related_document_key).toBe('identity');
+    expect(tasks[0].description).toMatch(/chose to add their ID later/);
+
+    // Completing again (the wizard allows re-entry) must not stack a second to-do.
+    const again = await httpReq('POST', '/api/onboarding/complete', { cookie: userCookie('later-gp@example.com', 'u-later-7'), body });
+    expect(again.status).toBe(200);
+    expect(idTasksOf('u-later-7')).toHaveLength(1);
+  });
+
+  it('the doctor sees it on the dashboard, linking to the ID-only upload screen', async () => {
+    const res = await httpReq('GET', '/api/gp/outstanding', { cookie: userCookie('later-gp@example.com', 'u-later-7') });
+    expect(res.status).toBe(200);
+    const item = (res.body.items || []).find((i) => i.kind === 'id_request');
+    expect(item).toBeTruthy();
+    expect(item.deepLink).toBe('/pages/onboarding.html?id=1');
+  });
+
+  it('"I\'m not sure yet" stores no arrival date, and clears one left from an earlier pass', async () => {
+    db.user_profiles.push({ user_id: 'u-unsure-8', email: 'unsure-gp@example.com', first_name: 'Una', last_name: 'Unsure', registration_country: 'uk', account_status: 'active', target_arrival_date: '2027-01-15' });
+    const res = await httpReq('POST', '/api/onboarding/complete', {
+      cookie: userCookie('unsure-gp@example.com', 'u-unsure-8'),
+      body: { country: 'GB', registerNumber: '7654388', targetDate: '', targetDateUnsure: true, preferredCity: 'Perth', whoMoving: 'just_me', idVerification: { status: 'verified' } }
+    });
+    expect(res.status).toBe(200);
+    const prof = db.user_profiles.find((p) => p.user_id === 'u-unsure-8');
+    expect(prof.target_arrival_date).toBe(''); // never null: the column is NOT NULL in prod
+    expect(prof.preferred_city).toBe('Perth');
+    // A verified ID opens no to-do.
+    expect(idTasksOf('u-unsure-8')).toHaveLength(0);
+  });
+
+  it('the wizard offers it, skips the Review slide, and accepts a PDF passport', () => {
+    const fs = requireCjs('node:fs');
+    const onb = fs.readFileSync(new URL('../js/onboarding.js', import.meta.url), 'utf8');
+    expect(onb).toContain('deferred: true, requestedBy: "doctor"');
+    expect(onb).toContain('state.idVerification.deferred === true');
+    expect(onb).toContain('if (step === REVIEW_STEP) step = (currentStep > REVIEW_STEP) ? REVIEW_STEP - 1 : REVIEW_STEP + 1;');
+    expect(onb).toContain('state.targetDateUnsure ? "" : targetDateProblem(state.targetDate)');
+    const html = fs.readFileSync(new URL('../pages/onboarding.html', import.meta.url), 'utf8');
+    expect(html).toContain('id="idLaterBtn"');
+    expect(html).toContain('id="targetDateUnsure"');
+    expect(html).toContain('id="wizardProgress"');
+    expect(html).toContain('accept="image/*,application/pdf,.pdf"');
+    const src = fs.readFileSync(new URL('../server.js', import.meta.url), 'utf8');
+    // A PDF is recognised from its bytes and sent to the model as a document.
+    expect(src).toContain("const idIsPdf = String(idRawBase64 || '').slice(0, 7) === 'JVBERi0';");
+    expect(src).toContain("applyPhotoFramingPolicy(verification, { isImage: !idIsPdf, passKey: 'verified' });");
+  });
+
+  it('"not sure yet" answers survive the database and read properly to staff and on the account page', () => {
+    const fs = requireCjs('node:fs');
+    const src = fs.readFileSync(new URL('../server.js', import.meta.url), 'utf8');
+    // user_profiles.target_arrival_date is NOT NULL. Writing null made Postgres
+    // reject the WHOLE completion update (the in-memory test db does not
+    // enforce NOT NULL), so the doctor never reached the Candidates board.
+    expect(src).not.toContain('profileUpdate.target_arrival_date = null');
+    expect(src).toContain("(ob.targetDateUnsure === true ? 'Not sure yet' : 'Not set')");
+    // An ID the doctor still owes is "Pending" for staff, not "Needs review".
+    expect(src).toContain("idSt !== 'scanning' && idSt !== 'requested';");
+    const html = fs.readFileSync(new URL('../pages/onboarding.html', import.meta.url), 'utf8');
+    const account = fs.readFileSync(new URL('../pages/account.html', import.meta.url), 'utf8');
+    // The account page blanks (and then wipes) any city it does not list.
+    expect(html).toContain('<option value="Open to anywhere">');
+    expect(account).toContain('<option value="Open to anywhere">');
+    expect(account).toContain('"Sydney", "Open to anywhere"]');
   });
 });

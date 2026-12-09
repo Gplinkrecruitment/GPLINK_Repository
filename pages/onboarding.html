@@ -1188,6 +1188,141 @@
     .verify-banner-resend:disabled { opacity: 0.55; cursor: default; }
     .verify-banner-note { margin: 0; font-size: 12px; color: var(--light); }
 
+    /* ── WIZARD PROGRESS HEADER (Dec 2026 drop-out fix) ──────────────
+       A flex child of .onboarding-shell, like the verify banner, so it claims
+       its own row above the slides. Tells the doctor where they are, how much
+       is left, that their answers are saved, and how to reach a person. */
+    .wizard-progress {
+      flex: 0 0 auto;
+      position: relative;
+      z-index: 2;
+      padding: 14px 24px 0;
+    }
+    .wizard-progress-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      font-size: 13px;
+    }
+    .wizard-progress-step { font-weight: 700; color: var(--gp-ink); }
+    .wizard-progress-meta { color: var(--gp-muted); }
+    .wizard-progress-track {
+      height: 6px;
+      border-radius: 999px;
+      background: var(--gp-border);
+      margin-top: 8px;
+      overflow: hidden;
+    }
+    .wizard-progress-fill {
+      height: 100%;
+      width: 0;
+      border-radius: 999px;
+      background: var(--gp-blue);
+      transition: width 0.5s var(--gp-ease);
+    }
+    .wizard-progress-foot {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--gp-muted);
+    }
+    .wizard-saved-note { min-width: 0; }
+    .wizard-saved-note.is-offline { color: var(--orange); }
+    .wizard-help-link {
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 0 2px;
+      color: var(--gp-blue);
+      font-weight: 600;
+      text-decoration: none;
+      white-space: nowrap;
+    }
+    .wizard-help-link:hover { text-decoration: underline; }
+    .wizard-help-link:focus-visible { outline: none; box-shadow: var(--gp-focus-ring); border-radius: 6px; }
+
+    /* Smaller artwork on the form steps so the first question sits higher on a phone. */
+    .slide-illustration.compact { padding: 12px 0 10px; }
+    .slide-illustration.compact img,
+    .slide-illustration.compact svg { width: 112px !important; height: auto; max-height: 112px; }
+
+    /* "I'm not sure yet" tick under the arrival date. */
+    .unsure-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-height: 44px;
+      margin-top: 4px;
+      font-size: 14.5px;
+      color: var(--gp-text);
+      cursor: pointer;
+    }
+    .unsure-row input[type="checkbox"] {
+      width: 20px;
+      height: 20px;
+      flex: 0 0 auto;
+      accent-color: var(--gp-blue);
+      cursor: pointer;
+    }
+    input[type="date"]:disabled { opacity: 0.5; }
+
+    /* What a good ID upload looks like. */
+    .id-guide {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 14px;
+      font-size: 14px;
+      line-height: 1.45;
+      color: var(--gp-text);
+    }
+    .id-guide li { display: flex; gap: 8px; align-items: flex-start; }
+    .id-guide .id-guide-mark { flex: 0 0 auto; font-weight: 700; width: 16px; text-align: center; }
+    .id-guide .yes .id-guide-mark { color: var(--green); }
+    .id-guide .no .id-guide-mark { color: var(--red); }
+
+    /* Finish now, add the ID from the dashboard later. */
+    .id-later {
+      margin-top: 18px;
+      padding-top: 16px;
+      border-top: 1px solid var(--gp-border);
+      text-align: center;
+    }
+    .id-later p { font-size: 13.5px; margin-bottom: 8px; }
+    .id-later-btn {
+      appearance: none;
+      border: 1px solid var(--gp-border-strong);
+      background: var(--gp-surface);
+      color: var(--gp-ink);
+      font: inherit;
+      font-size: 15px;
+      font-weight: 600;
+      min-height: 48px;
+      width: 100%;
+      padding: 12px 16px;
+      border-radius: var(--gp-r-md);
+      cursor: pointer;
+    }
+    .id-later-btn:hover { border-color: var(--gp-blue-border); }
+    .id-later-btn:focus-visible { outline: none; border-color: var(--gp-blue); box-shadow: var(--gp-focus-ring); }
+    .id-later-btn:disabled { opacity: 0.6; cursor: default; }
+
+    .success-todo {
+      font-size: 14px;
+      margin-top: -6px;
+      padding: 10px 14px;
+      border: 1px solid var(--gp-blue-border);
+      background: var(--gp-blue-soft);
+      border-radius: var(--gp-r-md);
+      color: var(--gp-text);
+    }
+
     /* ── DESKTOP POLISH ───────────────────────── */
     @media (min-width: 520px) {
       .onboarding-shell {
@@ -1227,6 +1362,7 @@ if (window.parent && window.parent !== window) {
     <!-- Filled by submitOnboarding when the register check has already come
          back verified (instant verification, owner 2026-09-01). -->
     <p id="successRegisterLine" hidden style="color:#16a34a;font-weight:650;font-size:14.5px;margin-top:-6px;">&#10003; Your medical registration has been confirmed on the official register.</p>
+    <p class="success-todo" id="successIdLaterLine" hidden>One thing left: add your passport or driver's licence from your dashboard when you have it to hand.</p>
     <button class="btn-next" id="successContinueBtn">Go to Dashboard</button>
     <!-- Optional for every GP, gated behind nothing: a doctor who wants to
          talk to us before browsing can, and the rest simply carry on
@@ -1282,6 +1418,22 @@ if (window.parent && window.parent !== window) {
       </div>
     </div>
 
+    <!-- Where am I, how long is left, is it saved, who can help. Hidden on the
+         welcome slide and in the single-step docs / ID modes (set by the wizard script). -->
+    <div class="wizard-progress" id="wizardProgress" hidden>
+      <div class="wizard-progress-row">
+        <span class="wizard-progress-step" id="wizardProgressStep" aria-live="polite">Step 1 of 3</span>
+        <span class="wizard-progress-meta" id="wizardProgressMeta">About 2 minutes left</span>
+      </div>
+      <div class="wizard-progress-track" id="wizardProgressTrack" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Sign-up progress">
+        <div class="wizard-progress-fill" id="wizardProgressFill"></div>
+      </div>
+      <div class="wizard-progress-foot">
+        <span class="wizard-saved-note" id="wizardSavedNote" role="status">Your answers save as you go</span>
+        <a class="wizard-help-link" id="wizardHelpLink" href="mailto:hello@mygplink.com.au" target="_blank" rel="noopener">Stuck? Message us</a>
+      </div>
+    </div>
+
     <!-- blobs -->
     <div class="blob-canvas">
       <div class="blob blob-1"></div>
@@ -1321,18 +1473,22 @@ if (window.parent && window.parent !== window) {
 
       <!-- STEP 1: Relocation details (merged date/city/who) -->
       <div class="slide" data-slide="1">
-        <div class="slide-illustration">
-          <img src="../media/images/onboarding-relocation.png" alt="Family relocating" style="width:190px;height:auto;" />
+        <div class="slide-illustration compact">
+          <img src="../media/images/onboarding-relocation.png" alt="" style="width:190px;height:auto;" />
         </div>
         <div class="slide-content">
           <h1>Plan your move</h1>
-          <p>The details that help us find the right role, in the right city, at the right time.</p>
+          <p>Three quick questions so we can show you the right roles. A best guess is fine, and you can change any of this later.</p>
           <div class="form-area">
             <div>
               <label class="field-label" for="targetDate">Target arrival date</label>
               <input type="date" id="targetDate" />
-              <div class="field-hint" id="targetDateHint">Any date in the next 12 months. The registration pathway usually takes around 6 months, and practices will not consider a GP planning to move more than 12 months from now.</div>
-              <div class="field-error" id="dateError">Please select a valid date.</div>
+              <label class="unsure-row" for="targetDateUnsure">
+                <input type="checkbox" id="targetDateUnsure" />
+                <span>I'm not sure yet</span>
+              </label>
+              <div class="field-hint" id="targetDateHint">A rough date within the next 12 months is fine. Registration usually takes around 6 months.</div>
+              <div class="field-error" id="dateError" role="alert">Please select a valid date.</div>
             </div>
             <div>
               <label class="field-label" for="preferredCity">Preferred city</label>
@@ -1345,8 +1501,11 @@ if (window.parent && window.parent !== window) {
                 <option value="Perth">Perth</option>
                 <option value="Darwin">Darwin</option>
                 <option value="Canberra">Canberra</option>
+                <!-- Stored as plain words on purpose: role ranking treats an
+                     unknown city as "no city boost", and the AI matcher reads it. -->
+                <option value="Open to anywhere">Not sure yet / open to anywhere</option>
               </select>
-              <div class="field-error" id="cityError">Please select a preferred city.</div>
+              <div class="field-error" id="cityError" role="alert">Please choose a city, or pick "Not sure yet / open to anywhere".</div>
             </div>
             <div>
               <label class="field-label">Who's relocating?</label>
@@ -1408,20 +1567,24 @@ if (window.parent && window.parent !== window) {
 
       <!-- STEP 2: Country of Specialist Registration + qualification documents -->
       <div class="slide" data-slide="2">
-        <div class="slide-illustration">
-          <img src="../media/images/onboarding-qualifications.png" alt="Specialist registration" style="width:180px;height:auto;" />
+        <div class="slide-illustration compact">
+          <img src="../media/images/onboarding-qualifications.png" alt="" style="width:180px;height:auto;" />
         </div>
         <div class="slide-content">
-          <h1>Country of Specialist Registration</h1>
-          <p>Select the country where you obtained your current specialist GP qualification. This helps us determine the fastest registration pathway to Australia. If you hold more than one GP qualification (for example CCFP and MRCGP), choose the United Kingdom, Ireland or New Zealand.</p>
+          <h1>Where did you qualify as a GP?</h1>
+          <p>This tells us your fastest route to Australian registration.</p>
           <div class="form-area">
             <div>
               <label class="field-label" for="countrySearch">Country of qualification</label>
+              <!-- Above the list, not below it: the list is always open, so a
+                   hint underneath sat off-screen on a phone (Dr Martins holds
+                   both MRCGP and CCFP and could not get past this question). -->
+              <div class="field-hint" id="countryDualHint" style="margin:0 0 8px;">Hold more than one GP qualification (for example CCFP and MRCGP)? Choose the United Kingdom, Ireland or New Zealand.</div>
               <div class="country-search-wrap">
                 <input type="text" class="country-search-input" id="countrySearch" placeholder="Select your country" autocomplete="off" />
                 <ul class="country-list" id="countryList"></ul>
               </div>
-              <div class="field-error" id="countryError">Please select your country of qualification.</div>
+              <div class="field-error" id="countryError" role="alert">Please select your country of qualification.</div>
               <div class="field-hint" id="countryHint" style="display:none;color:var(--red);font-size:13px;margin-top:8px;">We currently only accept GPs qualified in the United Kingdom, Ireland, or New Zealand.</div>
             </div>
             <!-- Explanation above upload cards -->
@@ -1479,7 +1642,7 @@ if (window.parent && window.parent !== window) {
 
       <!-- STEP 4: Identity Check (final step) -->
       <div class="slide" data-slide="4">
-        <div class="slide-illustration">
+        <div class="slide-illustration compact">
           <svg viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
             <rect x="35" y="55" width="130" height="90" rx="12" fill="#fff" stroke="#e2e8f0" stroke-width="2"/>
             <rect x="35" y="55" width="130" height="28" rx="12" fill="#eff4ff"/>
@@ -1499,8 +1662,13 @@ if (window.parent && window.parent !== window) {
         </div>
         <div class="slide-content">
           <h1>Confirm your identity</h1>
-          <p>Upload your <strong>passport</strong> or <strong>driver's licence</strong> so we can confirm it is you.</p>
+          <p>Upload the <strong>photo page of your passport</strong> or the <strong>front of your driver's licence</strong> so we can confirm it is you.</p>
           <div class="form-area">
+            <ul class="id-guide" id="idGuide">
+              <li class="yes"><span class="id-guide-mark" aria-hidden="true">&#10003;</span><span>The whole page or card in shot, with your name readable</span></li>
+              <li class="yes"><span class="id-guide-mark" aria-hidden="true">&#10003;</span><span>A photo, a scan or a PDF all work</span></li>
+              <li class="no"><span class="id-guide-mark" aria-hidden="true">&#10007;</span><span>Not a selfie or a photo of you holding it</span></li>
+            </ul>
             <div class="id-check-info">
               <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#2563eb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
               <span>We store your ID securely so GP Link can confirm you&rsquo;re a real doctor and vouch for you to practices. We&rsquo;ll delete it whenever you ask, or after 12 months of inactivity.</span>
@@ -1518,10 +1686,18 @@ if (window.parent && window.parent !== window) {
                   Camera
                 </button>
               </div>
-              <input type="file" id="idVerifyFileInput" accept="image/*" style="display:none;" />
+              <input type="file" id="idVerifyFileInput" accept="image/*,application/pdf,.pdf" style="display:none;" />
             </div>
 
-            <div class="field-error" id="docsError">Please upload your passport or driver's licence.</div>
+            <div class="field-error" id="docsError" role="alert">Please upload your passport or driver's licence.</div>
+
+            <!-- No ID to hand? Finish now; it becomes a to-do on the dashboard
+                 and is needed before we introduce the doctor to a practice.
+                 Hidden in the ID-only mode, where the ID is the whole point. -->
+            <div class="id-later" id="idLaterWrap">
+              <p>Don't have it to hand? Finish setting up now and add it from your dashboard. We'll need it before we introduce you to a practice.</p>
+              <button class="id-later-btn" id="idLaterBtn" type="button">I'll add my ID later</button>
+            </div>
           </div>
         </div>
       </div>
@@ -1548,7 +1724,7 @@ if (window.parent && window.parent !== window) {
   <script src="/js/bypass-config.js?v=20260906a"></script>
   <script src="../js/qualification-camera.js?v=20260801d"></script>
   <script src="../js/doc-crop.js?v=20260813a"></script>
-  <script src="../js/onboarding.js?v=20261127a"></script>
+  <script src="../js/onboarding.js?v=20261209a"></script>
   <script>
   // ── Verify-email banner ──────────────────────────────────────────────
   // Self-contained on purpose: it only reads /api/auth/email-verification and
