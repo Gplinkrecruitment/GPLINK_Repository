@@ -59317,9 +59317,12 @@ async function handleApi(req, res, pathname) {
       const caRes = await supabaseDbRequest('gp_applications', 'select=id,status,ats_stage,withdrawn_at&id=in.(' + encodeURIComponent(caList) + ')&limit=2000');
       ((caRes.ok && caRes.data) || []).forEach((a) => { ccAppMap[a.id] = a; });
     }
+    // An ended application names the reason even on a voided row, so the
+    // owner reads "Doctor not proceeding" rather than a bare "Void"; a void row
+    // on a live application is a superseded revision.
     const ccClosedReason = (row) => {
-      if (String(row.status) === 'void') return 'void';
       if (String(row.status) !== 'signed' && careerApplicationHasEnded(ccAppMap[row.application_id])) return 'not_proceeding';
+      if (String(row.status) === 'void') return 'void';
       return '';
     };
 

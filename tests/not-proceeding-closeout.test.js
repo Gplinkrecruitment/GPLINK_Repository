@@ -315,7 +315,8 @@ describe('not proceeding closes the work hanging off an application (live-boot)'
     expect(byId.k3).toMatchObject({ closed: false, closedReason: '' }); // signed stays visible
     expect(byId.k6).toMatchObject({ closed: true, closedReason: 'not_proceeding' });
     expect(byId.k8).toMatchObject({ closed: true, closedReason: 'not_proceeding' });
-    expect(byId.k1).toMatchObject({ closed: true, closedReason: 'void' });
+    // Voided by the close-out, and its application ended: the reason wins over "void".
+    expect(byId.k1).toMatchObject({ closed: true, closedReason: 'not_proceeding' });
     // Only k7 (uploaded, live application) needs the CEO; k8 is uploaded too
     // but its application has ended.
     expect(r.body.needsReview).toBe(1);
