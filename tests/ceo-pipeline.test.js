@@ -279,7 +279,7 @@ describe('lib/ceo-pipeline buildPipelineBoard (unit)', () => {
     const p = byName(out, 'Dr Yan Naing Win');
     expect(p.stage).toBe('signed');
     expect(p.flag).toBe('amber');
-    expect(p.wait).toBe('Found in email — confirm');
+    expect(p.wait).toBe('Found in email, confirm it is right');
     expect(p.next).toBe('Confirm the contract');
     expect(p.find).toMatchObject({ gmail_message_id: 'gm-yan', thread_id: 'th-yan' });
     expect(p.find.url).toBe('https://mail.google.com/mail/u/?authuser=hello@mygplink.com.au#all/th-yan');
@@ -310,7 +310,7 @@ describe('lib/ceo-pipeline buildPipelineBoard (unit)', () => {
     expect(o.people.filter((p) => p.name === 'Dr Naila Said')).toHaveLength(1);
     const orphan = o.people.find((p) => p.name === 'Dr Orphan Find');
     expect(orphan.find.gmail_message_id).toBe('gm-orphan');
-    expect(orphan.wait).toBe('Found in email — confirm');
+    expect(orphan.wait).toBe('Found in email, confirm it is right');
   });
 
   it('heat: override, hot (them within 7 days or red), warm (contact within 21 days), cooling', () => {

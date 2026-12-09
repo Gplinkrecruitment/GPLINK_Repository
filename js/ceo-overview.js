@@ -109,6 +109,14 @@
   function link(label, href, cls) {
     return '<a class="ov-btn ' + (cls || '') + '" href="' + escAttr(href) + '" target="_blank" rel="noopener">' + label + ' <span class="ov-ext">↗</span></a>';
   }
+  // A button described as data ({ label, act, attrs, tone } or { label, href,
+  // tone }; tone is 'primary', 'ghost' or ''), so the home section
+  // (js/ceo-home.js) can draw the very same button in its own style.
+  function actHtml(a) {
+    var cls = 'ov-sm' + (a.tone ? ' ov-' + a.tone : '');
+    return a.href ? link(a.label, a.href, cls) : btn(a.label, a.act, cls, a.attrs);
+  }
+  function actsHtml(list) { return (list || []).map(actHtml).join(''); }
   function light(st) { return '<span class="ov-light ov-' + (st || 'grey') + '"></span>'; }
   function row(o) {
     var av = '';
@@ -173,6 +181,43 @@
   };
 
   /* =====================================================================
+   *  PUBLISHED FOR THE HOME SECTION (js/ceo-home.js, 2026-12-09)
+   *  The home draws from this module's payload and uses this module's click
+   *  handler, so it never fetches anything itself. Every load, refresh and
+   *  failure announces itself with one document event.
+   * ===================================================================== */
+  var DATA_EVENT = 'gp-ceo-overview-data';
+  function publish() {
+    try { document.dispatchEvent(new CustomEvent(DATA_EVENT)); } catch (e) { /* the home is optional */ }
+  }
+  window.CeoOverview = {
+    data: function () { return state.data; },
+    error: function () { return state.error; },
+    loading: function () { return !!state.inflight; },
+    reload: function () { load(!!state.data); },
+    // The four status boxes as data: { key, st, title, headline, detail, acts }.
+    // headline and detail are already HTML-escaped.
+    status: function () {
+      var d = state.data;
+      if (!d) return [];
+      var S = d.status || {};
+      return [metaInfo(S.meta || {}, d), hayleyInfo(S.hayley || {}, d), consultsInfo(S.consults || {}, d), registrationInfo(S.registration || {}, d)];
+    },
+    // "Needs you" as data, plus the documents line when any are waiting.
+    needs: function () {
+      var d = state.data;
+      if (!d) return [];
+      var items = needItems(d);
+      var R = (d.status && d.status.registration) || {};
+      var docs = Number(R.docs_to_review) || 0;
+      if (docs > 0) {
+        items.push({ who: 'Documents waiting for your review (' + docs + ')', tag: '', what: (Number(R.docs_7d) || 0) + ' arrived this week', open: null, acts: [{ label: 'Review docs', act: 'review-docs', tone: 'primary' }] });
+      }
+      return items;
+    }
+  };
+
+  /* =====================================================================
    *  DATA
    * ===================================================================== */
   // background=true keeps the current paint and only swaps it when the new
@@ -181,6 +226,7 @@
     if (state.inflight) return state.inflight;
     var w = state.window;
     setRefreshing(true);
+    setTimeout(publish, 0); // the home shows "loading" while a first load or a retry is in flight
     state.inflight = ATS.api(ENDPOINT + '?window=' + encodeURIComponent(w) + '&tz=' + encodeURIComponent(browserTz())).then(function (d) {
       state.inflight = null;
       setRefreshing(false);
@@ -231,6 +277,7 @@
     bar.className = 'ov-error-bar';
     bar.innerHTML = '<span>Could not refresh the Overview: ' + esc(msg) + '. Showing the numbers from ' + esc(fmtClock(state.loadedAt)) + '.</span>' + btn('Retry', 'retry', 'ov-sm');
     el.insertBefore(bar, el.firstChild);
+    publish();
   }
 
   /* =====================================================================
@@ -248,6 +295,7 @@
     el.innerHTML = toolbarHtml() +
       '<div class="ov-error"><h3>The Overview could not load.</h3><p>' + esc(msg || 'Unknown error') + '</p>' +
       '<div class="ov-btn-row">' + btn('Retry', 'retry', 'ov-primary ov-sm') + btn('Open Pipeline (old Overview)', 'rso-tab', 'ov-sm ov-ghost') + '</div></div>';
+    publish();
   }
   function toolbarHtml() {
     var w = state.window;
@@ -266,6 +314,7 @@
     if (!el || !state.data) return;
     var d = state.data;
     el.innerHTML = toolbarHtml() + briefHtml(d) + statusHtml(d) + funnelHtml(d) + '<div class="ov-gap"></div>' + lowerHtml(d);
+    publish();
   }
 
   /* ---------- brief ---------- */
@@ -286,16 +335,16 @@
 
   /* ---------- status strip ---------- */
   function boxCls(st) { return st === 'red' ? ' ov-alert' : st === 'amber' ? ' ov-warn' : st === 'green' ? ' ov-ok' : ''; }
-  function statusBox(st, title, headline, detail, buttons) {
-    return '<div class="ov-status' + boxCls(st) + '"><div class="ov-st-h">' + light(st) + esc(title) + '</div>' +
-      '<div class="ov-st-v">' + headline + '</div><div class="ov-st-s">' + detail + '</div>' +
-      '<div class="ov-btn-row">' + buttons + '</div></div>';
+  function statusBox(info) {
+    return '<div class="ov-status' + boxCls(info.st) + '"><div class="ov-st-h">' + light(info.st) + esc(info.title) + '</div>' +
+      '<div class="ov-st-v">' + info.headline + '</div><div class="ov-st-s">' + info.detail + '</div>' +
+      '<div class="ov-btn-row">' + actsHtml(info.acts) + '</div></div>';
   }
   function statusHtml(d) {
     var S = d.status || {};
-    return '<div class="ov-status-strip">' + metaBox(S.meta || {}, d) + hayleyBox(S.hayley || {}, d) + consultsBox(S.consults || {}, d) + registrationBox(S.registration || {}, d) + '</div>';
+    return '<div class="ov-status-strip">' + statusBox(metaInfo(S.meta || {}, d)) + statusBox(hayleyInfo(S.hayley || {}, d)) + statusBox(consultsInfo(S.consults || {}, d)) + statusBox(registrationInfo(S.registration || {}, d)) + '</div>';
   }
-  function metaBox(m, d) {
+  function metaInfo(m, d) {
     var st = m.state || 'grey';
     var T = m.totals || {};
     var y = T.yesterday || {};
@@ -315,10 +364,10 @@
       if (m.review && m.review.headline) detail += ' Review: ' + esc(clip(m.review.headline, 110));
       if (m.drafts_ready) detail += ' ' + plural(m.drafts_ready, 'draft') + ' ready.';
     }
-    var buttons = btn('Relaunch…', 'relaunch', 'ov-primary ov-sm') + link('Ads Manager', 'https://adsmanager.facebook.com/', 'ov-sm ov-ghost');
-    return statusBox(st, 'Meta ads', headline, detail, buttons);
+    var acts = [{ label: 'Relaunch…', act: 'relaunch', tone: 'primary' }, { label: 'Ads Manager', href: 'https://adsmanager.facebook.com/', tone: 'ghost' }];
+    return { key: 'meta', st: st, title: 'Meta ads', headline: headline, detail: detail, acts: acts };
   }
-  function hayleyBox(h, d) {
+  function hayleyInfo(h, d) {
     var st = h.state || 'grey';
     var waiting = Array.isArray(h.not_rung) ? h.not_rung : [];
     var headline;
@@ -331,15 +380,15 @@
     var detail;
     if (h.detail) detail = esc(h.detail);
     else detail = plural(h.calls_24h, 'call') + ' in 24 h · ' + plural(waiting.length, 'new lead') + ' not rung · ' + plural(h.callbacks, 'call-back') + ' promised.';
-    var buttons = '';
-    if (st === 'red') buttons += link('Top up Retell', 'https://dashboard.retellai.com/', 'ov-primary ov-sm');
-    else if (st !== 'grey') buttons += link('Retell', 'https://dashboard.retellai.com/', 'ov-sm ov-ghost');
-    if (waiting.length) buttons += btn('Ring the ' + waiting.length + ' waiting', 'ring-waiting', 'ov-sm');
-    if (st === 'amber' && h.enabled === false) buttons += btn('Leads tab ›', 'leads-tab', 'ov-sm ov-ghost');
-    if (!buttons) buttons = btn('Leads tab ›', 'leads-tab', 'ov-sm ov-ghost');
-    return statusBox(st, 'Hayley (calls)', headline, detail, buttons);
+    var acts = [];
+    if (st === 'red') acts.push({ label: 'Top up Retell', href: 'https://dashboard.retellai.com/', tone: 'primary' });
+    else if (st !== 'grey') acts.push({ label: 'Retell', href: 'https://dashboard.retellai.com/', tone: 'ghost' });
+    if (waiting.length) acts.push({ label: 'Ring the ' + waiting.length + ' waiting', act: 'ring-waiting', tone: '' });
+    if (st === 'amber' && h.enabled === false) acts.push({ label: 'Leads tab ›', act: 'leads-tab', tone: 'ghost' });
+    if (!acts.length) acts.push({ label: 'Leads tab ›', act: 'leads-tab', tone: 'ghost' });
+    return { key: 'hayley', st: st, title: 'Hayley (calls)', headline: headline, detail: detail, acts: acts };
   }
-  function consultsBox(c, d) {
+  function consultsInfo(c, d) {
     var upcoming = Array.isArray(c.upcoming) ? c.upcoming : [];
     var todayN = Array.isArray(c.today) ? c.today.length : (Number(c.today) || 0);
     var next = c.next || upcoming[0] || null;
@@ -355,10 +404,10 @@
       detail = num(c.held_window) + ' held, ' + num(c.no_show_window) + ' missed.';
       if (next) detail += ' Next: ' + esc(next.name || next.email || '') + ', ' + esc(fmtWhen(next.at)) + '.';
     }
-    var buttons = btn(todayN ? 'Today’s prep' : 'Next consults', 'consults-drawer', 'ov-sm') + btn('Meetings ›', 'meetings-tab', 'ov-sm ov-ghost');
-    return statusBox(st, 'Consults', headline, detail, buttons);
+    var acts = [{ label: todayN ? 'Today’s prep' : 'Next consults', act: 'consults-drawer', tone: '' }, { label: 'Meetings ›', act: 'meetings-tab', tone: 'ghost' }];
+    return { key: 'consults', st: st, title: 'Consults', headline: headline, detail: detail, acts: acts };
   }
-  function registrationBox(r, d) {
+  function registrationInfo(r, d) {
     var st = r.state || 'grey';
     var urgent = Array.isArray(r.urgent) ? r.urgent : [];
     var escN = Number(r.escalated) || 0;
@@ -375,11 +424,11 @@
       if (urgent[0]) detail += ' ' + esc(urgent[0].who || 'Someone') + ': ' + esc(clip(urgent[0].subject || urgent[0].summary || 'urgent email', 70)) + '.';
       else if (r.cases && r.cases.active != null) detail += ' ' + plural(r.cases.active, 'active case') + '.';
     }
-    var buttons = '';
-    if (urgent[0] && (urgent[0].case_id || urgent[0].user_id)) buttons += btn('Open doctor', 'open-doctor', 'ov-sm', 'data-case="' + escAttr(urgent[0].case_id || '') + '" data-user="' + escAttr(urgent[0].user_id || '') + '"');
-    if (docs > 0) buttons += btn('Review docs (' + docs + ')', 'review-docs', 'ov-sm' + (urgent[0] && urgent[0].user_id ? ' ov-ghost' : ''));
-    buttons += btn('Registration ›', 'rso-tab', 'ov-sm ov-ghost');
-    return statusBox(st, 'Registration', headline, detail, buttons);
+    var acts = [];
+    if (urgent[0] && (urgent[0].case_id || urgent[0].user_id)) acts.push({ label: 'Open doctor', act: 'open-doctor', tone: '', attrs: 'data-case="' + escAttr(urgent[0].case_id || '') + '" data-user="' + escAttr(urgent[0].user_id || '') + '"' });
+    if (docs > 0) acts.push({ label: 'Review docs (' + docs + ')', act: 'review-docs', tone: urgent[0] && urgent[0].user_id ? 'ghost' : '' });
+    acts.push({ label: 'Registration ›', act: 'rso-tab', tone: 'ghost' });
+    return { key: 'registration', st: st, title: 'Registration', headline: headline, detail: detail, acts: acts };
   }
 
   /* ---------- funnel ---------- */
@@ -412,61 +461,86 @@
   function lowerHtml(d) {
     return '<div class="ov-lower">' + needsHtml(d) + doctorsHtml(d) + trendHtml(d) + '</div>';
   }
-  function needsHtml(d) {
+  // "Needs you" as data: each item carries the Overview's row (row) and its
+  // buttons (acts), plus plain-text who / tag / what for the home section.
+  function needItems(d) {
     var N = d.needs || {};
     var R = (d.status && d.status.registration) || {};
     var replies = Array.isArray(N.replies) ? N.replies : [];
     var contracts = Array.isArray(N.contracts) ? N.contracts : [];
     var escs = Array.isArray(N.escalations) ? N.escalations : [];
     var urgent = Array.isArray(R.urgent) ? R.urgent : [];
-    var rows = '';
+    var items = [];
     replies.forEach(function (x) {
-      var note, primary;
-      if (x.not_gp_hint) { note = 'Not a GP? mark not qualified'; primary = btn('Not a GP', 'dnc', 'ov-sm', 'data-id="' + escAttr(x.id) + '" data-name="' + escAttr(x.name || '') + '"'); }
-      else if (x.booked_at) { note = 'Consult already booked ' + esc(fmtWhen(x.call_at || x.booked_at)); primary = ''; }
-      else if (x.has_account) { note = 'Has an account, onboarding not finished'; primary = btn('Call now', 'ring', 'ov-sm', 'data-id="' + escAttr(x.id) + '" data-name="' + escAttr(x.name || '') + '" data-phone="' + escAttr(x.phone || '') + '"'); }
-      else { note = 'Replied ' + esc(fmtDay(x.when)) + (x.phone ? ' · ' + esc(x.phone) : ''); primary = btn('Call now', 'ring', 'ov-sm', 'data-id="' + escAttr(x.id) + '" data-name="' + escAttr(x.name || '') + '" data-phone="' + escAttr(x.phone || '') + '"'); }
+      var noteT, primary = null;
+      var ringAct = { label: 'Call now', act: 'ring', tone: '', attrs: 'data-id="' + escAttr(x.id) + '" data-name="' + escAttr(x.name || '') + '" data-phone="' + escAttr(x.phone || '') + '"' };
+      if (x.not_gp_hint) { noteT = 'Not a GP? mark not qualified'; primary = { label: 'Not a GP', act: 'dnc', tone: '', attrs: 'data-id="' + escAttr(x.id) + '" data-name="' + escAttr(x.name || '') + '"' }; }
+      else if (x.booked_at) { noteT = 'Consult already booked ' + fmtWhen(x.call_at || x.booked_at); }
+      else if (x.has_account) { noteT = 'Has an account, onboarding not finished'; primary = ringAct; }
+      else { noteT = 'Replied ' + fmtDay(x.when) + (x.phone ? ' · ' + x.phone : ''); primary = ringAct; }
+      var note = esc(noteT);
       var waAttrs = 'data-id="' + escAttr(x.id) + '" data-name="' + escAttr(x.name || '') + '" data-url="' + escAttr(x.doubletick_url || '') + '"';
-      rows += row({
+      var replyOpen = { kind: 'whatsapp', attrs: waAttrs, ext: true, hint: 'Open the WhatsApp chat in DoubleTick' };
+      items.push({
+        who: x.name || 'Lead', tag: 'replied', what: '“' + clip(x.quote || '', 80) + '” ' + noteT, open: replyOpen,
+        acts: [{ label: 'Chat', act: 'whatsapp-chat', tone: 'ghost', attrs: waAttrs }].concat(primary ? [primary] : [], [{ label: 'Done', act: 'callback-done', tone: 'ghost', attrs: 'data-id="' + escAttr(x.id) + '"' }]),
+        row: {
         id: 'reply-' + x.id, name: x.name,
         title: esc(x.name || 'Lead') + ' <span class="ov-muted ov-small">replied “' + esc(clip(x.quote || '', 80)) + '”</span>',
         sub: note,
-        open: { kind: 'whatsapp', attrs: waAttrs, ext: true, hint: 'Open the WhatsApp chat in DoubleTick' },
-        acts: btn('Chat', 'whatsapp-chat', 'ov-sm ov-ghost', waAttrs) + primary + btn('Done', 'callback-done', 'ov-sm ov-ghost', 'data-id="' + escAttr(x.id) + '"')
-      });
+        open: replyOpen
+      } });
     });
     contracts.forEach(function (k) {
-      rows += row({
+      var kOpen = { kind: 'contracts', hint: 'Open the Contracts tab' };
+      items.push({
+        who: k.who || 'Doctor', tag: 'contract', what: clip(k.summary || 'Review flagged discrepancies', 120) + (k.status ? ' · ' + human(k.status) : ''), open: kOpen,
+        acts: [{ label: 'Review', act: 'contracts-tab', tone: '' }],
+        row: {
         name: k.who,
         title: esc(k.who || 'Doctor') + ' <span class="ov-muted ov-small">contract</span>',
         sub: esc(clip(k.summary || 'Review flagged discrepancies', 120)) + (k.status ? ' · ' + esc(human(k.status)) : ''),
-        open: { kind: 'contracts', hint: 'Open the Contracts tab' },
-        acts: btn('Review', 'contracts-tab', 'ov-sm')
-      });
+        open: kOpen
+      } });
     });
     escs.forEach(function (e) {
       var eo = e.origin || {};
       var eOpen = eo.url ? { kind: 'url', attrs: 'data-url="' + escAttr(eo.url) + '"', ext: true, hint: eo.kind === 'doubletick' ? 'Open the WhatsApp thread in DoubleTick' : 'Open the email in Gmail' }
         : { kind: 'gp-tasks', attrs: 'data-case="' + escAttr(e.case_id || '') + '" data-user="' + escAttr(e.user_id || '') + '"', hint: 'Open the task on the GP file' };
-      rows += row({
+      items.push({
+        who: e.title || 'Escalated task', tag: e.gp_name || 'escalation', what: (e.reason || '') + (e.at ? ' · ' + fmtWhen(e.at) : ''), open: eOpen,
+        acts: [{ label: 'Resolve', act: 'esc-resolve', tone: '', attrs: 'data-id="' + escAttr(e.task_id) + '"' }, { label: 'Reply', act: 'esc-respond', tone: 'ghost', attrs: 'data-id="' + escAttr(e.task_id) + '"' }],
+        row: {
         id: 'esc-' + e.task_id, name: 'RSO', icon: '!', avCls: 'ov-amber',
         title: esc(e.title || 'Escalated task') + (e.gp_name ? ' <span class="ov-muted ov-small">' + esc(e.gp_name) + '</span>' : ''),
         sub: esc(e.reason || '') + (e.at ? ' · ' + esc(fmtWhen(e.at)) : ''),
-        open: eOpen,
-        acts: btn('Resolve', 'esc-resolve', 'ov-sm', 'data-id="' + escAttr(e.task_id) + '"') + btn('Reply', 'esc-respond', 'ov-sm ov-ghost', 'data-id="' + escAttr(e.task_id) + '"')
-      });
+        open: eOpen
+      } });
     });
     urgent.forEach(function (u) {
-      rows += row({
+      var uOpen = u.gmail_url ? { kind: 'url', attrs: 'data-url="' + escAttr(u.gmail_url) + '"', ext: true, hint: 'Open the email in Gmail' }
+        : ((u.case_id || u.user_id) ? { kind: 'candidate', attrs: 'data-case="' + escAttr(u.case_id || '') + '" data-user="' + escAttr(u.user_id || '') + '"', hint: 'Open the doctor' } : null);
+      items.push({
+        who: u.who || 'Unknown sender', tag: 'urgent email', what: clip(u.subject || '', 80) + (u.summary ? '. ' + clip(u.summary, 160) : ''), open: uOpen,
+        acts: ((u.case_id || u.user_id) ? [{ label: 'Open doctor', act: 'open-doctor', tone: '', attrs: 'data-case="' + escAttr(u.case_id || '') + '" data-user="' + escAttr(u.user_id || '') + '"' }] : []).concat([{ label: 'Handled', act: 'email-handled', tone: 'ghost', attrs: 'data-id="' + escAttr(u.id) + '"' }]),
+        row: {
         id: 'mail-' + u.id, name: u.who || '@', icon: '@', avCls: 'ov-red',
         title: esc(u.who || 'Unknown sender') + ' <span class="ov-muted ov-small">urgent email</span>',
         sub: esc(clip(u.subject || '', 80)) + (u.summary ? ' — ' + esc(clip(u.summary, 160)) : ''),
-        open: u.gmail_url ? { kind: 'url', attrs: 'data-url="' + escAttr(u.gmail_url) + '"', ext: true, hint: 'Open the email in Gmail' }
-          : ((u.case_id || u.user_id) ? { kind: 'candidate', attrs: 'data-case="' + escAttr(u.case_id || '') + '" data-user="' + escAttr(u.user_id || '') + '"', hint: 'Open the doctor' } : null),
-        acts: ((u.case_id || u.user_id) ? btn('Open doctor', 'open-doctor', 'ov-sm', 'data-case="' + escAttr(u.case_id || '') + '" data-user="' + escAttr(u.user_id || '') + '"') : '') + btn('Handled', 'email-handled', 'ov-sm ov-ghost', 'data-id="' + escAttr(u.id) + '"')
-      });
+        open: uOpen
+      } });
     });
-    var count = replies.length + contracts.length + escs.length + urgent.length;
+    return items;
+  }
+  function needsHtml(d) {
+    var items = needItems(d);
+    var rows = items.map(function (it) {
+      var o = {};
+      Object.keys(it.row).forEach(function (k) { o[k] = it.row[k]; });
+      o.acts = actsHtml(it.acts);
+      return row(o);
+    }).join('');
+    var count = items.length;
     return '<div class="ov-card"><div class="ov-card-h"><h3>Needs you</h3><div class="ov-right"><span class="ov-pill ' + (count ? 'ov-red' : 'ov-green') + '">' + count + ' items</span></div></div>' +
       '<div class="ov-card-b"><div class="ov-rows">' + (rows || '<div class="ov-empty">Nothing waiting on you.</div>') + '</div></div></div>';
   }
@@ -645,6 +719,10 @@
     if (el._ovWired) return;
     el._ovWired = true;
     el.addEventListener('click', onAction);
+    // The home section's buttons carry the same data-ov-act attributes, so a
+    // click there runs this same handler.
+    var home = document.getElementById('homeRoot');
+    if (home && !home._ovWired) { home._ovWired = true; home.addEventListener('click', onAction); }
   }
   function onAction(e) {
     var b = e.target.closest ? e.target.closest('[data-ov-act]') : null;

@@ -14,14 +14,39 @@ const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\
 
 describe('CEO pipeline board wiring', () => {
   it('loads the module and stylesheet with a cache buster, after the Overview module', () => {
-    expect(html).toContain('/js/ceo-pipeline.js?v=20261203a');
-    expect(html).toContain('/css/ceo-pipeline.css?v=20261203a');
+    expect(html).toContain('/js/ceo-pipeline.js?v=20261209a');
+    expect(html).toContain('/css/ceo-pipeline.css?v=20261209a');
     expect(html.indexOf('/js/ceo-overview.js?v=')).toBeLessThan(html.indexOf('/js/ceo-pipeline.js?v='));
   });
 
-  it('mounts in #pipelineRoot right after #overviewRoot in the Overview panel', () => {
-    expect(html).toContain('id="panel-registration"><div id="overviewRoot"></div><div id="pipelineRoot"></div></div>');
+  // 2026-12-09: the panel opens on #homeRoot, then #pipelineRoot, then the
+  // 2026-11-05 Overview inside the "Leads, ads and operations" fold.
+  it('mounts in #pipelineRoot between the home section and the folded Overview', () => {
+    expect(html).toContain('id="panel-registration"><div id="homeRoot"></div><div id="pipelineRoot"></div><details class="hm-fold" id="hmOpsFold">');
+    expect(html).toMatch(/<details class="hm-fold" id="hmOpsFold"><summary class="hm-fold-s"><h2>Leads, ads and operations<\/h2>.*<div id="overviewRoot"><\/div><\/div><\/details><\/div>/);
     expect(mod).toContain("var ROOT_ID = 'pipelineRoot';");
+  });
+
+  it('draws three folds that remember what the owner opened, with a list and the original board', () => {
+    expect(mod).toContain("foldHtml('doctors', 'All doctors'");
+    expect(mod).toContain("foldHtml('money', 'Money coming in'");
+    expect(mod).toContain("foldHtml('invoices', 'Invoices'");
+    expect(mod).toContain("var FOLD_DEFAULT = { doctors: true, money: false, invoices: false };");
+    expect(mod).toContain("localStorage.setItem(UI_KEY, JSON.stringify(state.ui))");
+    expect(mod).toContain("el.addEventListener('toggle', onToggle, true);");
+    expect(mod).toContain("(view === 'board' ? boardHtml(d) : listHtml(d))");
+    // Board cards and list rows share one set of buttons and one form path.
+    expect(mod).toContain('function personActs(p)');
+    expect(mod).toContain("b.closest('[data-card]')");
+  });
+
+  it('publishes its payload and takes clicks from the home section, so the home fetches nothing', () => {
+    expect(mod).toContain('window.CeoPipeline = {');
+    expect(mod).toContain("var DATA_EVENT = 'gp-ceo-pipeline-data';");
+    expect(mod).toContain('document.dispatchEvent(new CustomEvent(DATA_EVENT');
+    expect(mod).toContain("var HOME_ID = 'homeRoot';");
+    expect(mod).toContain("if (home) home.addEventListener('click', onClick);");
+    expect(mod).toContain('holding: function () { return formOpen(); }');
   });
 
   it('hooks the Overview loader and polls only while the tab is visible', () => {
@@ -56,7 +81,7 @@ describe('CEO pipeline board wiring', () => {
   });
 
   it('draws the income forecast under the money tiles as inline SVG (no chart library)', () => {
-    expect(mod).toContain("tilesHtml(d) + forecastHtml(d) + boardHtml(d)");
+    expect(mod).toContain("'Money coming in', null, 'what is owed, when each doctor starts and what that brings in', tilesHtml(d) + forecastHtml(d))");
     expect(mod).toContain('<svg class="pl-fc-svg"');
     expect(css).toContain('.pl-fc-scroll { overflow-x: auto;');
     expect(html).not.toMatch(/chart\.js|chartjs|d3\.v|apexcharts/i);

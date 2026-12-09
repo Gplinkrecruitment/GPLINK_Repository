@@ -3,8 +3,11 @@
  * (owner picked mockup A "Board", 26 Nov 2026). Loaded by
  * pages/ceo-dashboard.html AFTER /js/ceo-overview.js.
  *
- * Draws into #pipelineRoot, the sibling just below #overviewRoot, so the
- * Overview above is never touched. It wraps window.loadOverviewTab: every time
+ * Draws into #pipelineRoot as three folds (2026-12-09): "All doctors" (a list
+ * by stage, or the original board), "Money coming in" (tiles + forecast) and
+ * "Invoices". Publishes window.CeoPipeline and a 'gp-ceo-pipeline-data' event
+ * for the home section above it (js/ceo-home.js), whose buttons run this
+ * module's click handler. It wraps window.loadOverviewTab: every time
  * the Overview tab loads, the board loads too (quiet re-entry keeps the paint).
  * Polls every 60 s only while the Overview tab is on screen and the page is
  * visible, like the Overview.
@@ -38,7 +41,29 @@
   var FC_STAGE = { warm: 'Warm', consult: 'Consult', matched: 'Matched', signed: 'Signed', visa: 'Visa', started: 'Started' };
   var STAGE_CHOICES = [['warm', 'Warm, not in app'], ['consult', 'Consult / signing up'], ['matched', 'Matched / interview'], ['signed', 'Signed'], ['visa', 'Visa'], ['started', 'Started work'], ['later', 'Come back to later'], ['closed', 'Closed (take off the board)']];
 
-  var state = { data: null, loadedAt: 0, inflight: null, timer: null, error: '', form: null, importMsg: '', pendingRender: false, xeroBanner: readXeroReturn(), syncing: false, refreshing: false, fcSel: null };
+  // 2026-12-09: the board is three folds (All doctors, Money coming in,
+  // Invoices). What the owner opened or closed, and List or Board, is kept here
+  // and in localStorage so the 60 s redraw never moves anything.
+  var HOME_ID = 'homeRoot';
+  var DATA_EVENT = 'gp-ceo-pipeline-data';
+  var UI_KEY = 'gp_pl_ui';
+  var FOLD_DEFAULT = { doctors: true, money: false, invoices: false };
+  var STAGE_WEIGHT = { started: 6, visa: 5, signed: 4, matched: 3, consult: 2, warm: 1 };
+  function readUi() {
+    var u = null;
+    try { u = JSON.parse(localStorage.getItem(UI_KEY) || 'null'); } catch (e) { u = null; }
+    u = u && typeof u === 'object' ? u : {};
+    return {
+      folds: u.folds && typeof u.folds === 'object' ? u.folds : {},
+      stages: u.stages && typeof u.stages === 'object' ? u.stages : {},
+      view: u.view === 'board' ? 'board' : 'list'
+    };
+  }
+  function saveUi() { try { localStorage.setItem(UI_KEY, JSON.stringify(state.ui)); } catch (e) { /* private mode: keep it for this visit only */ } }
+  function foldOpen(k) { return state.ui.folds[k] == null ? !!FOLD_DEFAULT[k] : !!state.ui.folds[k]; }
+  function stageOpen(k) { return state.ui.stages[k] == null ? (STAGE_WEIGHT[k] || 0) >= 3 : !!state.ui.stages[k]; }
+
+  var state = { data: null, loadedAt: 0, inflight: null, timer: null, error: '', form: null, importMsg: '', pendingRender: false, xeroBanner: readXeroReturn(), syncing: false, refreshing: false, fcSel: null, ui: readUi() };
 
   // The Xero OAuth callback lands on ?xero=connected or ?xero=error&reason=…
   // Read it once, then strip it so a reload does not show it again.
@@ -100,7 +125,7 @@
         if (!opts.quiet || (Date.now() - state.loadedAt) > FRESH_MS) load(true);
         return;
       }
-      el.innerHTML = '<div class="pl-wrap">' + toolbarHtml() + '<div class="pl-loading">Loading the pipeline…</div></div>';
+      el.innerHTML = '<div class="pl-wrap"><div class="pl-loading">Loading doctors, money and invoices…</div></div>';
       load(false);
     } catch (e) {
       console.error('[pipeline] render failed', e);
@@ -133,6 +158,7 @@
   function load(background) {
     if (state.inflight) return state.inflight;
     setRefreshing(true);
+    if (!state.data) setTimeout(function () { publish('loading'); }, 0);
     state.inflight = ATS.api(ENDPOINT + '?tz=' + encodeURIComponent(browserTz())).then(function (d) {
       state.inflight = null;
       setRefreshing(false);
@@ -172,17 +198,65 @@
   function renderError(msg) {
     var el = root();
     if (!el) return;
-    el.innerHTML = '<div class="pl-wrap">' + toolbarHtml() + '<div class="pl-error"><b>The pipeline could not load.</b> ' + esc(msg || 'Unknown error') + ' ' + btn('Retry', 'retry', 'pl-sm pl-primary') + '</div></div>';
+    el.innerHTML = '<div class="pl-wrap"><div class="pl-error"><b>Doctors, money and invoices could not load.</b> ' + esc(msg || 'Unknown error') + ' ' + btn('Retry', 'retry', 'pl-sm pl-primary') + '</div>' +
+      '<div id="pl-form-slot"></div><div class="pl-tools">' + toolButtons() + '</div></div>';
+    publish('error');
   }
-  function toolbarHtml() {
-    return '<div class="pl-toolbar"><h2>Pipeline &amp; money</h2>' +
-      '<div class="pl-legend"><span><i class="pl-key pl-key-red"></i>someone is waiting on you</span><span><i class="pl-key pl-key-amber"></i>stuck</span></div>' +
-      '<div class="pl-toolbar-right"><span class="pl-refreshing" id="pl-refreshing"></span>' +
-      btn('+ Add a candidate', 'add-open', 'pl-sm') +
-      btn('Upload new WhatsApp export', 'import-pick', 'pl-sm') +
-      '<input type="file" accept=".json,application/json" class="pl-file" id="pl-file" hidden>' +
-      '</div></div>';
+  // Add a candidate and the WhatsApp upload work even when the board itself
+  // could not load, so they are drawn in both states.
+  function toolButtons() {
+    return btn('Add a candidate', 'add-open', 'pl-sm') +
+      btn('Upload a WhatsApp export', 'import-pick', 'pl-sm pl-ghost') +
+      '<input type="file" accept=".json,application/json" class="pl-file" id="pl-file" hidden>';
   }
+  function foldHtml(key, title, count, hint, body) {
+    return '<details class="pl-fold" id="pl-fold-' + key + '" data-pl-fold="' + key + '"' + (foldOpen(key) ? ' open' : '') + '>' +
+      '<summary class="pl-fold-s"><h2>' + title + (count == null ? '' : '<span class="pl-fold-n">' + count + '</span>') + '</h2><span class="pl-fold-hint">' + hint + '</span></summary>' +
+      '<div class="pl-fold-b">' + body + '</div></details>';
+  }
+  /* ---------- published for the home section (js/ceo-home.js) ----------
+   * The home draws from this module's payload and its buttons run this
+   * module's click handler, so it makes no requests of its own. An event goes
+   * out after every real redraw; while a form is open the redraw is held, and
+   * so is the event, which holds the home's redraw too. */
+  function publish(reason) {
+    try { document.dispatchEvent(new CustomEvent(DATA_EVENT, { detail: { reason: reason || 'data' } })); } catch (e) { /* the home is optional */ }
+  }
+  function reducedMotion() { try { return window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) { return false; } }
+  function scrollTo(node, block) {
+    if (!node || !node.scrollIntoView) return;
+    try { node.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: block || 'start' }); } catch (e) { node.scrollIntoView(); }
+  }
+  // Open a fold (and, in the list, one stage inside "All doctors") and bring it into view.
+  function showFold(key, stage) {
+    var el = root();
+    if (!el) return;
+    state.ui.folds[key] = true;
+    if (stage && state.ui.view !== 'board') state.ui.stages[stage] = true;
+    saveUi();
+    var fold = document.getElementById('pl-fold-' + key);
+    if (!fold) return;
+    fold.open = true;
+    var target = fold;
+    if (stage) {
+      var st = null;
+      Array.prototype.forEach.call(fold.querySelectorAll('[data-pl-stage]'), function (n) { if (n.getAttribute('data-pl-stage') === String(stage)) st = n; });
+      if (st) { st.open = true; target = st; }
+    }
+    scrollTo(target, 'start');
+  }
+  window.CeoPipeline = {
+    data: function () { return state.data; },
+    error: function () { return state.error; },
+    loading: function () { return !!state.inflight; },
+    reload: function () { state.error = ''; load(!!state.data); },
+    holding: function () { return formOpen(); },
+    show: showFold,
+    openLabel: function (p) { return openLabel(p); },
+    xeroUnpaid: function (i) { return isXeroUnpaid(i); },
+    xeroConnect: XERO_CONNECT,
+    xeroHome: XERO_HOME
+  };
   // A form the owner is typing into must survive the 60 s poll.
   // So must a date the owner is picking in the forecast's doctor table.
   function formOpen() {
@@ -198,12 +272,79 @@
     if (formOpen()) { state.pendingRender = true; return; }
     state.pendingRender = false;
     var d = state.data;
-    el.innerHTML = '<div class="pl-wrap">' + toolbarHtml() +
+    var c = d.counts || {};
+    var people = Array.isArray(d.people) ? d.people : [];
+    var invoices = Array.isArray(d.invoices) ? d.invoices : [];
+    var xeroLabel = (d.freshness && d.freshness.xero && d.freshness.xero.label) || '';
+    var docHint = 'every live candidate, grouped by step' +
+      ((c.red || c.amber) ? ' · <span class="pl-redtxt">' + (c.red || 0) + ' waiting on you</span> · <span class="pl-ambertxt">' + (c.amber || 0) + ' stuck</span>' : '');
+    el.innerHTML = '<div class="pl-wrap">' +
       (state.error ? '<div class="pl-error-bar">Could not refresh: ' + esc(state.error) + '. Showing the board from ' + esc(clock(state.loadedAt)) + '. ' + btn('Retry', 'retry', 'pl-sm') + '</div>' : '') +
       (state.xeroBanner ? '<div class="pl-banner ' + (state.xeroBanner.ok ? 'pl-banner-ok' : 'pl-banner-bad') + '">' + esc(state.xeroBanner.text) + ' ' + btn('Close', 'banner-close', 'pl-sm pl-ghost') + '</div>' : '') +
       '<div id="pl-form-slot">' + (state.form === 'add' ? addFormHtml() : '') + '</div>' +
       (state.importMsg ? '<div class="pl-note pl-import-msg">' + esc(state.importMsg) + '</div>' : '') +
-      tilesHtml(d) + forecastHtml(d) + boardHtml(d) + '<div class="pl-gap"></div>' + invoicesHtml(d) + '</div>';
+      foldHtml('doctors', 'All doctors', c.people != null ? c.people : people.length, docHint, doctorsHtml(d)) +
+      foldHtml('money', 'Money coming in', null, 'what is owed, when each doctor starts and what that brings in', tilesHtml(d) + forecastHtml(d)) +
+      foldHtml('invoices', 'Invoices', invoices.length, esc(xeroLabel), invoicesHtml(d)) + '</div>';
+    publish('data');
+  }
+
+  /* ---------- "All doctors": tools, freshness, then the list or the board ---------- */
+  function doctorsHtml(d) {
+    var F = d.freshness || {};
+    var view = state.ui.view === 'board' ? 'board' : 'list';
+    var seg = function (v, label) {
+      return '<button type="button" class="pl-seg-b' + (view === v ? ' pl-on' : '') + '" data-pl-act="view" data-view="' + v + '" aria-pressed="' + (view === v ? 'true' : 'false') + '">' + label + '</button>';
+    };
+    return '<div class="pl-tools">' +
+      btn('Add a candidate', 'add-open', 'pl-sm') +
+      btn(state.refreshing ? 'Checking…' : 'Check messages now', 'live-refresh', 'pl-sm', state.refreshing ? 'disabled' : 'title="Reads email, WhatsApp and Zoom again and updates every doctor. It also runs by itself every 12 hours."') +
+      btn('Upload a WhatsApp export', 'import-pick', 'pl-sm pl-ghost') +
+      '<input type="file" accept=".json,application/json" class="pl-file" id="pl-file" hidden>' +
+      '<span class="pl-refreshing" id="pl-refreshing"></span>' +
+      '<div class="pl-seg" role="group" aria-label="Show doctors as a list or a board">' + seg('list', 'List') + seg('board', 'Board') + '</div></div>' +
+      '<div class="pl-freshrow">' + fresh(F.live_refresh) + fresh(F.whatsapp_export) + fresh(F.doubletick) + fresh(F.email_scan) + '</div>' +
+      (view === 'board' ? boardHtml(d) : listHtml(d));
+  }
+  function byNeed(a, b) {
+    var w = function (p) { return p.flag === 'red' ? 2 : p.flag === 'amber' ? 1 : 0; };
+    return (w(b) - w(a)) || ((Number(b.heat) || 0) - (Number(a.heat) || 0));
+  }
+  function laterChips(d) {
+    return (d.later || []).map(function (l) {
+      return '<span class="pl-chip"><b>' + esc(l.name) + '</b> <span>' + (l.when ? '· ' + esc(l.when) + ' ' : '') + (l.later_reason ? '· ' + esc(l.later_reason) : '') + '</span></span>';
+    }).join('');
+  }
+  // One row per doctor, furthest-along stage first. Each row is a [data-card],
+  // like a board card, so Done and Confirm open their form inside it.
+  function listHtml(d) {
+    var people = Array.isArray(d.people) ? d.people : [];
+    var stages = (d.stages || []).slice().reverse();
+    var out = stages.map(function (s) {
+      var ps = people.filter(function (p) { return p.stage === s.k; }).sort(byNeed);
+      var r = ps.filter(function (p) { return p.flag === 'red'; }).length;
+      return '<details class="pl-stage" data-pl-stage="' + escAttr(s.k) + '"' + (stageOpen(s.k) ? ' open' : '') + '>' +
+        '<summary class="pl-stage-s"><span class="pl-stage-t">' + esc(s.l) + '</span><b>' + ps.length + '</b>' +
+        (r ? '<em>' + r + (r === 1 ? ' needs you' : ' need you') + '</em>' : '') + (s.hint ? '<small>' + esc(s.hint) + '</small>' : '') + '</summary>' +
+        (ps.length
+          ? '<div class="pl-dl"><div class="pl-dh"><span>Doctor</span><span>Where things stand</span><span>Last contact</span><span>Next step</span></div>' + ps.map(rowHtml).join('') + '</div>'
+          : '<p class="pl-stage-empty">Nobody here yet.</p>') + '</details>';
+    }).join('');
+    var later = laterChips(d);
+    return '<div class="pl-stages">' + out +
+      '<details class="pl-stage" data-pl-stage="later"' + (stageOpen('later') ? ' open' : '') + '><summary class="pl-stage-s"><span class="pl-stage-t">Come back to later</span><b>' + (d.later || []).length + '</b></summary>' +
+      '<div class="pl-later">' + (later || '<span class="pl-small pl-dim">Nobody parked.</span>') + '</div></details></div>';
+  }
+  function rowHtml(p) {
+    var heat = (p.stage === 'warm' || p.stage === 'consult') ? ' ' + heatPill(p.heat) : '';
+    return '<div class="pl-dr' + (p.flag ? ' pl-' + p.flag : '') + '" data-card="' + escAttr(p.id) + '">' +
+      '<div class="pl-dc pl-dc-n"><i class="pl-dot"></i><div><div class="pl-dn">' + esc(p.name) + heat + '</div>' + (p.practice ? '<div class="pl-dsub">' + esc(p.practice) + '</div>' : '') + '</div></div>' +
+      '<div class="pl-dc pl-dc-s">' + esc(p.status || '') + (p.wait && p.flag ? '<div class="pl-dw">' + esc(p.wait) + '</div>' : '') + '</div>' +
+      '<div class="pl-dc pl-dc-l">' + esc(p.last || 'Unknown') +
+        (p.money ? '<div class="pl-dsub">' + esc(p.money) + '</div>' : '') +
+        (p.start ? '<div class="pl-dsub">' + esc(p.start) + '</div>' : '') +
+        (p.live && p.live.label ? '<div class="pl-lv"' + (p.live.why ? ' title="' + escAttr(p.live.why) + '"' : '') + '>' + esc(p.live.label) + '</div>' : '') + '</div>' +
+      '<div class="pl-acts">' + personActs(p) + '</div></div>';
   }
 
   /* ---------- money tiles ---------- */
@@ -396,7 +537,6 @@
   /* ---------- the board ---------- */
   function boardHtml(d) {
     var c = d.counts || {};
-    var F = d.freshness || {};
     var people = Array.isArray(d.people) ? d.people : [];
     var cols = (d.stages || []).map(function (s) {
       var ps = people.filter(function (p) { return p.stage === s.k; });
@@ -404,13 +544,11 @@
         (s.hint ? '<div class="pl-hint">' + esc(s.hint) + '</div>' : '') +
         ps.map(cardHtml).join('') + '</div>';
     }).join('');
-    var later = (d.later || []).map(function (l) {
-      return '<span class="pl-chip"><b>' + esc(l.name) + '</b> <span>' + (l.when ? '· ' + esc(l.when) + ' ' : '') + (l.later_reason ? '· ' + esc(l.later_reason) : '') + '</span></span>';
-    }).join('');
-    return '<div class="pl-card"><div class="pl-card-h"><h3>Every live candidate and deal</h3><div class="pl-right"><span class="pl-small pl-muted">' +
+    var later = laterChips(d);
+    // The freshness labels and "Check messages now" sit above, in the fold's
+    // tools row, so the list and the board share them.
+    return '<div class="pl-card pl-board-card"><div class="pl-card-h"><h3>Every live candidate and deal</h3><div class="pl-right"><span class="pl-small pl-muted">' +
       plural(c.people || 0, 'person', 'people') + ' · <span class="pl-redtxt">' + (c.red || 0) + ' waiting on you</span> · <span class="pl-ambertxt">' + (c.amber || 0) + ' stuck</span></span></div></div>' +
-      '<div class="pl-freshrow">' + fresh(F.live_refresh) + fresh(F.whatsapp_export) + fresh(F.doubletick) + fresh(F.email_scan) +
-        btn(state.refreshing ? 'Checking…' : 'Check messages now', 'live-refresh', 'pl-sm pl-ghost', state.refreshing ? 'disabled' : 'title="Reads email, WhatsApp and Zoom again and updates the cards. It also runs by itself every 12 hours."') + '</div>' +
       '<div class="pl-card-b"><div class="pl-board">' + cols + '</div>' +
       '<div class="pl-sec">Come back to later</div><div class="pl-later">' + (later || '<span class="pl-small pl-dim">Nobody parked.</span>') + '</div></div></div>';
   }
@@ -420,16 +558,23 @@
     if (p.open && p.open.kind === 'whatsapp') return 'Open WhatsApp chat';
     return 'No link on file';
   }
-  function cardHtml(p) {
+  // The buttons for one doctor: the next step, then Done, or Confirm and
+  // Dismiss when an email find is waiting. Board cards and list rows share them.
+  function personActs(p) {
     var id = escAttr(p.id);
-    var heat = (p.stage === 'warm' || p.stage === 'consult') ? ' ' + heatPill(p.heat) : '';
     var acts = btn(esc(p.next || 'Open'), 'open', 'pl-sm' + (p.flag === 'red' ? ' pl-primary' : ''), 'data-id="' + id + '" title="' + escAttr(openLabel(p)) + '"');
     if (p.find && p.find.gmail_message_id) {
       var g = escAttr(p.find.gmail_message_id);
-      acts += btn('Confirm', 'find-confirm', 'pl-sm pl-good', 'data-gm="' + g + '"') + btn('Dismiss', 'find-dismiss', 'pl-sm pl-ghost', 'data-gm="' + g + '"');
+      acts += btn('Confirm', 'find-confirm', 'pl-sm pl-good', 'data-id="' + id + '" data-gm="' + g + '"') + btn('Dismiss', 'find-dismiss', 'pl-sm pl-ghost', 'data-gm="' + g + '"');
     } else {
       acts += btn('Done', 'done-open', 'pl-sm pl-ghost', 'data-id="' + id + '"');
     }
+    return acts;
+  }
+  function cardHtml(p) {
+    var id = escAttr(p.id);
+    var heat = (p.stage === 'warm' || p.stage === 'consult') ? ' ' + heatPill(p.heat) : '';
+    var acts = personActs(p);
     return '<div class="pl-pc' + (p.flag ? ' pl-' + p.flag : '') + '" data-card="' + id + '">' +
       '<div class="pl-nm">' + esc(p.name) + heat + '</div>' +
       (p.practice ? '<div class="pl-pr">' + esc(p.practice) + '</div>' : '') +
@@ -526,6 +671,44 @@
     if (el) Array.prototype.forEach.call(el.querySelectorAll('.pl-form'), function (f) { f.parentNode.removeChild(f); });
     if (el) Array.prototype.forEach.call(el.querySelectorAll('.pl-acts[hidden],.pl-row-acts[hidden]'), function (a) { a.hidden = false; });
     if (state.pendingRender) render();
+    else publish('release'); // lets the home section catch up on anything it held back
+  }
+  function inScope(node) {
+    var el = root();
+    if (el && el.contains(node)) return true;
+    var home = document.getElementById(HOME_ID);
+    return !!(home && home.contains(node));
+  }
+  function findIn(attr, value) {
+    var el = root();
+    var hit = null;
+    if (el) Array.prototype.forEach.call(el.querySelectorAll('[' + attr + ']'), function (n) { if (!hit && n.getAttribute(attr) === String(value)) hit = n; });
+    return hit;
+  }
+  // A Done or Confirm pressed in the home section: open "All doctors" (and the
+  // doctor's stage in the list), then hand back their row so the form opens there.
+  function revealCard(id) {
+    var p = person(id);
+    if (!p) return null;
+    state.ui.folds.doctors = true;
+    if (state.ui.view !== 'board') state.ui.stages[p.stage] = true;
+    saveUi();
+    render();
+    var card = findIn('data-card', id);
+    if (card) scrollTo(card, 'center');
+    return card;
+  }
+  function revealInvoice(id) {
+    state.ui.folds.invoices = true;
+    saveUi();
+    render();
+    var r = findIn('data-inv-row', id);
+    if (r) scrollTo(r, 'center');
+    return r;
+  }
+  function ownCard(b) {
+    var card = b.closest('[data-card]');
+    return card && root() && root().contains(card) ? card : null;
   }
   function post(b, path, body) {
     if (b) { b.disabled = true; }
@@ -547,10 +730,19 @@
   }
   function onClick(e) {
     var b = e.target.closest('[data-pl-act]');
-    if (!b || !root() || !root().contains(b)) return;
+    if (!b || !root() || !inScope(b)) return;
     var act = b.getAttribute('data-pl-act');
     if (b.tagName === 'BUTTON') e.preventDefault();
     if (act === 'retry') { state.error = ''; load(!!state.data); return; }
+    if (act === 'view') {
+      var view = b.getAttribute('data-view') === 'board' ? 'board' : 'list';
+      if (view === state.ui.view) return;
+      closeForms();
+      state.ui.view = view;
+      saveUi();
+      render();
+      return;
+    }
     if (act === 'open') { openPerson(person(b.getAttribute('data-id'))); return; }
     if (act === 'form-cancel') { closeForms(); return; }
     if (act === 'add-open') {
@@ -558,6 +750,8 @@
       state.form = 'add';
       var slot = document.getElementById('pl-form-slot');
       if (slot) { slot.innerHTML = addFormHtml(); var n = slot.querySelector('input[name="name"]'); if (n) n.focus(); }
+      // The new candidate lands in "All doctors": make sure it is open to see them arrive.
+      if (!foldOpen('doctors')) { state.ui.folds.doctors = true; saveUi(); var df0 = document.getElementById('pl-fold-doctors'); if (df0) df0.open = true; }
       return;
     }
     if (act === 'add-save') {
@@ -576,7 +770,7 @@
     if (act === 'done-open') {
       closeForms();
       var p = person(b.getAttribute('data-id'));
-      var card = b.closest('.pl-pc');
+      var card = ownCard(b) || (p ? revealCard(p.id) : null);
       if (!p || !card) return;
       var acts = card.querySelector('.pl-acts');
       if (acts) acts.hidden = true;
@@ -603,6 +797,7 @@
     if (act === 'owner-open') {
       closeForms();
       var orow = b.closest('.pl-row');
+      if (!orow || !root().contains(orow)) orow = revealInvoice(b.getAttribute('data-inv'));
       if (!orow) return;
       var oacts = orow.querySelector('.pl-row-acts');
       if (oacts) oacts.hidden = true;
@@ -701,7 +896,7 @@
       // Confirming is not just a flag: it creates the placement and sends the
       // real "placement secured" emails, so the owner says yes twice.
       closeForms();
-      var fc = b.closest('.pl-pc');
+      var fc = ownCard(b) || revealCard(b.getAttribute('data-id'));
       if (!fc) return;
       var fa = fc.querySelector('.pl-acts');
       if (fa) fa.hidden = true;
@@ -764,11 +959,32 @@
     };
     reader.readAsText(file);
   }
+  // Remember every fold and stage the owner opens or closes.
+  function onToggle(e) {
+    var t = e.target;
+    var el = root();
+    if (!t || t.tagName !== 'DETAILS' || !el || !el.contains(t)) return;
+    var fold = t.getAttribute('data-pl-fold');
+    var stage = t.getAttribute('data-pl-stage');
+    if (fold) {
+      if (foldOpen(fold) !== t.open) { state.ui.folds[fold] = t.open; saveUi(); }
+    } else if (stage) {
+      if (stageOpen(stage) !== t.open) { state.ui.stages[stage] = t.open; saveUi(); }
+    } else return;
+    // A form folded out of sight would hold every later redraw: close it.
+    if (!t.open && t.querySelector('.pl-form')) closeForms();
+  }
   var wired = false;
   function ensureWired(el) {
     if (wired) return;
     wired = true;
     el.addEventListener('click', onClick);
+    // The home section's buttons carry the same data-pl-act attributes, so a
+    // click there runs this same handler.
+    var home = document.getElementById(HOME_ID);
+    if (home) home.addEventListener('click', onClick);
+    // <details> toggle does not bubble, so it is caught on the way down.
+    el.addEventListener('toggle', onToggle, true);
     el.addEventListener('submit', onSubmit);
     el.addEventListener('keydown', onKey);
     el.addEventListener('change', onChange);
@@ -776,6 +992,11 @@
     el.addEventListener('mouseover', function (e) { var g = e.target.closest && e.target.closest('[data-pl-act="fc-bar"]'); if (g) fcSelect(g.getAttribute('data-key')); });
     el.addEventListener('focusin', function (e) { var g = e.target.closest && e.target.closest('[data-pl-act="fc-bar"]'); if (g) fcSelect(g.getAttribute('data-key')); });
     // A poll that arrived while a date was being picked draws once focus leaves.
-    el.addEventListener('focusout', function () { setTimeout(function () { if (state.pendingRender && !formOpen()) render(); }, 0); });
+    el.addEventListener('focusout', function () {
+      setTimeout(function () {
+        if (formOpen()) return;
+        if (state.pendingRender) render(); else publish('release');
+      }, 0);
+    });
   }
 })();

@@ -45,7 +45,13 @@ describe('CEO Overview (E) wiring', () => {
   it('the page hands the Overview master tab to the module and keeps the old Overview as Registration → Pipeline', () => {
     expect(html).toContain('window.loadRegistrationTab = function () {');
     expect(html).toContain('window.loadOverviewTab(opts)');
-    expect(html).toMatch(/class="master-panel ats-scope" id="panel-registration"><div id="overviewRoot"><\/div>/);
+    // 2026-12-09: #overviewRoot is still inside the Overview panel, now as its
+    // last section, inside the "Leads, ads and operations" fold.
+    expect(html).toMatch(/class="master-panel ats-scope" id="panel-registration"><div id="homeRoot"><\/div><div id="pipelineRoot"><\/div><details class="hm-fold" id="hmOpsFold">.*<div class="hm-fold-b"><div id="overviewRoot"><\/div><\/div><\/details><\/div>/);
+    // The module publishes its payload and takes the home section's clicks.
+    expect(mod).toContain('window.CeoOverview = {');
+    expect(mod).toContain("var DATA_EVENT = 'gp-ceo-overview-data';");
+    expect(mod).toContain("home.addEventListener('click', onAction);");
     expect(html).toContain('data-regsub="pipeline"');
     expect(html).toContain('id="regSub-pipeline"');
     // The old DOM sits inside the Pipeline sub-panel, in its original order.

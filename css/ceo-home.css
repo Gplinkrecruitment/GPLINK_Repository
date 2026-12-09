@@ -1,0 +1,144 @@
+/* ============================================================================
+ * ceo-home.css — the top of the CEO dashboard Overview tab (js/ceo-home.js),
+ * built 2026-12-09 from the approved layout draft. Every class is hm-*, never
+ * a prefix or suffix the owner's blocker hides. Colour, radius and font tokens
+ * come from the page; nothing is redeclared. Scoped to #homeRoot, plus the
+ * .hm-fold around #overviewRoot ("Leads, ads and operations").
+ * ========================================================================== */
+
+#homeRoot { color: var(--text); font-family: var(--sans); font-size: 15px; line-height: 1.45; }
+#homeRoot button, #homeRoot a { font: inherit; }
+#homeRoot ul { list-style: none; margin: 0; padding: 0; }
+#homeRoot h2, #homeRoot h3, #homeRoot h4, #homeRoot p { margin: 0; }
+
+/* ---------- top: title, date, the one sentence ---------- */
+#homeRoot .hm-top { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; margin-bottom: 6px; }
+#homeRoot .hm-top h2 { font-size: 30px; font-weight: 700; letter-spacing: -.02em; }
+#homeRoot .hm-date { color: var(--text-muted); }
+#homeRoot .hm-brief { font-size: 19px; line-height: 1.45; max-width: 62ch; margin: 4px 0 26px; color: rgba(255,255,255,.8); }
+#homeRoot .hm-brief b { color: var(--text); font-weight: 600; }
+#homeRoot .hm-r { color: #fca5a5; font-weight: 600; }
+#homeRoot .hm-g { color: #6ee7b7; font-weight: 600; }
+
+/* ---------- layout ---------- */
+#homeRoot .hm-grid { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(300px, 1fr); gap: 22px; align-items: start; }
+#homeRoot .hm-rail { display: grid; gap: 22px; min-width: 0; }
+#homeRoot .hm-card { background: var(--panel); border: 1px solid var(--panel-border); border-radius: var(--radius-lg); padding: 18px 20px; min-width: 0; }
+#homeRoot .hm-card h3 { font-size: 18px; font-weight: 600; letter-spacing: -.01em; margin-bottom: 2px; }
+#homeRoot .hm-n { color: var(--text-muted); font-weight: 500; margin-left: 8px; }
+#homeRoot .hm-sub { color: var(--text-muted); font-size: 13.5px; margin-bottom: 12px; }
+#homeRoot .hm-note { color: var(--text-muted); font-size: 13px; margin-top: 12px; }
+#homeRoot .hm-note b { color: var(--text); font-weight: 600; }
+#homeRoot .hm-empty { color: #6ee7b7; padding: 10px 0 4px; }
+
+/* ---------- dots ---------- */
+#homeRoot .hm-dot { width: 9px; height: 9px; border-radius: 50%; background: rgba(255,255,255,.25); flex: none; display: inline-block; }
+#homeRoot .hm-red > .hm-dot { background: var(--red); }
+#homeRoot .hm-amber > .hm-dot { background: var(--amber); }
+#homeRoot .hm-ok > .hm-dot { background: var(--green); }
+
+/* ---------- Do today rows ---------- */
+#homeRoot .hm-row { display: flex; gap: 12px; align-items: flex-start; padding: 13px 0; border-top: 1px solid var(--panel-border); }
+#homeRoot .hm-list > .hm-row:first-child { border-top: 0; }
+#homeRoot .hm-row > .hm-dot { margin-top: 7px; }
+#homeRoot .hm-row-main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#homeRoot .hm-clickable { cursor: pointer; margin: -4px -6px; padding: 4px 6px; border-radius: 6px; }
+#homeRoot .hm-clickable:hover { background: rgba(255,255,255,.05); }
+#homeRoot .hm-who { font-weight: 600; }
+#homeRoot .hm-tag { font-weight: 400; color: var(--text-muted); font-size: 13px; margin-left: 6px; }
+#homeRoot .hm-what { color: rgba(255,255,255,.78); margin-top: 1px; }
+#homeRoot .hm-btns { display: flex; gap: 6px; flex: none; align-items: flex-start; flex-wrap: wrap; justify-content: flex-end; max-width: 46%; }
+#homeRoot .hm-more { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--panel-border); }
+#homeRoot .hm-more h4 { font-size: 14.5px; font-weight: 600; color: #fde68a; margin-bottom: 2px; }
+
+/* ---------- buttons ---------- */
+#homeRoot .hm-btn { display: inline-block; font-size: 13.5px; font-weight: 500; color: var(--text); background: transparent; border: 1px solid rgba(255,255,255,.16); border-radius: 8px; padding: 6px 11px; cursor: pointer; max-width: 230px; text-align: left; text-decoration: none; line-height: 1.35; transition: border-color .15s, background .15s; }
+#homeRoot .hm-btn:hover { border-color: rgba(255,255,255,.34); }
+#homeRoot .hm-btn.hm-primary { background: var(--blue); border-color: var(--blue); color: #0b1220; font-weight: 600; }
+#homeRoot .hm-btn.hm-primary:hover { background: #7db6fb; }
+#homeRoot .hm-btn.hm-ghost { border-color: transparent; color: var(--text-muted); }
+#homeRoot .hm-btn.hm-ghost:hover { color: var(--text); background: rgba(255,255,255,.05); }
+#homeRoot .hm-btn[disabled] { opacity: .45; cursor: default; pointer-events: none; }
+#homeRoot .hm-ext { opacity: .6; font-size: 11px; }
+#homeRoot .hm-link { background: none; border: 0; padding: 0; margin-top: 10px; color: var(--blue); cursor: pointer; font-size: 13.5px; }
+#homeRoot .hm-link:hover { text-decoration: underline; }
+#homeRoot .hm-btn:focus-visible, #homeRoot .hm-link:focus-visible, #homeRoot .hm-stage:focus-visible, #homeRoot .hm-sys-name:focus-visible, .hm-fold-s:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+
+/* ---------- Money ---------- */
+#homeRoot .hm-big { font-size: 38px; font-weight: 700; letter-spacing: -.03em; line-height: 1.1; margin: 6px 0 2px; }
+#homeRoot .hm-stack { display: flex; height: 12px; border-radius: 6px; overflow: hidden; gap: 2px; margin: 14px 0 10px; }
+#homeRoot .hm-stack i { display: block; min-width: 3px; }
+#homeRoot .hm-seg-red { background: var(--red); }
+#homeRoot .hm-seg-amber { background: var(--amber); }
+#homeRoot .hm-seg-blue { background: var(--blue); }
+#homeRoot .hm-legend li { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 14px; }
+#homeRoot .hm-legend i { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+#homeRoot .hm-legend span { flex: 1; color: rgba(255,255,255,.78); }
+#homeRoot .hm-legend b { font-weight: 600; font-variant-numeric: tabular-nums; }
+#homeRoot .hm-months { display: flex; gap: 5px; align-items: flex-end; height: 118px; margin-top: 14px; }
+#homeRoot .hm-mb { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; height: 100%; min-width: 0; }
+#homeRoot .hm-mb i { display: block; width: 100%; background: var(--green); border-radius: 3px 3px 0 0; min-height: 2px; opacity: .85; }
+#homeRoot .hm-mv { font-size: 10.5px; color: var(--text-muted); margin-bottom: 3px; white-space: nowrap; }
+#homeRoot .hm-ml { font-size: 11px; color: var(--text-muted); margin-top: 5px; }
+
+/* ---------- Doctors ---------- */
+#homeRoot .hm-stage { display: grid; grid-template-columns: 150px 1fr 26px 92px; gap: 10px; align-items: center; width: 100%; padding: 5px 6px; margin: 0 -6px; font-size: 14px; color: var(--text); background: transparent; border: 0; border-radius: 6px; cursor: pointer; text-align: left; box-sizing: content-box; }
+#homeRoot .hm-stage:hover { background: rgba(255,255,255,.05); }
+#homeRoot .hm-fl { color: rgba(255,255,255,.78); }
+#homeRoot .hm-fb { background: rgba(255,255,255,.05); border-radius: 4px; height: 10px; overflow: hidden; display: block; }
+#homeRoot .hm-fb i { display: block; height: 100%; background: var(--blue); border-radius: 4px; }
+#homeRoot .hm-stage b { text-align: right; font-weight: 600; }
+#homeRoot .hm-stage em { font-style: normal; color: #fca5a5; font-size: 12.5px; }
+
+/* ---------- Is everything running? ---------- */
+#homeRoot .hm-sys { display: flex; gap: 9px; align-items: flex-start; padding: 4px 0; font-size: 14px; }
+#homeRoot .hm-sys > .hm-dot { margin-top: 6px; }
+#homeRoot .hm-sys-main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#homeRoot .hm-sys-top { display: flex; gap: 4px 10px; flex-wrap: wrap; align-items: baseline; }
+#homeRoot .hm-sys-name { background: none; border: 0; padding: 0; color: var(--text); font-weight: 600; cursor: pointer; text-align: left; }
+#homeRoot .hm-sys-name:hover { text-decoration: underline; }
+#homeRoot .hm-sys-v { color: var(--text-muted); font-size: 13.5px; }
+#homeRoot .hm-sys.hm-red .hm-sys-v, #homeRoot .hm-sys.hm-amber .hm-sys-v { color: var(--text); }
+#homeRoot .hm-sys-d { color: rgba(255,255,255,.78); font-size: 13px; margin-top: 2px; }
+#homeRoot .hm-sys .hm-btns { justify-content: flex-start; max-width: none; margin: 6px 0 4px; }
+#homeRoot .hm-sys-feed { color: rgba(255,255,255,.78); }
+
+/* ---------- a part that is loading or failed, and the first-paint skeleton ---------- */
+#homeRoot .hm-part { color: var(--text-muted); font-size: 13.5px; padding: 10px 0 2px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+#homeRoot .hm-part-bad { color: #fecaca; }
+#homeRoot .hm-skel-line { display: inline-block; width: 42px; height: 8px; border-radius: 4px; background: rgba(255,255,255,.1); }
+#homeRoot .hm-skel { background: var(--panel); border: 1px solid var(--panel-border); border-radius: var(--radius-lg); min-height: 150px; opacity: .55; }
+#homeRoot .hm-skel-brief { min-height: 54px; max-width: 62ch; margin: 8px 0 26px; }
+#homeRoot .hm-skel-tall { min-height: 420px; }
+
+/* ---------- the fold around the 2026-11-05 Overview ---------- */
+.hm-fold { background: transparent; border: 1px solid var(--panel-border); border-radius: var(--radius-lg); margin-top: 22px; color: var(--text); scroll-margin-top: 130px; }
+.hm-fold-s { list-style: none; cursor: pointer; padding: 16px 20px; display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; border-radius: var(--radius-lg); }
+.hm-fold-s::-webkit-details-marker { display: none; }
+.hm-fold-s::before { content: ''; width: 8px; height: 8px; border-right: 2px solid var(--text-muted); border-bottom: 2px solid var(--text-muted); transform: rotate(-45deg); margin-right: 2px; transition: transform .15s; flex: none; position: relative; top: -2px; }
+.hm-fold[open] > .hm-fold-s::before { transform: rotate(45deg); }
+.hm-fold-s h2 { font-size: 18px; font-weight: 600; letter-spacing: -.01em; margin: 0; }
+.hm-fold-hint { color: var(--text-muted); font-size: 14px; }
+.hm-fold-b { padding: 0 20px 20px; }
+
+@media (max-width: 980px) {
+  #homeRoot .hm-grid { grid-template-columns: minmax(0, 1fr); }
+  #homeRoot .hm-stage { grid-template-columns: 130px 1fr 26px 84px; }
+}
+@media (max-width: 640px) {
+  #homeRoot .hm-top h2 { font-size: 26px; }
+  #homeRoot .hm-brief { font-size: 17px; margin-bottom: 20px; }
+  #homeRoot .hm-card { padding: 16px 14px; }
+  #homeRoot .hm-months { gap: 3px; }
+  #homeRoot .hm-mv { font-size: 9px; letter-spacing: -.02em; }
+  #homeRoot .hm-row { flex-wrap: wrap; }
+  #homeRoot .hm-row > .hm-btns { width: 100%; max-width: none; padding-left: 21px; justify-content: flex-start; }
+  #homeRoot .hm-stage { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) 24px; }
+  #homeRoot .hm-stage em { grid-column: 1 / -1; }
+  #homeRoot .hm-stage em:empty { display: none; }
+  .hm-fold-s { padding: 14px; }
+  .hm-fold-b { padding: 0 14px 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #homeRoot .hm-btn, .hm-fold-s::before { transition: none; }
+}

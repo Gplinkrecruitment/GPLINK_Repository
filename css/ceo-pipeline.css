@@ -7,7 +7,7 @@
  * tokens come from the page's :root; nothing is redeclared. Scoped to #pipelineRoot.
  * ========================================================================== */
 
-#pipelineRoot { color: var(--text); margin-top: 22px; }
+#pipelineRoot { color: var(--text); }
 #pipelineRoot [hidden] { display: none !important; }
 #pipelineRoot button, #pipelineRoot input, #pipelineRoot select { font: inherit; color: inherit; }
 #pipelineRoot .pl-wrap { display: block; }
@@ -205,6 +205,78 @@
   #pipelineRoot .pl-form-grid { grid-template-columns: 1fr; }
   #pipelineRoot .pl-row { flex-wrap: wrap; }
   #pipelineRoot .pl-toolbar-right { margin-left: 0; }
+}
+
+/* ---------- folds (2026-12-09): All doctors · Money coming in · Invoices ---------- */
+#pipelineRoot .pl-fold { background: var(--panel); border: 1px solid var(--panel-border); border-radius: var(--radius-lg); margin-top: 22px; scroll-margin-top: 130px; }
+#pipelineRoot .pl-fold-s { list-style: none; cursor: pointer; padding: 16px 20px; display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; border-radius: var(--radius-lg); }
+#pipelineRoot .pl-fold-s::-webkit-details-marker { display: none; }
+#pipelineRoot .pl-fold-s::before { content: ''; width: 8px; height: 8px; border-right: 2px solid var(--text-muted); border-bottom: 2px solid var(--text-muted); transform: rotate(-45deg); margin-right: 2px; transition: transform .15s; flex: none; position: relative; top: -2px; }
+#pipelineRoot .pl-fold[open] > .pl-fold-s::before { transform: rotate(45deg); }
+#pipelineRoot .pl-fold-s h2 { font-size: 18px; font-weight: 600; letter-spacing: -.01em; margin: 0; }
+#pipelineRoot .pl-fold-n { color: var(--text-muted); font-weight: 500; margin-left: 8px; }
+#pipelineRoot .pl-fold-hint { color: var(--text-muted); font-size: 14px; }
+#pipelineRoot .pl-fold-b { padding: 0 20px 20px; }
+#pipelineRoot .pl-fold-s:focus-visible, #pipelineRoot .pl-stage-s:focus-visible, #pipelineRoot .pl-btn:focus-visible, #pipelineRoot .pl-seg-b:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+#pipelineRoot .pl-wrap > .pl-error-bar, #pipelineRoot .pl-wrap > .pl-banner, #pipelineRoot .pl-wrap > .pl-loading, #pipelineRoot .pl-wrap > .pl-error, #pipelineRoot .pl-wrap > .pl-import-msg, #pipelineRoot .pl-wrap > .pl-tools, #pipelineRoot .pl-add-form { margin-top: 22px; margin-bottom: 0; }
+/* Inside a fold the old cards lose their own panel, so nothing is boxed twice. */
+#pipelineRoot .pl-fold .pl-card { background: transparent; border: 0; border-radius: 0; }
+#pipelineRoot .pl-fold .pl-card-h { padding: 4px 0 0; }
+#pipelineRoot .pl-fold .pl-card-b { padding: 12px 0 0; }
+#pipelineRoot .pl-fold .pl-tile, #pipelineRoot .pl-fold .pl-awaiting { background: rgba(255,255,255,.03); }
+#pipelineRoot #pl-fold-invoices .pl-card-h h3 { display: none; }
+#pipelineRoot #pl-fold-invoices .pl-card-h { justify-content: flex-end; }
+
+/* ---------- All doctors: tools row, List / Board switch ---------- */
+#pipelineRoot .pl-tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 0 0 10px; }
+#pipelineRoot .pl-fold .pl-freshrow { padding: 0 0 12px; }
+#pipelineRoot .pl-seg { display: inline-flex; margin-left: auto; background: rgba(255,255,255,.05); border: 1px solid var(--panel-border); border-radius: 8px; padding: 2px; }
+#pipelineRoot .pl-seg-b { border: 0; background: transparent; color: var(--text-muted); font-size: 12px; font-weight: 500; padding: 4px 12px; border-radius: 6px; cursor: pointer; }
+#pipelineRoot .pl-seg-b.pl-on { background: rgba(255,255,255,.1); color: var(--text); }
+
+/* ---------- All doctors: the list, one stage per nested fold ---------- */
+#pipelineRoot .pl-stage { border-top: 1px solid var(--panel-border); scroll-margin-top: 130px; }
+#pipelineRoot .pl-stage-s { cursor: pointer; padding: 12px 0; display: flex; gap: 10px; align-items: baseline; list-style: none; font-size: 15px; font-weight: 600; }
+#pipelineRoot .pl-stage-s::-webkit-details-marker { display: none; }
+#pipelineRoot .pl-stage-s::before { content: ''; width: 6px; height: 6px; border-right: 2px solid var(--text-muted); border-bottom: 2px solid var(--text-muted); transform: rotate(-45deg); transition: transform .15s; flex: none; position: relative; top: -2px; }
+#pipelineRoot .pl-stage[open] > .pl-stage-s::before { transform: rotate(45deg); }
+#pipelineRoot .pl-stage-s b { color: var(--text-muted); font-weight: 500; }
+#pipelineRoot .pl-stage-s em { font-style: normal; color: #fca5a5; font-size: 13px; font-weight: 500; }
+#pipelineRoot .pl-stage-s small { color: var(--text-muted); font-size: 12.5px; font-weight: 400; margin-left: auto; }
+#pipelineRoot .pl-stage-empty { color: var(--text-muted); font-size: 13px; margin: 0 0 12px; }
+#pipelineRoot .pl-stage .pl-later { margin: 0 0 14px; }
+#pipelineRoot .pl-dl { margin-bottom: 8px; }
+#pipelineRoot .pl-dh, #pipelineRoot .pl-dr { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 2fr) minmax(0, 1.15fr) minmax(0, 1.5fr); gap: 4px 16px; }
+#pipelineRoot .pl-dh { font-size: 12px; color: var(--text-muted); padding: 2px 0 6px; }
+#pipelineRoot .pl-dr { padding: 10px 0; border-top: 1px solid var(--panel-border); font-size: 13.5px; line-height: 1.45; align-items: start; scroll-margin-top: 130px; }
+#pipelineRoot .pl-dc { min-width: 0; overflow-wrap: anywhere; }
+#pipelineRoot .pl-dc-n { display: flex; gap: 8px; align-items: flex-start; }
+#pipelineRoot .pl-dot { width: 9px; height: 9px; border-radius: 50%; flex: none; margin-top: 6px; background: transparent; }
+#pipelineRoot .pl-dr.pl-red .pl-dot { background: var(--red); }
+#pipelineRoot .pl-dr.pl-amber .pl-dot { background: var(--amber); }
+#pipelineRoot .pl-dn { font-weight: 600; }
+#pipelineRoot .pl-dsub { font-size: 12.5px; color: var(--text-muted); margin-top: 1px; }
+#pipelineRoot .pl-dc-s { color: rgba(255,255,255,.78); }
+#pipelineRoot .pl-dw { font-size: 12.5px; color: #fde68a; margin-top: 2px; }
+#pipelineRoot .pl-dc-l { color: var(--text-muted); }
+#pipelineRoot .pl-dr > .pl-acts { justify-content: flex-end; align-items: flex-start; }
+#pipelineRoot .pl-dr > .pl-form { grid-column: 1 / -1; max-width: 520px; margin-left: auto; width: 100%; }
+
+@media (max-width: 760px) {
+  #pipelineRoot .pl-fold-s { padding: 14px; }
+  #pipelineRoot .pl-fold-b { padding: 0 14px 16px; }
+  #pipelineRoot .pl-dh { display: none; }
+  #pipelineRoot .pl-dr { grid-template-columns: minmax(0, 1fr); }
+  #pipelineRoot .pl-dr > .pl-acts { justify-content: flex-start; padding-left: 17px; }
+  #pipelineRoot .pl-dc-s, #pipelineRoot .pl-dc-l { padding-left: 17px; }
+  #pipelineRoot .pl-stage-s { flex-wrap: wrap; }
+  #pipelineRoot .pl-stage-s small { margin-left: 0; width: 100%; padding-left: 16px; }
+  #pipelineRoot .pl-seg { margin-left: 0; }
+  #pipelineRoot .pl-owner-form { padding-left: 0; }
+  #pipelineRoot .pl-owner-form input[name="note"] { min-width: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #pipelineRoot .pl-fold-s::before, #pipelineRoot .pl-stage-s::before, #pipelineRoot .pl-btn { transition: none; }
 }
 
 /* Total awaiting payment strip (owner 26 Nov 2026) */
