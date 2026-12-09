@@ -147,6 +147,14 @@
 #pipelineRoot .pl-owner-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; padding: 8px 0 10px 44px; border-top: 1px dashed var(--panel-border); }
 #pipelineRoot .pl-owner-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 #pipelineRoot .pl-owner-form input[name="note"] { min-width: 280px; }
+/* Payments on hold (2026-12-09): one line per doctor under the forecast, the form opens under the line. */
+#pipelineRoot .pl-hold-hint { margin: -2px 0 6px; }
+#pipelineRoot .pl-hold-row.pl-hold-on .pl-s b { color: var(--amber); font-weight: 600; }
+#pipelineRoot .pl-hold-row .pl-row-acts { flex-wrap: wrap; justify-content: flex-end; }
+#pipelineRoot .pl-hold-form { flex-direction: row; flex-wrap: wrap; gap: 8px; align-items: flex-end; padding: 8px 0 10px; border-top: 1px dashed var(--panel-border); }
+#pipelineRoot .pl-hold-form label { font-size: 12px; }
+#pipelineRoot .pl-hold-form .pl-hold-until { flex: 1 1 320px; min-width: 0; }
+#pipelineRoot .pl-hold-form .pl-btn-row { align-items: center; }
 
 /* ---------- income forecast (2026-11-26c) ---------- */
 #pipelineRoot .pl-fc { margin-bottom: 16px; }

@@ -16,7 +16,10 @@
  * Writes: POST /api/ceo/pipeline/person, /person/:id/done, /whatsapp-import,
  *         /email-find/:id/dismiss, /email-find/:id/confirm (email-scan route),
  *         /api/ceo/xero/invoice/:id/owner-status ("Paid outside Xero" / Undo),
- *         /person/:id/expected-start and /api/ceo/income-expectation (forecast).
+ *         /person/:id/expected-start and /api/ceo/income-expectation (forecast),
+ *         /person/:id/payment-hold ("Payments on hold" under the forecast:
+ *         put on hold until something happens, change, remove, confirm one the
+ *         12-hourly reader found; lib/payment-hold.js).
  * The income forecast (payload.forecast, lib/income-forecast.js) is drawn as an
  * inline SVG stacked bar chart under the money tiles.
  * No alert/confirm/prompt: every input is an inline form.
@@ -36,6 +39,8 @@
   var XERO_HOME = 'https://go.xero.com/';
   var OWNER_STATUS = '/api/ceo/xero/invoice/';
   var EXPECTED_START = '/expected-start';
+  var PAYMENT_HOLD = '/payment-hold';
+  var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   var INCOME_EXPECTATION = '/api/ceo/income-expectation';
   var FC_KIND_ORDER = ['overdue', 'invoiced', 'plan', 'second_half', 'to_invoice', 'manual'];
   var FC_STAGE = { warm: 'Warm', consult: 'Consult', matched: 'Matched', signed: 'Signed', visa: 'Visa', started: 'Started' };
@@ -482,6 +487,56 @@
           '<td class="pl-fc-num pl-mono">' + esc(money(d.amount_inc_gst)) + '</td></tr>';
       }).join('') + '</tbody></table></div>';
   }
+  /* ---------- payments on hold (lib/payment-hold.js) ----------
+   * One line per doctor with money expected: the hold, if any, in plain
+   * words, with Change / Remove (and Confirm when the 12-hourly reader found
+   * it in the messages), or a button to put the payment on hold. */
+  function dateWords(iso) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+    return m ? Number(m[3]) + ' ' + MONTHS[Number(m[2]) - 1] + ' ' + m[1] : '';
+  }
+  function fcDoctor(id) {
+    var ds = (state.data && state.data.forecast && state.data.forecast.doctors) || [];
+    for (var i = 0; i < ds.length; i++) if (String(ds[i].id) === String(id)) return ds[i];
+    return null;
+  }
+  function holdLine(h, today) {
+    if (!h) return '<span class="pl-dim">Not on hold</span>';
+    if (h.met_at) return '<b class="pl-ambertxt">Hold ended</b> · it was on hold until ' + esc(h.until) + (h.met_note ? ' · ' + esc(h.met_note) : '') + ' · restart the payments, then press Remove';
+    var late = h.date && today && h.date < today;
+    return '<b>On hold until ' + esc(h.until) + '</b> · ' + (h.date ? (late ? 'expected by ' : 'about ') + esc(dateWords(h.date)) : 'no date yet') +
+      (late ? ' <span class="pl-ambertxt">(that date has passed, check whether it has happened)</span>' : '') +
+      (h.set_by === 'live-refresh' ? ' · <span class="pl-ambertxt">read from messages, check it</span>' : (h.agreed_with ? ' · agreed with ' + esc(h.agreed_with) : ''));
+  }
+  function fcHolds(f) {
+    var ds = (f.doctors || []).filter(function (d) { return d.payment_hold || d.amount_inc_gst > 0; });
+    if (!ds.length) return '';
+    ds = ds.slice().sort(function (a, b) { return (b.payment_hold ? 1 : 0) - (a.payment_hold ? 1 : 0); });
+    return '<div class="pl-sec">Payments on hold</div>' +
+      '<div class="pl-small pl-muted pl-hold-hint">Agreed with a practice to delay a payment until something happens? Put it on hold here and it stops showing as overdue. The 12-hourly message check adds these too, marked to check.</div>' +
+      '<div class="pl-rows pl-holds">' + ds.map(function (d) {
+        var h = d.payment_hold || null;
+        var id = escAttr(d.id);
+        var on = h && !h.met_at;
+        var acts = on
+          ? (h.set_by === 'live-refresh' ? btn('Confirm', 'hold-confirm', 'pl-sm pl-good', 'data-id="' + id + '" title="Yes, this is right. Keeps it as set by you."') : '') +
+            btn('Change', 'hold-open', 'pl-sm', 'data-id="' + id + '"') + btn('Remove', 'hold-remove', 'pl-sm pl-ghost', 'data-id="' + id + '"')
+          : (h ? btn('Remove', 'hold-remove', 'pl-sm', 'data-id="' + id + '"') : '') + btn(h ? 'Put on hold again' : 'Put payment on hold', 'hold-open', 'pl-sm pl-ghost', 'data-id="' + id + '"');
+        return '<div class="pl-row pl-hold-row' + (on ? ' pl-hold-on' : '') + '" data-hold-row="' + id + '"><div class="pl-main">' +
+          '<div class="pl-t">' + esc(d.name) + (d.practice ? ' <span class="pl-muted">· ' + esc(d.practice) + '</span>' : '') + ' <span class="pl-mono pl-dim">' + esc(money(d.amount_inc_gst)) + ' expected</span></div>' +
+          '<div class="pl-s"' + (h && h.note ? ' title="' + escAttr(h.note) + '"' : '') + '>' + holdLine(h, f.today) + '</div></div>' +
+          '<div class="pl-row-acts">' + acts + '</div></div>';
+      }).join('') + '</div>';
+  }
+  function holdFormHtml(d) {
+    var h = d && d.payment_hold && !d.payment_hold.met_at ? d.payment_hold : null;
+    var id = escAttr(d.id);
+    return '<form class="pl-form pl-hold-form" data-pl-form="hold" data-id="' + id + '">' +
+      '<label class="pl-hold-until">Until what happens?<input class="pl-input" name="until" required maxlength="120" value="' + escAttr(h ? h.until : '') + '" placeholder="e.g. she submits the comparability assessment"></label>' +
+      '<label>About when? (optional)<input class="pl-input" type="date" name="date" value="' + escAttr(h && h.date ? h.date : '') + '"></label>' +
+      '<label>Agreed with (optional)<input class="pl-input" name="agreed_with" maxlength="80" value="' + escAttr(h ? (h.agreed_with || '') : 'the practice') + '"></label>' +
+      '<div class="pl-btn-row">' + btn('Save', 'hold-save', 'pl-sm pl-primary', 'data-id="' + id + '"') + btn('Cancel', 'form-cancel', 'pl-sm pl-ghost') + '<span class="pl-form-err"></span></div></form>';
+  }
   function fcIncomeForm() {
     return '<form class="pl-form pl-fc-form" data-pl-form="income"><div class="pl-form-h">Add expected income</div><div class="pl-form-grid">' +
       '<label>What is it<input class="pl-input" name="label" required maxlength="200" placeholder="e.g. Zoho-era balance"></label>' +
@@ -519,7 +574,7 @@
       '<div class="pl-fc-scroll">' + fcChart(f) + '</div>' +
       '<div class="pl-fc-detail" id="pl-fc-detail">' + fcDetail(f) + '</div>' +
       '<div id="pl-fc-form-slot">' + (state.form === 'income' ? fcIncomeForm() : '') + '</div>' + fcExpectations(f) +
-      '<div class="pl-sec">When each doctor starts</div>' + fcDoctors(f) + '</div></div>';
+      '<div class="pl-sec">When each doctor starts</div>' + fcDoctors(f) + fcHolds(f) + '</div></div>';
   }
   function fcSelect(key) {
     if (!state.data || !state.data.forecast || state.fcSel === key) return;
@@ -593,9 +648,12 @@
   function invoiceRow(i) {
     var st = STATE_LBL[i.state] || [i.state, 'grey'];
     if (i.state === 'xero_fix' && i.owner_status === 'not_owed') st = ['not owed — fix in Xero', 'grey'];
+    // A payment on hold (agreed with whoever pays): owed, not overdue.
+    if (i.hold) st = ['on hold', 'amber'];
     var sub = [];
     if (i.doctor) sub.push(esc(i.doctor));
     if (i.days != null) sub.push('<b class="' + (i.days > 60 ? 'pl-badtxt' : '') + '">' + i.days + ' days overdue</b>');
+    else if (i.hold) sub.push(esc(i.due || 'on hold') + (i.hold.set_by === 'live-refresh' ? ' <span class="pl-ambertxt">(read from messages, check it)</span>' : ''));
     else if (i.due) sub.push('due ' + esc(i.due));
     if (i.last) sub.push('<span class="pl-dim">' + esc(i.last) + '</span>');
     var url = i.url || XERO_HOME;
@@ -865,6 +923,46 @@
       });
       return;
     }
+    // Payments on hold: the inline form opens under the doctor's line.
+    if (act === 'hold-open') {
+      closeForms();
+      var hid = b.getAttribute('data-id');
+      var hdoc = fcDoctor(hid);
+      var hrow = findIn('data-hold-row', hid);
+      if (!hdoc || !hrow) return;
+      var hacts = hrow.querySelector('.pl-row-acts');
+      if (hacts) hacts.hidden = true;
+      hrow.insertAdjacentHTML('afterend', holdFormHtml(hdoc));
+      var hfirst = hrow.nextElementSibling && hrow.nextElementSibling.querySelector('input[name="until"]');
+      if (hfirst) hfirst.focus();
+      return;
+    }
+    if (act === 'hold-save') {
+      var hf = b.closest('form');
+      var hv = function (k) { var x = hf.elements[k]; return x ? String(x.value || '').trim() : ''; };
+      if (hv('until').length < 3) { formErr(hf, 'Say what has to happen before the payment restarts.'); return; }
+      post(b, '/api/ceo/pipeline/person/' + encodeURIComponent(b.getAttribute('data-id')) + PAYMENT_HOLD, { until: hv('until'), date: hv('date') || null, agreed_with: hv('agreed_with') || null }).then(function (d) {
+        if (!d.ok) { formErr(hf, d.message || 'Could not save.'); return; }
+        ATS.toast(d.message || 'Saved.');
+        closeForms();
+        load(true);
+      });
+      return;
+    }
+    if (act === 'hold-remove' || act === 'hold-confirm') {
+      var rid = b.getAttribute('data-id');
+      var rdoc = fcDoctor(rid);
+      var rh = rdoc && rdoc.payment_hold;
+      // Confirm = save the hold the message check found again, as your own.
+      if (act === 'hold-confirm' && !rh) return;
+      var rbody = act === 'hold-remove' ? { clear: true } : { until: rh.until, date: rh.date || null, agreed_with: rh.agreed_with || null, note: rh.note || null };
+      post(b, '/api/ceo/pipeline/person/' + encodeURIComponent(rid) + PAYMENT_HOLD, rbody).then(function (d) {
+        if (!d.ok) { ATS.toast('Failed: ' + (d.message || 'could not save'), 'error'); return; }
+        ATS.toast(act === 'hold-confirm' ? 'Confirmed. ' + (d.message || '') : (d.message || 'Removed.'));
+        load(true);
+      });
+      return;
+    }
     if (act === 'banner-close') { state.xeroBanner = null; render(); return; }
     if (act === 'xero-sync') {
       if (state.syncing) return;
@@ -927,7 +1025,7 @@
     var f = e.target.closest && e.target.closest('.pl-form');
     if (!f || !root() || !root().contains(f)) return;
     e.preventDefault();
-    var save = f.querySelector('[data-pl-act="add-save"],[data-pl-act="done-save"],[data-pl-act="find-confirm-yes"],[data-pl-act="owner-save"],[data-pl-act="fc-income-save"]');
+    var save = f.querySelector('[data-pl-act="add-save"],[data-pl-act="done-save"],[data-pl-act="find-confirm-yes"],[data-pl-act="owner-save"],[data-pl-act="fc-income-save"],[data-pl-act="hold-save"]');
     if (save) save.click();
   }
   function onKey(e) {

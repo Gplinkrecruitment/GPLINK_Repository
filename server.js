@@ -86351,6 +86351,7 @@ Return ONLY valid JSON with no markdown formatting:
       (req.method === 'POST' && (pathname === '/api/ceo/pipeline/person' || pathname === '/api/ceo/pipeline/whatsapp-import' ||
         /^\/api\/ceo\/pipeline\/person\/[^/]+\/done$/.test(pathname) || /^\/api\/ceo\/pipeline\/email-find\/[^/]+\/dismiss$/.test(pathname) ||
         /^\/api\/ceo\/pipeline\/person\/[^/]+\/expected-start$/.test(pathname) || pathname === '/api/ceo/income-expectation' ||
+        /^\/api\/ceo\/pipeline\/person\/[^/]+\/payment-hold$/.test(pathname) ||
         /^\/api\/ceo\/xero\/invoice\/[^/]+\/owner-status$/.test(pathname)))) {
     if (!isSupabaseDbConfigured()) { sendJson(res, 503, { ok: false, message: 'Requires Supabase.' }); return; }
     var plCtx = requireCeoSession(req, res);
@@ -86531,6 +86532,34 @@ Return ONLY valid JSON with no markdown formatting:
       await plEvent(esRow.id, 'note', esDate === null ? 'Expected start cleared' : 'Expected start ' + esDate + ' (' + esBasis + ')');
       sendJson(res, 200, { ok: true, id: esRow.id, expected_start: esDate, expected_start_basis: esDate === null ? null : esBasis,
         message: esDate === null ? 'Start date cleared for ' + (esRow.name || 'this doctor') + '.' : 'Start date saved for ' + (esRow.name || 'this doctor') + '.' });
+      return;
+    }
+
+    // POST /api/ceo/pipeline/person/:id/payment-hold {until, date: 'YYYY-MM-DD'|null, agreed_with|null, note|null} or {clear: true}
+    // Money for this doctor is paused until something happens (owner 9 Dec 2026:
+    // "agreed to delay next instalment ... to when she submits the comparability
+    // assessment"). Stored as pipeline_people.metadata.payment_hold, set_by
+    // 'owner'; every other metadata key is kept. lib/payment-hold.js validates
+    // and builds the patch; the forecast and the invoices list read it.
+    var plHoldM = pathname.match(/^\/api\/ceo\/pipeline\/person\/([^/]+)\/payment-hold$/);
+    if (plHoldM) {
+      var phBody = await plReadBody();
+      if (!phBody) return;
+      var phLib = require('./lib/payment-hold.js');
+      // Validate before touching the database (an app doctor with no row gets one made).
+      var phDry = phLib.buildPaymentHoldPatch({}, phBody, { by: 'owner' });
+      if (!phDry.ok) { sendJson(res, 400, { ok: false, message: phDry.message }); return; }
+      var phFound = await plRowForKey(decodeURIComponent(plHoldM[1]), 'id,name,metadata');
+      if (!phFound.row) { sendJson(res, phFound.status, { ok: false, message: phFound.message }); return; }
+      var phRow = phFound.row;
+      var phOut = phLib.buildPaymentHoldPatch(phRow.metadata, phBody, { by: 'owner', nowMs: Date.now() });
+      // A hand edit: stamped like the notes, so the 12-hourly reader knows the owner was here.
+      phOut.metadata.owner_edit_at = new Date().toISOString();
+      var phUpd = await plPatchPerson(phRow.id, { metadata: phOut.metadata });
+      if (!phUpd || !phUpd.ok) { sendJson(res, 500, { ok: false, message: 'Could not save.' }); return; }
+      await plEvent(phRow.id, 'note', phOut.event);
+      sendJson(res, 200, { ok: true, id: phRow.id, payment_hold: phOut.hold,
+        message: phOut.cleared ? 'Payment hold removed for ' + (phRow.name || 'this doctor') + '.' : 'Payment for ' + (phRow.name || 'this doctor') + ' is on hold until ' + phOut.hold.until + '.' });
       return;
     }
 

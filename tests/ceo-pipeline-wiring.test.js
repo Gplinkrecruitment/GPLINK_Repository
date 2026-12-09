@@ -14,8 +14,8 @@ const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\
 
 describe('CEO pipeline board wiring', () => {
   it('loads the module and stylesheet with a cache buster, after the Overview module', () => {
-    expect(html).toContain('/js/ceo-pipeline.js?v=20261209a');
-    expect(html).toContain('/css/ceo-pipeline.css?v=20261209a');
+    expect(html).toContain('/js/ceo-pipeline.js?v=20261209b');
+    expect(html).toContain('/css/ceo-pipeline.css?v=20261209b');
     expect(html.indexOf('/js/ceo-overview.js?v=')).toBeLessThan(html.indexOf('/js/ceo-pipeline.js?v='));
   });
 
@@ -76,6 +76,9 @@ describe('CEO pipeline board wiring', () => {
     expect(server).toContain('/^\\/api\\/ceo\\/xero\\/invoice\\/([^/]+)\\/owner-status$/');
     expect(mod).toContain("'/expected-start'");
     expect(server).toContain('/^\\/api\\/ceo\\/pipeline\\/person\\/([^/]+)\\/expected-start$/');
+    expect(mod).toContain("'/payment-hold'");
+    expect(server).toContain('/^\\/api\\/ceo\\/pipeline\\/person\\/([^/]+)\\/payment-hold$/');
+    expect(server).toContain("require('./lib/payment-hold.js')");
     expect(mod).toContain("'/api/ceo/income-expectation'");
     expect(server).toContain("pathname === '/api/ceo/income-expectation'");
   });
@@ -85,6 +88,25 @@ describe('CEO pipeline board wiring', () => {
     expect(mod).toContain('<svg class="pl-fc-svg"');
     expect(css).toContain('.pl-fc-scroll { overflow-x: auto;');
     expect(html).not.toMatch(/chart\.js|chartjs|d3\.v|apexcharts/i);
+  });
+
+  it('lists payments on hold under the forecast with an inline form (2026-12-09)', () => {
+    expect(mod).toContain("fcDoctors(f) + fcHolds(f)");
+    expect(mod).toContain('Payments on hold');
+    expect(mod).toContain('Until what happens?');
+    expect(mod).toContain('About when? (optional)');
+    expect(mod).toContain('Put payment on hold');
+    expect(mod).toContain('read from messages, check it');
+    for (const act of ['hold-open', 'hold-save', 'hold-remove', 'hold-confirm']) expect(mod).toContain("'" + act + "'");
+    // Enter in the form saves it, like the other inline forms.
+    expect(mod).toContain('[data-pl-act="hold-save"]');
+    // A held invoice is labelled, not "due on hold …".
+    expect(mod).toContain("if (i.hold) st = ['on hold', 'amber'];");
+    expect(css).toContain('.pl-hold-form');
+    // The new wording carries no em or en dashes.
+    const holdCode = mod.slice(mod.indexOf('function holdLine'), mod.indexOf('function fcIncomeForm'));
+    expect(holdCode.length).toBeGreaterThan(500);
+    expect(holdCode).not.toMatch(/[—–]/);
   });
 
   it('never uses browser dialogs', () => {

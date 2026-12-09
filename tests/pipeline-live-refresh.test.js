@@ -532,3 +532,199 @@ describe('wiring', () => {
     expect(server).toContain('owner_edit_at: new Date().toISOString()');
   });
 });
+
+// ── payment holds (owner 9 Dec 2026) ────────────────────────────────────────
+// Every name below is invented.
+describe('payment holds read from the messages', () => {
+  const UNTIL = 'she submits the comparability assessment';
+  const QUOTE = 'Happy to pause the next instalment until she submits the comparability assessment';
+  const reply = (pc, conf) => JSON.stringify({ status_note: 'Practice agreed to pause the plan 8 Dec', ball_with: 'nobody', waiting_on_owner: false, wait_note: null, next_step: null, expected_start: null, payment_change: pc, why: 'WhatsApp 8 Dec with the practice', confidence: conf == null ? 0.9 : conf });
+  const HOLD = { type: 'hold', until: UNTIL, date: null, agreed_with: 'the practice', quote: QUOTE };
+  const verdict = (pc, conf) => lr.parseVerdict(reply(pc, conf));
+  const items = [{ ch: 'whatsapp_other', id: 'wao:1', at: NOW - DAY, from: 'other', who: 'Practice manager', text: QUOTE }];
+  const ctx = (v, over) => Object.assign({ stage: 'signed', practice: 'Harbour Clinic', items, hash: 'h', counts: {}, nowMs: NOW, ownerTouchAt: NaN, verdict: v }, over || {});
+  const ownerHold = { until: 'AHPRA grants her registration', date: '2027-03-01', agreed_with: 'the practice', note: null, set_by: 'owner', set_at: iso(NOW - 3 * DAY), met_at: null, met_note: null };
+
+  it('parseVerdict accepts a well-formed hold or resume and drops anything else', () => {
+    expect(verdict(HOLD).payment_change).toEqual({ type: 'hold', until: UNTIL, date: null, agreed_with: 'the practice', quote: QUOTE });
+    expect(verdict(Object.assign({}, HOLD, { date: '2027-02-12', until: 'until ' + UNTIL + '.' })).payment_change).toMatchObject({ until: UNTIL, date: '2027-02-12' });
+    expect(verdict({ type: 'resume', until: '', date: null, agreed_with: null, quote: 'She submitted it this morning' }).payment_change).toMatchObject({ type: 'resume', quote: 'She submitted it this morning' });
+    expect(verdict(null).payment_change).toBeNull();
+    expect(verdict('hold').payment_change).toBeNull();
+    expect(verdict(Object.assign({}, HOLD, { type: 'delay' })).payment_change).toBeNull();
+    expect(verdict(Object.assign({}, HOLD, { until: 'ok' })).payment_change).toBeNull();
+    expect(verdict(Object.assign({}, HOLD, { until: 'x'.repeat(121) })).payment_change).toBeNull();
+    expect(verdict(Object.assign({}, HOLD, { quote: '  ' })).payment_change).toBeNull();
+    expect(verdict(Object.assign({}, HOLD, { date: '2027-02-30' })).payment_change).toBeNull();
+    expect(verdict(Object.assign({}, HOLD, { date: 'February' })).payment_change).toBeNull();
+    // A reply from before this key existed still parses.
+    expect(lr.parseVerdict('{"status_note":"x","waiting_on_owner":false,"confidence":0.9}').payment_change).toBeNull();
+  });
+
+  it('writes a hold at 0.75 or surer, and not below', () => {
+    const sure = lr.planPatch({ id: 'r', metadata: { keep: 1 } }, ctx(verdict(HOLD, 0.75)));
+    expect(sure.changed).toContain('payment_hold');
+    expect(sure.patch.metadata.keep).toBe(1);
+    expect(sure.patch.metadata.payment_hold).toEqual({ until: UNTIL, date: null, agreed_with: 'the practice', note: 'They said: "' + QUOTE + '"', set_by: 'live-refresh', set_at: iso(NOW), met_at: null, met_note: null });
+    const unsure = lr.planPatch({ id: 'r', metadata: {} }, ctx(verdict(HOLD, 0.7)));
+    expect(unsure.changed).not.toContain('payment_hold');
+    expect(unsure.patch.metadata.payment_hold).toBeUndefined();
+    // Any stage: a plan can run before the doctor has a start date.
+    expect(lr.planPatch({ id: 'r', metadata: {} }, ctx(verdict(HOLD), { stage: 'matched' })).changed).toContain('payment_hold');
+    // Never for the owner's family practice.
+    expect(lr.planPatch({ id: 'r', metadata: {} }, ctx(verdict(HOLD), { practice: 'Halekulani Medical Centre' })).patch.metadata.payment_hold).toBeUndefined();
+  });
+
+  it('never overwrites a hold the owner set, and leaves one kept on another row alone', () => {
+    const out = lr.planPatch({ id: 'r', metadata: { payment_hold: ownerHold } }, ctx(verdict(Object.assign({}, HOLD, { date: '2027-06-01' }))));
+    expect(out.patch.metadata.payment_hold).toEqual(ownerHold);
+    expect(out.changed).not.toContain('payment_hold');
+    const other = lr.planPatch({ id: 'r', metadata: {} }, ctx(verdict(HOLD), { holdElsewhere: ownerHold }));
+    expect(other.patch.metadata.payment_hold).toBeUndefined();
+    expect(other.changed).not.toContain('payment_hold');
+  });
+
+  it('replaces its own earlier reading only when it now says something different, keeping the old one', () => {
+    const first = lr.planPatch({ id: 'r', metadata: {} }, ctx(verdict(HOLD)));
+    const mine = first.patch.metadata;
+    const same = lr.planPatch({ id: 'r', metadata: mine }, ctx(verdict(Object.assign({}, HOLD, { until: 'the comparability assessment is submitted' }))));
+    expect(same.changed).not.toContain('payment_hold'); // same words quoted, same date
+    const dated = lr.planPatch({ id: 'r', metadata: mine }, ctx(verdict(Object.assign({}, HOLD, { date: '2027-02-12' }))));
+    expect(dated.changed).toContain('payment_hold');
+    expect(dated.patch.metadata.payment_hold.date).toBe('2027-02-12');
+    expect(dated.patch.metadata.live.prev.payment_hold).toMatchObject({ until: UNTIL, date: null, set_by: 'live-refresh' });
+  });
+
+  it('does not put back a hold the owner removed from the same words', () => {
+    const gone = { payment_hold_dismissed: { until: UNTIL, note: 'They said: "' + QUOTE + '"', at: iso(NOW - HOUR()) } };
+    expect(lr.planPatch({ id: 'r', metadata: gone }, ctx(verdict(HOLD))).patch.metadata.payment_hold).toBeUndefined();
+    // Something new was said after the removal, in different words: allowed.
+    const later = [{ ch: 'whatsapp_other', id: 'wao:2', at: NOW - 60000, from: 'other', who: 'Practice manager', text: 'Let us wait for her visa grant instead' }];
+    const fresh = lr.planPatch({ id: 'r', metadata: gone }, ctx(verdict({ type: 'hold', until: 'her visa is granted', date: null, agreed_with: 'the practice', quote: 'Let us wait for her visa grant instead' }), { items: later }));
+    expect(fresh.patch.metadata.payment_hold).toMatchObject({ until: 'her visa is granted', set_by: 'live-refresh' });
+    expect(fresh.patch.metadata.payment_hold_dismissed).toBeUndefined();
+  });
+
+  it('resume marks a hold that is on as ended, whoever set it, and never deletes it', () => {
+    const v = verdict({ type: 'resume', until: UNTIL, date: null, agreed_with: null, quote: 'She submitted the assessment this morning' });
+    const out = lr.planPatch({ id: 'r', metadata: { payment_hold: ownerHold } }, ctx(v));
+    expect(out.changed).toContain('payment_hold_met');
+    expect(out.patch.metadata.payment_hold).toMatchObject({ until: ownerHold.until, set_by: 'owner', met_at: iso(NOW), met_note: 'They said: "She submitted the assessment this morning"' });
+    expect(out.patch.metadata.live.prev.payment_hold.met_at).toBeNull();
+    // Not sure enough, no hold on file, or already ended: nothing happens.
+    expect(lr.planPatch({ id: 'r', metadata: { payment_hold: ownerHold } }, ctx(lr.parseVerdict(reply({ type: 'resume', until: '', date: null, agreed_with: null, quote: 'submitted' }, 0.7)))).changed).not.toContain('payment_hold_met');
+    expect(lr.planPatch({ id: 'r', metadata: {} }, ctx(v)).patch.metadata.payment_hold).toBeUndefined();
+    const ended = Object.assign({}, ownerHold, { met_at: iso(NOW - DAY) });
+    expect(lr.planPatch({ id: 'r', metadata: { payment_hold: ended } }, ctx(v)).patch.metadata.payment_hold.met_at).toBe(iso(NOW - DAY));
+  });
+
+  it('the prompt shows the hold on file and the rules for changing it', () => {
+    const card = { name: 'Dr Nora Vale', stage: 'signed', practice: 'Harbour Clinic', status: 'x', wait: '', next: '', money: 'Payment plan 4 of 6 paid, next instalment on hold until ' + UNTIL };
+    const p = lr.buildPrompt(card, { metadata: { payment_hold: ownerHold } }, items, { nowMs: NOW, tz: 'Australia/Sydney' });
+    expect(p).toContain('Payment hold on file: on hold until AHPRA grants her registration, about 1 Mar 2027, agreed with the practice (set by Khaleed). Still on.');
+    expect(p).toContain('Personal WhatsApp, another chat (not with the doctor) | other | Practice manager');
+    const read = lr.buildPrompt(card, { metadata: { payment_hold: Object.assign({}, ownerHold, { set_by: 'live-refresh', date: null }) } }, items, { nowMs: NOW, tz: 'Australia/Sydney' });
+    expect(read).toContain('no date known');
+    expect(read).toContain('Khaleed has not confirmed it');
+    expect(lr.buildPrompt(card, { metadata: { payment_hold: Object.assign({}, ownerHold, { met_at: iso(NOW - DAY) }) } }, items, { nowMs: NOW, tz: 'Australia/Sydney' })).toContain('Payment hold on file: ENDED on');
+    // One kept on another row of the same person is still shown.
+    expect(lr.buildPrompt(card, { metadata: {} }, items, { nowMs: NOW, tz: 'Australia/Sydney', paymentHold: ownerHold })).toContain('Payment hold on file: on hold until AHPRA grants her registration');
+    expect(lr.buildPrompt(card, { metadata: {} }, items, { nowMs: NOW, tz: 'Australia/Sydney' })).not.toContain('Payment hold on file');
+    expect(lr.SYSTEM_PROMPT).toContain('"payment_change": null|{"type": "hold"|"resume"');
+    expect(lr.SYSTEM_PROMPT).toContain('A request to delay that GP Link has not yet agreed to is NOT a hold');
+    expect(lr.SYSTEM_PROMPT).toContain('With no hold on file, never "resume"');
+    expect(lr.SYSTEM_PROMPT).toContain('Never a payment_change for Halekulani Medical Centre');
+    expect(lr.SYSTEM_PROMPT).not.toMatch(/[—–]/);
+  });
+
+  it('names the change in plain words in the card history', () => {
+    expect(lr.eventText(['payment_hold'], verdict(HOLD))).toBe('Live update (payment put on hold until ' + UNTIL + '): WhatsApp 8 Dec with the practice');
+    expect(lr.eventText(['payment_hold_met'], verdict({ type: 'resume', until: '', date: null, agreed_with: null, quote: 'done' }))).toContain('Live update (payment hold ended)');
+  });
+});
+
+describe('conversations with a practice that name the doctor', () => {
+  const since = NOW - 45 * DAY;
+  const people = [{ name: 'Dr Nora Valerian' }, { name: 'Dr Imre Solt' }, { name: 'Dr Petra Solt' }, { name: 'Dr Ada Obi' }];
+  const counts = lr.nameCounts(people);
+  const practiceRow = { id: 'row-pm', name: 'Maren (Harbour Clinic)', source: 'whatsapp_personal', metadata: { wa_recent: [
+    { t: iso(NOW - 6 * DAY), from: 'them', text: 'Morning, did the invoice go to accounts?' },
+    { t: iso(NOW - 2 * DAY), from: 'them', text: 'Can we delay Dr Valerian\'s next instalment until she submits the comparability assessment?' },
+    { t: iso(NOW - 2 * DAY + 60000), from: 'me', text: 'Yes, that is fine. We will pause it until then.' },
+    { t: iso(NOW - DAY), from: 'them', text: 'Thank you' }
+  ] } };
+  const ownRow = { id: 'row-nora', name: 'Dr Nora Valerian', source: 'whatsapp_personal', metadata: { wa_recent: [{ t: iso(NOW - 3 * DAY), from: 'them', text: 'Dr Valerian here, still studying' }] } };
+
+  it('only words that point at one doctor on the board are searched for', () => {
+    expect(lr.mentionWords('Dr Nora Valerian', counts)).toEqual(['valerian']); // "nora" is too short on its own
+    expect(lr.mentionWords('Dr Imre Solt', counts)).toEqual([]);             // two Solts, and "imre" is short
+    expect(lr.mentionWords('Dr Ada Obi', counts)).toEqual([]);
+    expect(lr.mentionWords('Valerian', counts)).toEqual([]);
+  });
+
+  it('reads Khaleed\'s other personal WhatsApp chats from just before the first mention, never as the doctor', () => {
+    const got = lr.sideWhatsappItems([practiceRow, ownRow, { id: 'x', name: 'Someone', source: 'whatsapp_personal', metadata: { wa_recent: [{ t: iso(NOW - DAY), from: 'them', text: 'unrelated' }] } }], [ownRow], ['valerian'], since);
+    expect(got.map((i) => i.from + ':' + i.text.slice(0, 12))).toEqual(['other:Morning, did', 'other:Can we delay', 'me:Yes, that is', 'other:Thank you']);
+    expect(got.every((i) => i.ch === 'whatsapp_other')).toBe(true);
+    expect(got[1].who).toBe('Maren (Harbour Clinic) (not the doctor)');
+    expect(got[2].who).toBe('Khaleed, in his chat with Maren (Harbour Clinic)');
+    expect(lr.sideWhatsappItems([practiceRow], [], [], since)).toEqual([]);
+    // It is never taken for the last message with the doctor.
+    const patch = lr.planPatch({ id: 'r', metadata: {} }, { stage: 'signed', items: got, hash: 'h', counts: {}, nowMs: NOW, ownerTouchAt: NaN, verdict: null });
+    expect(patch.patch.last_message_at).toBeUndefined();
+  });
+
+  it('reads a Zoom summary of a call without the doctor when it names them, and inbound business WhatsApp from another number', () => {
+    const calls = [
+      { id: 'z1', user_id: null, invitee_email: 'maren@harbour.example', meeting_kind: 'meeting', practice_name: 'Harbour Clinic', completed_at: iso(NOW - DAY), summary_saved_at: iso(NOW - DAY), meeting_summary_raw: { summary_overview: 'Agreed to pause Dr Valerian\'s payment plan until the assessment is in.', next_steps: ['Khaleed to update the invoice'] } },
+      { id: 'z2', user_id: null, completed_at: iso(NOW - DAY), meeting_summary_raw: { summary_overview: 'A call about somebody else.' } }
+    ];
+    const z = lr.sideZoomItems(calls, { name: 'Dr Nora Valerian' }, ['valerian'], since);
+    expect(z).toHaveLength(1);
+    expect(z[0]).toMatchObject({ ch: 'zoom', from: 'other', who: 'Zoom meeting summary with Harbour Clinic (a call without the doctor that mentions them)' });
+    expect(z[0].text).toContain('Agreed to pause');
+    const dt = lr.sideDoubleTickItems([
+      { id: 'd1', from_phone: '+61400000001', contact_name: 'Maren', message_body: 'Re Dr Valerian: pausing is fine with us', direction: 'inbound', created_at: iso(NOW - DAY) },
+      { id: 'd2', from_phone: '+447700900222', message_body: 'Valerian here', direction: 'inbound', created_at: iso(NOW - DAY) }
+    ], { phone: '+44 7700 900222' }, ['valerian'], since);
+    expect(dt.map((i) => i.id)).toEqual(['dto:d1']);
+    expect(dt[0]).toMatchObject({ ch: 'business_whatsapp_other', from: 'other', who: 'Maren (not the doctor)' });
+  });
+
+  it('the email search adds "Dr Surname" only as one more exact phrase', () => {
+    const q = lr.buildGmailQuery({ name: 'Dr Nora Valerian', email: 'nora@example.com', extra_phrases: ['Dr Valerian', 'x', 'Dr "Valerian"'] }, 45);
+    expect(q).toContain('"Nora Valerian" "Dr Valerian"}');
+    expect(q).toContain('newer_than:45d');
+    expect(q.match(/"Dr Valerian"/g)).toHaveLength(1);
+  });
+
+  it('end to end: an agreement in the practice manager\'s chat puts the doctor\'s payment on hold', async () => {
+    const rows = [
+      { id: 'row-nora', name: 'Dr Nora Valerian', phone: '', email: null, user_id: null, stage: 'signed', source: 'manual', practice_name: 'Harbour Clinic', status_note: 'On a payment plan', next_step: 'Keep registration moving', waiting_on_owner: false, updated_at: iso(NOW - 7 * DAY), metadata: {} },
+      practiceRow
+    ];
+    const boardPeople = [
+      { id: 'row-nora', row_id: 'row-nora', user_id: null, name: 'Dr Nora Valerian', phone: '', email: '', stage: 'signed', practice: 'Harbour Clinic', status: 'On a payment plan', wait: '', next: 'Keep registration moving', money: 'Payment plan 4 of 6 paid' },
+      { id: 'row-pm', row_id: 'row-pm', user_id: null, name: 'Maren (Harbour Clinic)', phone: '', email: '', stage: 'warm', status: 'Only in your WhatsApp', wait: '', next: 'Follow up' }
+    ];
+    const prompts = [];
+    const read = async (text) => {
+      prompts.push(text);
+      const about = /Doctor: Dr Nora Valerian/.test(text);
+      return JSON.stringify({ status_note: about ? 'Practice agreed 1 Dec to pause the plan' : null, ball_with: 'nobody', waiting_on_owner: false, wait_note: null, next_step: null, expected_start: null,
+        payment_change: about ? { type: 'hold', until: 'she submits the comparability assessment', date: null, agreed_with: 'the practice', quote: 'Yes, that is fine. We will pause it until then.' } : null, why: 'WhatsApp with the practice', confidence: 0.9 });
+    };
+    const w = makeWorld({ rows, people: boardPeople, read, deps: { gmail: null, doubletick: null, onlyIds: ['row-nora'] } });
+    const out = await lr.runPipelineLiveRefresh(w.deps);
+    expect(out.ok).toBe(true);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('Can we delay Dr Valerian\'s next instalment');
+    expect(prompts[0]).toContain('me | Khaleed, in his chat with Maren (Harbour Clinic)');
+    const patch = w.writes.find((x) => x.table === 'pipeline_people' && x.method === 'PATCH' && /row-nora/.test(x.query)).body;
+    expect(patch.metadata.payment_hold).toMatchObject({ until: 'she submits the comparability assessment', set_by: 'live-refresh', agreed_with: 'the practice', met_at: null });
+    expect(patch.last_message_at).toBeUndefined();
+    const ev = w.writes.find((x) => x.table === 'pipeline_events').body[0];
+    expect(ev.text).toContain('payment put on hold until she submits the comparability assessment');
+    expect(ev.created_by).toBe('live-refresh');
+  });
+});

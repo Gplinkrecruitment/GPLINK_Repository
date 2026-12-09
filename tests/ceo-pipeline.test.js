@@ -1008,3 +1008,141 @@ describe('POST /api/ceo/income-expectation (route)', () => {
     expect((await call('POST', '/api/ceo/income-expectation', { id: '33333333-3333-4333-8333-333333333333', label: 'X' })).status).toBe(404);
   });
 });
+
+// ── Payment holds (owner 9 Dec 2026). Every name below is invented. ─────────
+describe('lib/ceo-pipeline: a payment on hold', () => {
+  const PID = '66666666-6666-4666-8666-000000000001';
+  const UNTIL = 'she submits the comparability assessment';
+  const X = (o) => Object.assign({ type: 'ACCREC', amount_paid: 0, reference: null, line_text: null, doctor_name: null }, o);
+  const ROOT_TEXT = 'PAYMENT PLAN:\n\nCandidate: Dr Valerian\n\nRecruitment placement fee, equal monthly instalments\n\nTotal fee: $25,000 excl GST\n\nDuration: 6 months';
+  const paid = (no, mm) => X({ invoice_id: 'h-' + no, invoice_number: no, status: 'PAID', contact_name: 'Harbour Clinic', reference: 'INV-500', line_text: 'PAYMENT PLAN instalment', invoice_date: '2026-' + mm + '-01', due_date: '2026-' + mm + '-08', fully_paid_on: '2026-' + mm + '-05', total: 4583.32, amount_due: 0, amount_paid: 4583.32 });
+  const root = X({ invoice_id: 'h-500', invoice_number: 'INV-500', status: 'PAID', contact_name: 'Harbour Clinic', reference: 'INV-500', line_text: ROOT_TEXT, invoice_date: '2026-08-01', due_date: '2026-08-08', fully_paid_on: '2026-08-06', total: 4583.32, amount_due: 0, amount_paid: 4583.32 });
+  const unpaidNov = X({ invoice_id: 'h-0503', invoice_number: 'INV-0503', status: 'AUTHORISED', contact_name: 'Harbour Clinic', reference: 'INV-500', line_text: 'PAYMENT PLAN instalment', invoice_date: '2026-11-01', due_date: '2026-11-08', total: 4583.32, amount_due: 4583.32 });
+  const hold = (over) => Object.assign({ until: UNTIL, date: '2027-02-12', agreed_with: 'the practice', note: null, set_by: 'owner', set_at: ago(D), met_at: null, met_note: null }, over || {});
+  const board = (invoices, h, over) => pipeline.buildPipelineBoard(Object.assign({
+    pipeline_people: [Object.assign({ id: PID, name: 'Dr Nora Valerian', source: 'manual', stage: 'signed', practice_name: 'Harbour Clinic', next_step: 'Keep registration moving', created_at: ago(5 * D), updated_at: ago(5 * D), metadata: h ? { payment_hold: h } : {} }, (over && over.row) || {})],
+    pipeline_events: [{ id: 'ev', person_id: PID, kind: 'note', text: 'moved', created_at: ago(2 * D) }],
+    xero_invoices: invoices, pipeline_sync_state: SYNC, nowMs: (over && over.nowMs) || NOW_MS, tz: TZ
+  }));
+  const threePaidOneOverdue = [root, paid('INV-0501', '09'), paid('INV-0502', '10'), unpaidNov];
+  const fourPaid = [root, paid('INV-0501', '09'), paid('INV-0502', '10'), paid('INV-0503', '11')];
+  const nora = (o) => o.people.find((p) => p.name === 'Dr Nora Valerian');
+
+  it('without a hold the unpaid instalment is overdue (the control)', () => {
+    const o = board(threePaidOneOverdue, null);
+    expect(o.invoices.find((i) => i.number === 'INV-0503')).toMatchObject({ state: 'overdue', days: 18 });
+    expect(o.money).toMatchObject({ overdue: 4583.32, overdueN: 1, coming: 9166.72, comingN: 1 });
+    expect(nora(o).money).toBe('INV-0503 $4,583 overdue · Payment plan 3 of 6 paid');
+  });
+
+  it('with a hold nothing of that doctor is overdue: the invoice and the plan row say "on hold until"', () => {
+    const base = board(threePaidOneOverdue, null);
+    const o = board(threePaidOneOverdue, hold());
+    const inv = o.invoices.find((i) => i.number === 'INV-0503');
+    expect(inv).toMatchObject({ state: 'coming', days: null, due: 'on hold until ' + UNTIL + ', about 12 Feb 2027', due_date: '2027-02-12', hold: { until: UNTIL, date: '2027-02-12', set_by: 'owner' } });
+    const planRow = o.invoices.find((i) => i.id === 'plan-INV-500');
+    expect(planRow).toMatchObject({ state: 'coming', due: 'on hold until ' + UNTIL + ', about 12 Feb 2027', hold: { until: UNTIL, date: '2027-02-12', set_by: 'owner' } });
+    expect(o.money).toMatchObject({ overdue: 0, overdueN: 0, oldestDays: null, coming: 13750.04, comingN: 2 });
+    // Still owed: the total awaiting payment does not move.
+    expect(o.money.awaiting).toEqual(base.money.awaiting);
+    expect(o.forecast.totals.owed_now).toBe(0);
+    expect(o.forecast.buckets.find((b) => b.key === '2027-02').items.map((i) => i.hold)).toEqual([true]);
+    expect(o.forecast.doctors.find((d) => d.name === 'Dr Nora Valerian').payment_hold).toMatchObject({ until: UNTIL, date: '2027-02-12', set_by: 'owner', agreed_with: 'the practice', met_at: null });
+    expect(nora(o).money).toBe('INV-0503 $4,583 on hold · Payment plan 3 of 6 paid, next instalment on hold until ' + UNTIL);
+    expect(nora(o).flag).toBe('');
+  });
+
+  it('the money line for a plan with nothing invoiced and unpaid, and a hold with no date', () => {
+    const o = board(fourPaid, hold({ date: null, set_by: 'live-refresh' }));
+    expect(nora(o).money).toBe('Payment plan 4 of 6 paid, next instalment on hold until ' + UNTIL);
+    expect(o.invoices.find((i) => i.id === 'plan-INV-500')).toMatchObject({ due: 'on hold until ' + UNTIL, due_date: null, hold: { set_by: 'live-refresh', date: null } });
+    expect(o.forecast.totals.unknown).toBe(9166.72);
+    // A plan that is fully paid has nothing to hold.
+    const done = board([root, paid('INV-0501', '09'), paid('INV-0502', '10'), paid('INV-0503', '11'), paid('INV-0504', '12'), paid('INV-0505', '12')], hold());
+    expect(nora(done).money).toBe('Payment plan 6 of 6 paid');
+  });
+
+  it('a hold that has ended with money still outstanding turns the card amber and says to restart', () => {
+    const ended = hold({ met_at: '2026-12-08T22:00:00.000Z', met_note: 'They said: "it went in today"' });
+    const o = board(fourPaid, ended, { nowMs: Date.parse('2026-12-09T03:00:00.000Z') });
+    expect(nora(o)).toMatchObject({ flag: 'amber', wait: 'Payment hold has ended: restart the instalments' });
+    expect(nora(o).reasons).toContain('payment_hold_ended');
+    expect(nora(o).money).toBe('Payment plan 4 of 6 paid · hold ended, restart the instalments');
+    expect(o.invoices.find((i) => i.id === 'plan-INV-500').hold).toBeUndefined();
+    expect(o.forecast.buckets.find((b) => b.key === '2026-12').items[0].basis).toContain('the hold has ended (They said: "it went in today"): restart the instalments');
+    // No typed next step: the button says what to do.
+    expect(nora(board(fourPaid, ended, { nowMs: Date.parse('2026-12-09T03:00:00.000Z'), row: { next_step: null } })).next).toBe('Restart the instalments');
+    // A red reason still leads.
+    const red = nora(board(fourPaid, ended, { nowMs: Date.parse('2026-12-09T03:00:00.000Z'), row: { waiting_on_owner: true, wait_note: 'Asked for the invoice' } }));
+    expect(red).toMatchObject({ flag: 'red', wait: 'Asked for the invoice' });
+    // The next instalment is not due yet (8 Dec): nothing to restart, no flag.
+    expect(nora(board(fourPaid, ended)).flag).toBe('');
+    // An overdue invoice is overdue again once the hold has ended.
+    expect(board(threePaidOneOverdue, ended).money.overdueN).toBe(1);
+  });
+});
+
+describe('POST /api/ceo/pipeline/person/:id/payment-hold (route)', () => {
+  const UNTIL = 'she submits the comparability assessment';
+  const url = (id) => '/api/ceo/pipeline/person/' + id + '/payment-hold';
+
+  it('is gated behind the super-admin session', async () => {
+    const res = await callNoAuth('POST', url(R.sanaApp), { until: UNTIL });
+    expect([401, 403]).toContain(res.status);
+    expect((db.pipeline_people.find((r) => r.id === R.sanaApp).metadata || {}).payment_hold).toBeUndefined();
+  });
+
+  it('validates the event, the date and the id before saving anything', async () => {
+    const events = db.pipeline_events.length;
+    expect((await call('POST', url(R.sanaApp), {})).status).toBe(400);
+    expect((await call('POST', url(R.sanaApp), { until: 'ab' })).status).toBe(400);
+    expect((await call('POST', url(R.sanaApp), { until: 'x'.repeat(121) })).status).toBe(400);
+    expect((await call('POST', url(R.sanaApp), { until: UNTIL, date: '2027-02-30' })).status).toBe(400);
+    expect((await call('POST', url(R.sanaApp), { until: UNTIL, date: 'soon' })).status).toBe(400);
+    expect((await call('POST', url('find-gm-yan'), { until: UNTIL })).status).toBe(400);
+    expect((await call('POST', url('33333333-3333-4333-8333-333333333333'), { until: UNTIL })).status).toBe(404);
+    expect(db.pipeline_events.length).toBe(events);
+    expect((db.pipeline_people.find((r) => r.id === R.sanaApp).metadata || {}).payment_hold).toBeUndefined();
+  });
+
+  it('sets a hold as the owner, keeps the other metadata, logs it, and the board shows it', async () => {
+    const row = db.pipeline_people.find((r) => r.id === R.sanaApp);
+    row.metadata = { fee_total_ex_gst: 19000, payment_hold: { until: 'an older reading', date: null, set_by: 'live-refresh', set_at: ago(D), met_at: null } };
+    const res = await call('POST', url(R.sanaApp), { until: 'until ' + UNTIL, date: '2027-02-12', agreed_with: 'the practice' });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, id: R.sanaApp, payment_hold: { until: UNTIL, date: '2027-02-12', agreed_with: 'the practice', set_by: 'owner', met_at: null } });
+    expect(res.body.message).toContain('is on hold until ' + UNTIL);
+    expect(row.metadata.fee_total_ex_gst).toBe(19000);
+    expect(row.metadata.payment_hold).toMatchObject({ until: UNTIL, date: '2027-02-12', set_by: 'owner' });
+    expect(typeof row.metadata.owner_edit_at).toBe('string');
+    const ev = db.pipeline_events.filter((e) => e.person_id === R.sanaApp).pop();
+    expect(ev).toMatchObject({ kind: 'note', text: 'Payment put on hold until ' + UNTIL + ' (about 12 Feb 2027)', created_by: 'super@gplink-test.local' });
+    const b = (await call('GET', '/api/ceo/pipeline')).body;
+    expect(b.forecast.doctors.find((d) => d.name === 'Dr Sana Ahsan').payment_hold).toMatchObject({ until: UNTIL, date: '2027-02-12', set_by: 'owner' });
+    const held = b.invoices.filter((i) => i.hold);
+    held.forEach((i) => { expect(i.state).toBe('coming'); expect(i.due).toBe('on hold until ' + UNTIL + ', about 12 Feb 2027'); });
+  });
+
+  it('clear removes the hold only, and logs it', async () => {
+    const row = db.pipeline_people.find((r) => r.id === R.sanaApp);
+    const res = await call('POST', url(R.sanaApp), { clear: true });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, payment_hold: null });
+    expect(row.metadata.payment_hold).toBeUndefined();
+    expect(row.metadata.fee_total_ex_gst).toBe(19000);
+    expect(row.metadata.payment_hold_dismissed).toMatchObject({ until: UNTIL });
+    expect(db.pipeline_events.filter((e) => e.person_id === R.sanaApp).pop().text).toBe('Payment hold removed');
+    const b = (await call('GET', '/api/ceo/pipeline')).body;
+    expect(b.forecast.doctors.find((d) => d.name === 'Dr Sana Ahsan').payment_hold).toBeNull();
+    expect(b.invoices.some((i) => i.hold)).toBe(false);
+  });
+
+  it('on an app doctor with no row yet: makes the row and saves the hold', async () => {
+    const before = db.pipeline_people.filter((r) => r.user_id === U.innocent).length;
+    const res = await call('POST', url('app-' + U.innocent), { until: 'the practice signs the contract' });
+    expect(res.status).toBe(200);
+    const made = db.pipeline_people.filter((r) => r.user_id === U.innocent);
+    expect(made.length).toBe(Math.max(1, before));
+    expect(made[0].metadata.payment_hold).toMatchObject({ until: 'the practice signs the contract', date: null, set_by: 'owner' });
+  });
+});
