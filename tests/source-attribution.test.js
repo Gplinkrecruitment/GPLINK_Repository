@@ -195,7 +195,9 @@ describe('onboarding persists lead_source', () => {
       cookie: gpCookie(GP_REF.email, GP_REF.userId),
       body: {
         country: 'UK', targetDate: '2027-06-01', preferredCity: 'Brisbane', whoMoving: 'just_me',
-        leadSource: 'colleague_referral', leadSourceDetail: 'Dr A. Mate at the Leeds practice'
+        leadSource: 'colleague_referral', leadSourceDetail: 'Dr A. Mate at the Leeds practice',
+        // ID verified, so completion opens no ID to-do (and no case) for this doctor.
+        idVerification: { status: 'verified' }
       }
     });
     expect(r.status).toBe(200);
@@ -208,7 +210,7 @@ describe('onboarding persists lead_source', () => {
   it('skipping the question does not block onboarding and writes nothing', async () => {
     const r = await req('POST', '/api/onboarding/complete', {
       cookie: gpCookie(GP_SKIP.email, GP_SKIP.userId),
-      body: { country: 'NZ', targetDate: '2027-06-01', preferredCity: 'Perth', whoMoving: 'me_partner' }
+      body: { country: 'NZ', targetDate: '2027-06-01', preferredCity: 'Perth', whoMoving: 'me_partner', idVerification: { status: 'verified' } }
       // no leadSource at all — the question is OPTIONAL
     });
     expect(r.status).toBe(200);
@@ -221,7 +223,7 @@ describe('onboarding persists lead_source', () => {
   it('rejects non-whitelisted lead_source values (nothing persisted)', async () => {
     const r = await req('POST', '/api/onboarding/complete', {
       cookie: gpCookie(GP_EVIL.email, GP_EVIL.userId),
-      body: { country: 'IE', targetDate: '2027-06-01', preferredCity: 'Sydney', whoMoving: 'just_me', leadSource: 'DROP TABLE;--', leadSourceDetail: 'x' }
+      body: { country: 'IE', targetDate: '2027-06-01', preferredCity: 'Sydney', whoMoving: 'just_me', leadSource: 'DROP TABLE;--', leadSourceDetail: 'x', idVerification: { status: 'verified' } }
     });
     expect(r.status).toBe(200); // still never blocks onboarding
     const prof = profileOf(GP_EVIL.userId);
@@ -327,7 +329,7 @@ describe('onboarding wizard changes (static)', () => {
     // form silently expired at the end of July 2026 and had to be widened for an
     // unrelated change. An exact pin still fails if onboarding.js is edited
     // without a bump, which is what this assertion is actually guarding.
-    expect(pageHtml).toMatch(/onboarding\.js\?v=20261127a/);
+    expect(pageHtml).toMatch(/onboarding\.js\?v=20261209a/);
   });
 
   it('the CEO dashboard has the "How GPs Found Us" card wired in', () => {

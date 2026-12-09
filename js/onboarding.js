@@ -159,7 +159,10 @@
     if (!meta) return { ok: false, message: "Please select your country of qualification first." };
     var n = String(value == null ? "" : value).replace(/[\s-]+/g, "").replace(/[^0-9]/g, "");
     if (!n) return { ok: false, message: "Please enter your " + meta.label + " registration number." };
-    if (!meta.pattern.test(n)) return { ok: false, message: "That does not look like a valid " + meta.label + " number. " + meta.hint + "." };
+    // Say the rule, not just "invalid": a doctor who typed 6 of 7 digits could
+    // not tell what was wrong (QA 26 Nov 2026).
+    var digitsRule = country === "GB" ? "7 digits" : "4 to 6 digits";
+    if (!meta.pattern.test(n)) return { ok: false, message: "Your " + meta.label + " number should be " + digitsRule + ". You entered " + n.length + ". Please check it and try again." };
     return { ok: true, number: n };
   }
 
@@ -205,6 +208,7 @@
       qualDocs: {},         // { [docKey]: { fileName, status, scanResult, retryCount, nameMatch } }
       accountReviewFlag: false,
       targetDate: "",
+      targetDateUnsure: false, // "I'm not sure yet" — the date question is answered without a date
       preferredCity: "",
       whoMoving: "",
       childrenCount: 1,
@@ -257,7 +261,7 @@
   // Fields a GP edits. On a refused (stale) save, the ones THIS page changed
   // since its last acknowledged save are replayed on top of the newer copy,
   // so neither device's edits are thrown away.
-  var SYNC_FIELDS = ["targetDate", "preferredCity", "whoMoving", "childrenCount", "childrenAges",
+  var SYNC_FIELDS = ["targetDate", "targetDateUnsure", "preferredCity", "whoMoving", "childrenCount", "childrenAges",
     "country", "attemptedCountry", "registerNumber", "leadSource", "leadSourceDetail",
     "idVerification", "qualDocs", "accountReviewFlag", "completedAt"];
   var lastAcked = null;
@@ -299,8 +303,9 @@
       body: JSON.stringify(body),
     }).then(function (r) {
       return r.json().catch(function () { return null; }).then(function (d) {
-        if (!r.ok) { pendingServerSave = true; return; }
+        if (!r.ok) { pendingServerSave = true; updateSavedNote(); return; }
         pendingServerSave = false;
+        updateSavedNote();
         if (d && d.stale && d.draft && typeof d.draft === "object") {
           // Another device saved newer answers. Keep them, then replay the
           // fields THIS page changed on top and save again.
@@ -326,12 +331,28 @@
           persistLocal();
         }
       });
-    }).catch(function () { pendingServerSave = true; }).then(function () {
+    }).catch(function () { pendingServerSave = true; updateSavedNote(); }).then(function () {
       saveInFlight = false;
       if (saveQueued || retryAfter) { saveQueued = false; return sendSave(); }
     });
   }
   window.addEventListener("online", () => { if (pendingServerSave) saveState(); });
+
+  // The line under the progress bar. It only ever says what is true: "saved"
+  // once the server has acknowledged a save, and a plain warning while the
+  // last save has not gone through (offline, server error) — the answers are
+  // still kept on this device and re-sent when the connection returns.
+  function updateSavedNote() {
+    var el = document.getElementById("wizardSavedNote");
+    if (!el) return;
+    if (pendingServerSave) {
+      el.textContent = "Kept on this device. We'll save it when you're back online.";
+      el.classList.add("is-offline");
+      return;
+    }
+    el.textContent = "✓ Saved. You can come back any time.";
+    el.classList.remove("is-offline");
+  }
 
   function triggerButtonHaptic(duration) {
     try {
@@ -668,7 +689,7 @@
     // country step when Plan-your-move is filled in, else to Plan-your-move.
     const drawWizard = function () {
       hydrateFormFromState();
-      currentStep = (state.targetDate && state.preferredCity && state.whoMoving) ? 2 : 1;
+      currentStep = ((state.targetDate || state.targetDateUnsure) && state.preferredCity && state.whoMoving) ? 2 : 1;
       goToStep(currentStep);
     };
     fetch("/api/state", { credentials: "same-origin" })
@@ -1953,6 +1974,14 @@
     const idState = state.idVerification || {};
     const status = idState.status || "pending";
 
+    // "I'll add my ID later" is offered whenever the ID is still owed in the
+    // normal wizard. Not in the ID-only mode (the ID is the whole point of
+    // that screen), not mid-scan, and not once it is settled.
+    const laterWrap = document.getElementById("idLaterWrap");
+    if (laterWrap) {
+      laterWrap.hidden = ID_ONLY_MODE || DOCS_ONLY_MODE || status === "scanning" || status === "verified" || status === "support_requested";
+    }
+
     if (status === "scanning") {
       statusEl.innerHTML = '<div class="qual-doc-slot-info"><span class="qual-doc-spinner"></span> Confirming your identity...</div>';
       actionsEl.style.display = "none";
@@ -1999,6 +2028,31 @@
     }
   }
 
+  function isPdfUpload(fileOrBlob) {
+    if (!fileOrBlob) return false;
+    return String(fileOrBlob.type || "").toLowerCase() === "application/pdf" || /\.pdf$/i.test(fileOrBlob.name || "");
+  }
+
+  // { base64, mimeType } for the identity check. Images go through the same
+  // shrink the certificate uploads use; a PDF is read as-is and size-checked.
+  function prepareIdUpload(fileOrBlob) {
+    if (!isPdfUpload(fileOrBlob)) return prepareQualUpload(fileOrBlob);
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () {
+        var b64 = String(reader.result || "").split(",")[1] || "";
+        if (!b64) { reject(new Error("We couldn't read that file. Please try again, or take a photo instead.")); return; }
+        if (b64.length > MAX_UPLOAD_BASE64_LENGTH) {
+          reject(new Error("That PDF is too large to upload (the limit is about 2.5MB). Please take a photo of the page instead."));
+          return;
+        }
+        resolve({ base64: b64, mimeType: "application/pdf" });
+      };
+      reader.onerror = function () { reject(new Error("We couldn't read that file. Please try again, or take a photo instead.")); };
+      reader.readAsDataURL(fileOrBlob);
+    });
+  }
+
   async function handleIdVerification(fileOrBlob, fileName, origin) {
     if (idVerifyInProgress) return;
     idVerifyInProgress = true;
@@ -2030,7 +2084,15 @@
     hideError("docsError");
 
     try {
-      const base64 = await fileToBase64(fileOrBlob);
+      // Photos are shrunk first (a full-size phone photo overflowed the
+      // hosting platform's request limit and failed as a vague network
+      // error); a PDF passport scan is sent as it is (Dec 2026: PDFs were
+      // refused outright, which is what many doctors have on their computer).
+      const prepared = await prepareIdUpload(fileOrBlob);
+      const base64 = prepared.base64;
+      if (!base64 || base64.length > MAX_UPLOAD_BASE64_LENGTH) {
+        throw new Error("That file is too large to upload. Please take a photo of the page instead, or choose a smaller file.");
+      }
       const qualName = getQualDocName();
 
       const resp = await fetch("/api/ai/verify-identity", {
@@ -2039,13 +2101,17 @@
         credentials: "same-origin",
         body: JSON.stringify({
           imageBase64: base64,
-          mimeType: fileOrBlob.type || "application/octet-stream",
+          mimeType: prepared.mimeType || fileOrBlob.type || "application/octet-stream",
           qualificationName: qualName,
           profileName: getProfileName(),
         }),
       });
 
-      const data = await resp.json();
+      // A gateway error page is not JSON; the raw parser error ("Unexpected
+      // token <") used to be shown to the doctor word for word.
+      let data = null;
+      try { data = await resp.json(); } catch (parseErr) { data = null; }
+      if (!data) throw new Error("We could not reach the scan service just now. Please try again in a moment.");
 
       if (data.ok && data.verification && data.verification.verified) {
         state.idVerification = { status: "verified", fileName: fileName, nameFound: data.verification.nameFound };
@@ -2109,6 +2175,22 @@
     });
   }
 
+  // "I'll add my ID later" (Dec 2026): four doctors with an already-verified
+  // GMC number stopped at this step without ever trying an upload. The doctor
+  // can now finish; the server opens the same "upload your ID" dashboard to-do
+  // staff use for "Release · ID to follow", and the ID is still required
+  // before they are introduced to a practice. One tap: mark it and finish.
+  const idLaterBtn = document.getElementById("idLaterBtn");
+  if (idLaterBtn) {
+    idLaterBtn.addEventListener("click", () => {
+      if (idVerifyInProgress || isSubmitting) return;
+      state.idVerification = { status: "requested", deferred: true, requestedBy: "doctor", requestedAt: new Date().toISOString() };
+      hideError("docsError");
+      renderIdVerifyStatus();
+      finishOnboarding();
+    });
+  }
+
   // Restore state on load
   renderIdVerifyStatus();
 
@@ -2146,8 +2228,30 @@
   targetDateInput.min = minDateKey;
   targetDateInput.max = maxDateKey;
   if (state.targetDate) targetDateInput.value = state.targetDate;
+  // "I'm not sure yet" (Dec 2026): the first question a new doctor met was a
+  // mandatory exact arrival date, and five of six who stopped on this step had
+  // answered nothing. Ticking the box answers the question without a date;
+  // picking a date unticks it. Staff see "Not sure yet" instead of a date.
+  const targetDateUnsureEl = document.getElementById("targetDateUnsure");
+  function syncTargetDateUnsureUI() {
+    const unsure = !!state.targetDateUnsure;
+    if (targetDateUnsureEl) targetDateUnsureEl.checked = unsure;
+    targetDateInput.disabled = unsure;
+    if (unsure) targetDateInput.value = "";
+  }
+  syncTargetDateUnsureUI();
+  if (targetDateUnsureEl) {
+    targetDateUnsureEl.addEventListener("change", () => {
+      state.targetDateUnsure = !!targetDateUnsureEl.checked;
+      if (state.targetDateUnsure) state.targetDate = "";
+      syncTargetDateUnsureUI();
+      hideError("dateError");
+      saveState();
+    });
+  }
   targetDateInput.addEventListener("change", () => {
     state.targetDate = targetDateInput.value;
+    if (state.targetDate) state.targetDateUnsure = false;
     const problem = state.targetDate ? targetDateProblem(state.targetDate) : "";
     if (problem) showError("dateError", problem);
     else hideError("dateError");
@@ -2263,6 +2367,7 @@
   function hydrateFormFromState() {
     try {
       targetDateInput.value = state.targetDate || "";
+      syncTargetDateUnsureUI();
       citySelect.value = state.preferredCity || "";
       updateLeadSourceUI();
       const sel = COUNTRIES.find((c) => c.code === state.country);
@@ -2324,8 +2429,11 @@
       case 1: // relocation details (date + city + who) — the value-first step
         let ok = true;
         {
-          const dateProblem = targetDateProblem(state.targetDate);
-          if (dateProblem) { showError("dateError", dateProblem); ok = false; }
+          const dateProblem = state.targetDateUnsure ? "" : targetDateProblem(state.targetDate);
+          if (dateProblem) {
+            showError("dateError", state.targetDate ? dateProblem : "Please pick a rough date, or tick \"I'm not sure yet\".");
+            ok = false;
+          }
           else hideError("dateError");
         }
         if (!state.preferredCity) { showError("cityError"); ok = false; }
@@ -2362,13 +2470,19 @@
           hideError("docsError");
           return true;
         }
+        // The doctor chose "I'll add my ID later": the step is answered. The
+        // server opens the dashboard to-do when onboarding completes.
+        if (state.idVerification && state.idVerification.deferred === true) {
+          hideError("docsError");
+          return true;
+        }
         // Listed tester (js/bypass-config.js TEMPORARY_IDENTITY_OPTIONAL_DIGESTS):
         // this one step may be submitted without an ID. Nothing else is skipped.
         if (identityStepOptionalForTester()) {
           hideError("docsError");
           return true;
         }
-        showError("docsError", "Please upload your passport or driver's licence.");
+        showError("docsError", "Please upload your passport or driver's licence, or choose \"I'll add my ID later\" below.");
         return false;
       default: return true;
     }
@@ -2518,8 +2632,81 @@
 
   // ── Navigation ─────────────────────────────
   var suppressNextStepSave = false;
+
+  // The Review slide (index 3) is no longer visited (Dec 2026): it asked for
+  // nothing and cost a tap between the register number and the ID. Its markup
+  // and index stay, so every saved draft, reminder deep link (?step=N) and
+  // staff "Step N" label keeps meaning what it meant. Anything that lands on
+  // it is moved on: forwards to the ID step, or back to the register step
+  // when the doctor pressed Previous from the ID step.
+  var REVIEW_STEP = 3;
+  // What the doctor sees: three steps after the welcome slide. Fill starts
+  // part-way on purpose; creating the account was already real progress.
+  var VISIBLE_STEPS = {
+    1: { n: 1, fill: 30, meta: "About 2 minutes left" },
+    2: { n: 2, fill: 62, meta: "About a minute left" },
+    4: { n: 3, fill: 90, meta: "Last step" },
+  };
+  // "Stuck? Message us": the same WhatsApp hand-off the Messages page uses
+  // (/api/support/whatsapp-link + /whatsapp-handoff), so the doctor's chat is
+  // already with the right person and staff get one task saying which step
+  // they were on. Until the link has loaded, or if WhatsApp is not set up, it
+  // stays an email link, so there is always a way to reach a person.
+  var HELP_STEP_NAMES = { 1: "Plan your move", 2: "Country and registration number", 4: "Identity check" };
+  var helpWaUrl = "";
+  function updateHelpLink(step) {
+    var link = document.getElementById("wizardHelpLink");
+    if (!link) return;
+    var name = HELP_STEP_NAMES[step] || "Sign-up";
+    link.setAttribute("data-step-name", name);
+    if (helpWaUrl) {
+      link.href = helpWaUrl + "?text=" + encodeURIComponent("Hi GP Link, I'm stuck on the sign-up step \"" + name + "\". Can you help?");
+    } else {
+      link.href = "mailto:hello@mygplink.com.au?subject=" + encodeURIComponent("Help with GP Link sign-up: " + name);
+    }
+  }
+  (function wireHelpLink() {
+    var link = document.getElementById("wizardHelpLink");
+    if (!link) return;
+    fetch("/api/support/whatsapp-link", { credentials: "same-origin" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (d && d.waUrl) { helpWaUrl = String(d.waUrl); updateHelpLink(currentStep); }
+      })
+      .catch(function () { /* the email link stays */ });
+    link.addEventListener("click", function () {
+      // Never awaited: the tap must stay a plain link navigation so a phone
+      // opens the WhatsApp app. keepalive lets the request outlive it.
+      try {
+        fetch("/api/support/whatsapp-handoff", {
+          method: "POST", credentials: "same-origin", keepalive: true,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source: "onboarding", step: link.getAttribute("data-step-name") || "" }),
+        }).catch(function () {});
+      } catch (e) { /* best effort */ }
+    });
+  })();
+
+  function updateWizardProgress(step) {
+    var wrap = document.getElementById("wizardProgress");
+    if (!wrap) return;
+    var info = VISIBLE_STEPS[step];
+    if (!info || DOCS_ONLY_MODE || ID_ONLY_MODE) { wrap.hidden = true; return; }
+    wrap.hidden = false;
+    var stepEl = document.getElementById("wizardProgressStep");
+    var metaEl = document.getElementById("wizardProgressMeta");
+    var fillEl = document.getElementById("wizardProgressFill");
+    var trackEl = document.getElementById("wizardProgressTrack");
+    if (stepEl) stepEl.textContent = "Step " + info.n + " of 3";
+    if (metaEl) metaEl.textContent = info.meta;
+    if (fillEl) fillEl.style.width = info.fill + "%";
+    if (trackEl) trackEl.setAttribute("aria-valuenow", String(info.fill));
+    updateHelpLink(step);
+  }
+
   function goToStep(step) {
     if (step < 0 || step >= TOTAL_STEPS) return;
+    if (step === REVIEW_STEP) step = (currentStep > REVIEW_STEP) ? REVIEW_STEP - 1 : REVIEW_STEP + 1;
 
     const prev = currentStep;
     currentStep = step;
@@ -2539,9 +2726,11 @@
     });
 
     backBtn.classList.toggle("visible", step > 0);
-    // Hide progress dots on intro slide
+    // The dots are replaced by the "Step N of 3" header (Dec 2026): five dots
+    // for what is now three steps told the doctor nothing about what was left.
     var dotsEl = document.getElementById("progressDots");
-    if (dotsEl) dotsEl.style.display = step === 0 ? "none" : "flex";
+    if (dotsEl) dotsEl.style.display = "none";
+    updateWizardProgress(step);
 
     // FLIP the button: capture pos → change layout → animate with transform
     var needsFlip = (prev === 0 && step === 1) || (prev === 1 && step === 0);
@@ -2584,6 +2773,28 @@
 
     if (suppressNextStepSave) { suppressNextStepSave = false; saveState({ localOnly: true }); }
     else saveState();
+  }
+
+  // The last checks before onboarding is submitted. Shared by the Submit
+  // button and "I'll add my ID later", so neither can finish with an earlier
+  // step unanswered.
+  function finishOnboarding() {
+    // Final gate: a GP resumed past the register step (saved currentStep or
+    // ?step deep link) may never have entered their number — validateStep
+    // only checks the CURRENT step, so re-check it here.
+    // ?step=4 deep links let a GP finish with no date/city/who's moving
+    // (QA 26 Nov 2026): re-check the Plan-your-move step too.
+    if (!DOCS_ONLY_MODE && !canBypassOnboardingValidation() && !validateStep(1)) {
+      goToStep(1);
+      validateStep(1);
+      return;
+    }
+    if (!canBypassOnboardingValidation() && !validateRegisterNumberClient(state.country, state.registerNumber).ok) {
+      goToStep(2);
+      showError("qualDocsError", "Please add your medical register number before finishing setup.");
+      return;
+    }
+    submitOnboarding();
   }
 
   let navInProgress = false;
@@ -2637,22 +2848,7 @@
       } catch (e) { /* best effort */ }
     }
     if (currentStep === TOTAL_STEPS - 1) {
-      // Final gate: a GP resumed past the register step (saved currentStep or
-      // ?step deep link) may never have entered their number — validateStep
-      // only checks the CURRENT step, so re-check it here.
-      // ?step=4 deep links let a GP finish with no date/city/who's moving
-      // (QA 26 Nov 2026): re-check the Plan-your-move step too.
-      if (!DOCS_ONLY_MODE && !canBypassOnboardingValidation() && !validateStep(1)) {
-        goToStep(1);
-        validateStep(1);
-        return;
-      }
-      if (!canBypassOnboardingValidation() && !validateRegisterNumberClient(state.country, state.registerNumber).ok) {
-        goToStep(2);
-        showError("qualDocsError", "Please add your medical register number before finishing setup.");
-        return;
-      }
-      submitOnboarding();
+      finishOnboarding();
       return;
     }
     navInProgress = true;
@@ -2741,6 +2937,11 @@
         body: JSON.stringify({ state: { gp_onboarding_complete: true, gp_selected_country: selectedCountryName } }),
       });
     } catch (e) { /* ignore: /complete already stored the flag */ }
+
+    // Finished without an ID: say plainly what is still owed, so the
+    // dashboard to-do is expected rather than a surprise.
+    const idLaterLine = document.getElementById("successIdLaterLine");
+    if (idLaterLine) idLaterLine.hidden = !(state.idVerification && state.idVerification.deferred === true);
 
     loadingOverlay.classList.remove("show");
     successScreen.classList.add("show");
