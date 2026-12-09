@@ -58,7 +58,17 @@ function run(argv) {
   // The export is async (it loads recent history first), so it is started
   // here and its answer is collected by polling the attribute.
   var fail = 'function(e){document.documentElement.setAttribute("' + ATTR + '",JSON.stringify({error:"script_failed",detail:String(e&&e.message||e).slice(0,200)}));}';
-  var pageCode = 'try{Promise.resolve(\n' + expr + '\n).then(function(r){document.documentElement.setAttribute("' + ATTR + '",String(r));},' + fail + ');}catch(e){(' + fail + ')(e);}';
+  // argv[2]: optional file holding the server's {"ids":[…]} (chats the board
+  // already tracks). Only well-formed chat ids are passed into the page.
+  var knownIds = [];
+  if (argv[2]) {
+    try {
+      var kraw = $.NSString.stringWithContentsOfFileEncodingError(argv[2], $.NSUTF8StringEncoding, null);
+      var kobj = JSON.parse(ObjC.unwrap(kraw));
+      knownIds = (kobj && Array.isArray(kobj.ids) ? kobj.ids : []).filter(function (s) { return typeof s === 'string' && /^[0-9A-Za-z._-]{3,60}@[a-z.]{2,20}$/.test(s); }).slice(0, 5000);
+    } catch (e) { knownIds = []; }
+  }
+  var pageCode = 'window.__gpWaKnown=' + JSON.stringify(knownIds) + ';try{Promise.resolve(\n' + expr + '\n).then(function(r){document.documentElement.setAttribute("' + ATTR + '",String(r));},' + fail + ');}catch(e){(' + fail + ')(e);}';
   var starter = '(function(){var d=document.documentElement;d.removeAttribute("' + ATTR + '");' +
     'var s=document.createElement("script");var n=document.querySelector("script[nonce]");' +
     'if(n)s.nonce=n.nonce||n.getAttribute("nonce")||"";s.textContent=' + JSON.stringify(pageCode) + ';' +

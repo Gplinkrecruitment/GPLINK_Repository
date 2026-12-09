@@ -859,6 +859,12 @@ describe('POST /api/pipeline/whatsapp-sync (the owner\'s Mac, token only)', () =
     expect(made).toMatchObject({ name: 'Dr Sync Only', stage: 'warm', source: 'whatsapp_personal', last_message_from: 'them' });
     expect(made.metadata.wa_recent[0].text).toBe('Sent my CV');
     expect(db.pipeline_sync_state.find((s) => s.source === 'whatsapp_export').detail.by).toBe('mac-sync');
+    // GET tells the Mac which chats the board already tracks (ids only), token only.
+    expect((await httpReq('GET', '/api/pipeline/whatsapp-sync', { host: SUPER_HOST, cookie: superCookie() })).status).toBe(401);
+    const known = await httpReq('GET', '/api/pipeline/whatsapp-sync', { host: SUPER_HOST, auth: 'Bearer ' + TOKEN });
+    expect(known.status).toBe(200);
+    expect(known.body.ids).toContain('777@lid');
+    expect(Object.keys(known.body).sort()).toEqual(['ids', 'ok']);
     delete process.env.PIPELINE_WA_SYNC_TOKEN;
   });
 });

@@ -40,7 +40,13 @@
       return rawOf(ch).filter(function (m) { var t = Number(m.t) * 1000; return isFinite(t) && now - t <= WINDOW_MS && !SKIP_TYPE.test(String(m.type || '')); });
     };
     var textOf = function (m) { return String(m.type || '') === 'chat' ? String(m.body || '') : String(m.caption || ''); };
+    // Chats the board already tracks (the runner sets this from the server's
+    // list): always included, whatever the chat is called in the phone.
+    var known = {};
+    (Array.isArray(window.__gpWaKnown) ? window.__gpWaKnown : []).forEach(function (k) { known[String(k)] = true; });
+    try { delete window.__gpWaKnown; } catch (e) { window.__gpWaKnown = null; }
     var isDoctorChat = function (ch, name) {
+      if (known[idOf(ch)]) return true;
       if (/^dr\.?(\s|$)/i.test(name)) return true;
       var ms = recentOf(ch);
       return ms.some(function (m) { return !(m.id && m.id.fromMe); }) && DOCTOR.test(ms.map(textOf).join(' '));
@@ -93,7 +99,7 @@
       if (!msgs.length) return;
       msgs.sort(function (a, b) { return a.t - b.t; });
       msgs = msgs.slice(-MAX_MSGS);
-      if (!/^dr\.?(\s|$)/i.test(x.name)) {
+      if (!known[x.id] && !/^dr\.?(\s|$)/i.test(x.name)) {
         var replied = msgs.some(function (m) { return m.from !== 'Me'; });
         if (!replied || !DOCTOR.test(msgs.map(function (m) { return m.text; }).join(' '))) return;
       }
@@ -103,7 +109,7 @@
     });
 
     return JSON.stringify({ exportedAt: new Date().toString(), source: 'WhatsApp Web (Mac sync)', chatCount: out.length, messageCount: total, scanned: chats.length,
-      historyLoaded: loaded, historyFailed: loadFailed, unreadChanged: unreadChanged, chats: out });
+      historyLoaded: loaded, historyFailed: loadFailed, unreadChanged: unreadChanged, knownOnBoard: Object.keys(known).length, chats: out });
   } catch (err) {
     return JSON.stringify({ error: 'script_failed', detail: String(err && err.message || err).slice(0, 200) });
   }

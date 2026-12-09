@@ -86555,11 +86555,21 @@ Return ONLY valid JSON with no markdown formatting:
   // export here twice a day (scripts/wa-sync/). No session: a long random
   // bearer token (PIPELINE_WA_SYNC_TOKEN) that only that Mac holds. It can do
   // exactly one thing: what the board's upload button does.
-  if (pathname === '/api/pipeline/whatsapp-sync' && req.method === 'POST') {
+  // GET (same token) answers one question first: which WhatsApp chats does the
+  // board already track? A doctor saved in the phone as a bare number has no
+  // "Dr" in the chat name, so the Mac must be told to include that chat. Only
+  // the chat ids are returned (no names, no messages).
+  if (pathname === '/api/pipeline/whatsapp-sync' && (req.method === 'POST' || req.method === 'GET')) {
     var wsToken = String(process.env.PIPELINE_WA_SYNC_TOKEN || '').trim();
     var wsGot = String(req.headers['authorization'] || '');
     if (wsToken.length < 32 || !timingSafeEqualStrings(wsGot, 'Bearer ' + wsToken)) { sendJson(res, 401, { ok: false, error: 'Unauthorized' }); return; }
     if (!isSupabaseDbConfigured()) { sendJson(res, 503, { ok: false, message: 'Requires Supabase.' }); return; }
+    if (req.method === 'GET') {
+      var wsKnown = await supabaseDbRequest('pipeline_people', 'select=source_ref&source=eq.whatsapp_personal&archived_at=is.null&source_ref=not.is.null&limit=5000');
+      var wsIds = ((wsKnown && wsKnown.ok && Array.isArray(wsKnown.data)) ? wsKnown.data : []).map(function (r) { return String(r.source_ref || ''); }).filter(function (s) { return /^[0-9A-Za-z._-]{3,60}@[a-z.]{2,20}$/.test(s); });
+      sendJson(res, 200, { ok: true, ids: wsIds });
+      return;
+    }
     var wsBody;
     try { wsBody = await readJsonBody(req); } catch (wsErr) { sendJson(res, wsErr && /too large/i.test(wsErr.message) ? 413 : 400, { ok: false, message: (wsErr && wsErr.message) || 'Invalid JSON body' }); return; }
     var wsOut = await applyCeoWhatsappExport(wsBody, 'mac-sync');

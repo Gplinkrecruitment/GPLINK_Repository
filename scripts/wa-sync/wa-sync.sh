@@ -16,7 +16,17 @@ say() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" | tee -a "$LOG"; }
 # Keep the log small.
 if [ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -gt 400 ]; then tail -200 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"; fi
 
-read_tab() { /usr/bin/osascript -l JavaScript "$DIR/run.jxa.js" "$DIR/export-in-page.js" "$1" > "$OUT" 2>"$CONF/last-error.txt"; }
+# Which chats does the board already track? (ids only; a doctor saved in the
+# phone as a bare number is otherwise left out.) Kept from the last good answer
+# when the server cannot be reached.
+KNOWN="$CONF/known.json"
+if [ -s "$CONF/token" ]; then
+  /usr/bin/curl -sS -m 30 -o "$KNOWN.tmp" -H "Authorization: Bearer $(cat "$CONF/token")" "$URL" 2>/dev/null
+  if grep -q '"ids":\[' "$KNOWN.tmp" 2>/dev/null; then mv "$KNOWN.tmp" "$KNOWN"; else rm -f "$KNOWN.tmp"; fi
+fi
+[ -f "$KNOWN" ] || printf '{"ids":[]}' > "$KNOWN"
+
+read_tab() { /usr/bin/osascript -l JavaScript "$DIR/run.jxa.js" "$DIR/export-in-page.js" "${1:-none}" "$KNOWN" > "$OUT" 2>"$CONF/last-error.txt"; }
 detail_of() { sed -n 's/.*"detail":"\([^"]*\)".*/\1/p' "$OUT" 2>/dev/null | head -1 | cut -c1-240; }
 err_of() { sed -n 's/^{"error":"\([a-z_]*\)".*/\1/p' "$OUT" | head -1; }
 
@@ -47,7 +57,7 @@ if ! grep -q '"chats":\[' "$OUT" 2>/dev/null; then
   exit 0
 fi
 
-COUNTS="$(sed -n 's/.*"chatCount":\([0-9]*\),"messageCount":\([0-9]*\),"scanned":\([0-9]*\),"historyLoaded":\([0-9]*\),"historyFailed":\([0-9]*\),"unreadChanged":\([0-9]*\).*/\1 doctor chats, \2 messages (of \3 chats; history loaded for \4, failed \5, unread changed \6)/p' "$OUT" | head -1)"
+COUNTS="$(sed -n 's/.*"chatCount":\([0-9]*\),"messageCount":\([0-9]*\),"scanned":\([0-9]*\),"historyLoaded":\([0-9]*\),"historyFailed":\([0-9]*\),"unreadChanged":\([0-9]*\),"knownOnBoard":\([0-9]*\).*/\1 doctor chats, \2 messages (of \3 chats; history loaded for \4, failed \5, unread changed \6; board tracks \7)/p' "$OUT" | head -1)"
 if [ "$1" = "--dry-run" ]; then say "dry run: read $COUNTS; nothing uploaded"; rm -f "$OUT"; exit 0; fi
 
 if [ ! -s "$CONF/token" ]; then say "BLOCKED: no token at $CONF/token"; rm -f "$OUT"; exit 0; fi
