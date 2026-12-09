@@ -47,7 +47,7 @@ if ! grep -q '"chats":\[' "$OUT" 2>/dev/null; then
   exit 0
 fi
 
-COUNTS="$(sed -n 's/.*"chatCount":\([0-9]*\),"messageCount":\([0-9]*\),"scanned":\([0-9]*\).*/\1 doctor chats, \2 messages (of \3 chats in WhatsApp)/p' "$OUT" | head -1)"
+COUNTS="$(sed -n 's/.*"chatCount":\([0-9]*\),"messageCount":\([0-9]*\),"scanned":\([0-9]*\),"historyLoaded":\([0-9]*\),"historyFailed":\([0-9]*\),"unreadChanged":\([0-9]*\).*/\1 doctor chats, \2 messages (of \3 chats; history loaded for \4, failed \5, unread changed \6)/p' "$OUT" | head -1)"
 if [ "$1" = "--dry-run" ]; then say "dry run: read $COUNTS; nothing uploaded"; rm -f "$OUT"; exit 0; fi
 
 if [ ! -s "$CONF/token" ]; then say "BLOCKED: no token at $CONF/token"; rm -f "$OUT"; exit 0; fi

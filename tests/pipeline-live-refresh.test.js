@@ -263,8 +263,40 @@ describe('what a verdict may change (planPatch)', () => {
     const events = [{ kind: 'note', created_by: 'live-refresh', created_at: iso(NOW - HOUR()) }, { kind: 'done', created_by: 'hello@x', created_at: iso(NOW - 2 * DAY) }, { kind: 'import', created_by: 'hello@x', created_at: iso(NOW - 60000) }];
     expect(lr.ownerTouchAt({ metadata: { live: {} } }, events)).toBe(NOW - 2 * DAY);
     expect(lr.ownerTouchAt({ metadata: { owner_edit_at: iso(NOW - DAY), live: {} } }, events)).toBe(NOW - DAY);
-    expect(lr.ownerTouchAt({ updated_at: iso(NOW - 8 * DAY), metadata: {} }, [])).toBe(NOW - 8 * DAY);
-    expect(Number.isNaN(lr.ownerTouchAt({ updated_at: iso(NOW - 8 * DAY), metadata: { live: {} } }, []))).toBe(true);
+  });
+
+  it('does not mistake the WhatsApp sync or its own saves for the owner editing a card', () => {
+    const CUT = Date.parse('2026-12-05T16:00:00Z');
+    // An old hand-seeded row: updated_at before the cut-over is the owner's.
+    expect(lr.ownerTouchAt({ created_at: '2026-11-26T00:00:00Z', updated_at: '2026-11-28T00:00:00Z', metadata: {} }, [])).toBe(Date.parse('2026-11-28T00:00:00Z'));
+    // The same row after the sync and this job have saved to it: still not "edited today".
+    expect(lr.ownerTouchAt({ created_at: '2026-11-26T00:00:00Z', updated_at: '2026-12-09T08:02:00Z', metadata: { live: { checked_at: 'x' } } }, [])).toBe(CUT);
+    // A row made after the cut-over that nobody has edited has no owner touch at all.
+    expect(Number.isNaN(lr.ownerTouchAt({ created_at: '2026-12-06T00:00:00Z', updated_at: '2026-12-09T00:00:00Z', metadata: {} }, []))).toBe(true);
+    // The Carlos case: a hand-written status from November, a message on 7 Dec, synced on 8 Dec.
+    const row = { id: 'r', status_note: 'Sent 4 CVs 3 Oct, no reply on record', next_step: 'Check eligibility and reply', waiting_on_owner: true, wait_note: 'His CVs have had no reply since 3 Oct',
+      created_at: '2026-11-26T00:00:00Z', updated_at: '2026-12-08T05:16:00Z', metadata: {} };
+    const at = Date.parse('2026-12-07T14:25:00Z');
+    const out = lr.planPatch(row, { items: [{ id: 'wa:1', ch: 'whatsapp', at, from: 'them', who: 'Doctor', text: 'Anything I have to do from my end' }], hash: 'h', counts: {}, nowMs: Date.parse('2026-12-08T08:05:00Z'),
+      ownerTouchAt: lr.ownerTouchAt(row, []), verdict: verdict({ confidence: 0.8 }) });
+    expect(out.patch.status_note).toBe('CV sent 2 Dec');
+    expect(out.patch.wait_note).toBe('Asked 2 Dec for a call');
+  });
+
+  it('reads the same evidence again (three times at most) when the reading was unsure', () => {
+    const args = (row) => [row, { items: [msg(NOW - DAY, 'them')], hash: 'h', counts: {}, nowMs: NOW, ownerTouchAt: NaN, verdict: verdict({ confidence: 0.5 }) }];
+    let row = { id: 'r', metadata: {} };
+    for (let n = 1; n <= 3; n++) {
+      const out = lr.planPatch(...args(row));
+      expect(out.patch.metadata.live.hash).toBeNull();
+      expect(out.patch.metadata.live.unsure).toEqual({ hash: 'h', n });
+      row = { id: 'r', metadata: out.patch.metadata };
+    }
+    expect(lr.planPatch(...args(row)).patch.metadata.live.hash).toBe('h');
+    // A sure reading clears the counter.
+    const sure = lr.planPatch(row, { items: [msg(NOW - DAY, 'them')], hash: 'h', counts: {}, nowMs: NOW, ownerTouchAt: NaN, verdict: verdict() });
+    expect(sure.patch.metadata.live.unsure).toBeUndefined();
+    expect(sure.patch.metadata.live.hash).toBe('h');
   });
 });
 function HOUR() { return 3600000; }

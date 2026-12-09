@@ -55,19 +55,30 @@ function run(argv) {
   // closing semicolon and store its value where this world can read it.
   var expr = String(ObjC.unwrap(src)).replace(/;\s*$/, '');
   var ATTR = 'data-gp-wa-export';
-  var pageCode = 'try{document.documentElement.setAttribute("' + ATTR + '",\n' + expr + '\n);}catch(e){document.documentElement.setAttribute("' + ATTR + '",JSON.stringify({error:"script_failed",detail:String(e&&e.message||e).slice(0,200)}));}';
-  var loader = '(function(){var d=document.documentElement;d.removeAttribute("' + ATTR + '");' +
+  // The export is async (it loads recent history first), so it is started
+  // here and its answer is collected by polling the attribute.
+  var fail = 'function(e){document.documentElement.setAttribute("' + ATTR + '",JSON.stringify({error:"script_failed",detail:String(e&&e.message||e).slice(0,200)}));}';
+  var pageCode = 'try{Promise.resolve(\n' + expr + '\n).then(function(r){document.documentElement.setAttribute("' + ATTR + '",String(r));},' + fail + ');}catch(e){(' + fail + ')(e);}';
+  var starter = '(function(){var d=document.documentElement;d.removeAttribute("' + ATTR + '");' +
     'var s=document.createElement("script");var n=document.querySelector("script[nonce]");' +
     'if(n)s.nonce=n.nonce||n.getAttribute("nonce")||"";s.textContent=' + JSON.stringify(pageCode) + ';' +
-    '(document.head||d).appendChild(s);s.remove();var r=d.getAttribute("' + ATTR + '");d.removeAttribute("' + ATTR + '");' +
-    'return r||JSON.stringify({error:(document.readyState==="complete"&&n)?"blocked_by_page":"not_ready"});})();';
+    '(document.head||d).appendChild(s);s.remove();' +
+    'return (document.readyState==="complete"&&n)?"started":JSON.stringify({error:"not_ready"});})();';
+  var collect = '(function(){var d=document.documentElement;var r=d.getAttribute("' + ATTR + '");if(r)d.removeAttribute("' + ATTR + '");return r||"";})();';
+  var WAIT_MS = 150000;
   // Try every WhatsApp tab: the Apple-Events setting is per Chrome profile, so
   // a tab in another profile's window can refuse while another one works.
   // Chrome's own words are kept in "detail" so the log says what really happened.
   var last = out({ error: 'no_result' });
   for (var k = 0; k < found.length; k++) {
     try {
-      var res = found[k].execute({ javascript: loader });
+      var res = found[k].execute({ javascript: starter });
+      if (res === 'started') {
+        res = '';
+        var until = Date.now() + WAIT_MS;
+        while (!res && Date.now() < until) { delay(2); res = found[k].execute({ javascript: collect }); }
+        if (!res) res = out({ error: 'timed_out' });
+      }
       if (typeof res === 'string' && /"chats":\[/.test(res)) return res;
       if (typeof res === 'string' && res) last = res;
     } catch (e) {
