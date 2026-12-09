@@ -11926,6 +11926,96 @@ async function runCeoPipelineLiveRefresh(opts) {
   });
 }
 
+// The board's "do it for me, with my approval" assistant (lib/task-assistant.js
+// plans and executes; this only wires the server's helpers in). Kill switch:
+// TASK_ASSISTANT_DISABLED=true puts every button back to what it did before.
+function isTaskAssistantDisabled() {
+  return String(process.env.TASK_ASSISTANT_DISABLED || '').trim().toLowerCase() === 'true';
+}
+// by: the signed-in owner. rowForKey: the pipeline block's row finder.
+async function buildTaskAssistantDeps(by, rowForKey) {
+  var taLib = require('./lib/task-assistant.js');
+  var lrLib = require('./lib/pipeline-live-refresh.js');
+  var taMailbox = String(process.env.PIPELINE_REFRESH_MAILBOX || process.env.CONTRACT_SCAN_MAILBOX || lrLib.DEFAULT_MAILBOX).trim().toLowerCase() || lrLib.DEFAULT_MAILBOX;
+  var taGmail = null;
+  try { taGmail = isGmailConfigured() ? await getGmailClient(taMailbox) : null; } catch (e) { taGmail = null; }
+  var taTz = metaAds.adsConfig(process.env).accountTimeZone;
+  var taModel = String(process.env.TASK_ASSISTANT_MODEL || process.env.PIPELINE_REFRESH_MODEL || ANTHROPIC_SUMMARY_MODEL).trim() || ANTHROPIC_SUMMARY_MODEL;
+  var taEsc = function (s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); };
+  var taSend = {};
+  if (DOUBLETICK_API_KEY) {
+    taSend.whatsappText = async function (m) {
+      var r = await sendWhatsappText(normalizePhone(m.phone), m.text);
+      return { ok: !!(r && r.ok), id: (r && r.messageId) || null, error: (r && r.error) || '' };
+    };
+    taSend.whatsappTemplate = async function (m) {
+      var r = await sendConsultWhatsAppTemplate(m.phone, { templateName: m.template, language: 'en', placeholders: m.placeholders });
+      return { ok: !!(r && r.ok), error: (r && (r.error || r.reason)) || '' };
+    };
+  }
+  if (isGmailConfigured()) {
+    taSend.email = async function (m) {
+      var html = '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#111">' + taEsc(m.body).replace(/\n/g, '<br>') + '</div>';
+      var r = await sendGmailEmail({ from: taLib.FROM_MAILBOX, fromName: taLib.FROM_NAME, to: m.to, subject: m.subject, bodyHtml: html, bodyText: m.body,
+        threadId: m.threadId || undefined, inReplyTo: m.inReplyTo || undefined, references: m.references || undefined });
+      return { ok: !!(r && r.ok), id: (r && r.gmailMessageId) || null, error: (r && r.error) || '' };
+    };
+  }
+  if (isZoomConfigured()) {
+    taSend.createZoomMeeting = async function (m) {
+      try {
+        var z = await createZoomMeeting({ topic: m.topic, startTime: m.startIso, duration: m.durationMin, timezone: m.timezone });
+        return { ok: !!(z && z.join_url), id: z && z.id ? String(z.id) : null, join_url: (z && z.join_url) || '', error: z && z.join_url ? '' : 'Zoom returned no join link' };
+      } catch (e) { return { ok: false, error: (e && e.message) || 'Zoom failed' }; }
+    };
+  }
+  return {
+    sb: supabaseDbRequest,
+    loadBoard: function () { return loadCeoPipelineBoard(Date.now(), taTz); },
+    read: taLib.createReader({ apiKey: ANTHROPIC_API_KEY, model: taModel, url: ANTHROPIC_MESSAGES_URL, checkBudget: checkAnthropicBudget, recordSpend: recordAnthropicSpend }),
+    gmail: taGmail,
+    extractEmailMeta: extractEmailMeta,
+    doubletick: DOUBLETICK_API_KEY ? { fetch: fetch, baseUrl: DOUBLETICK_BASE_URL, apiKey: DOUBLETICK_API_KEY, wabaNumber: HAZEL_WHATSAPP_NUMBER } : null,
+    send: taSend,
+    targets: {
+      // An urgent email on the Overview: the triage row, plus the stored copy
+      // of the message (its words and the ids a threaded reply needs).
+      email: async function (id) {
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(id))) return null;
+        var t = await supabaseDbRequest('incoming_email_todos', 'select=id,sender_email,subject,ai_summary,ai_urgency,matched_user_id,gmail_message_id,created_at,resolved_at&id=eq.' + encodeURIComponent(id) + '&limit=1');
+        var todo = (t && t.ok && Array.isArray(t.data)) ? (t.data[0] || null) : null;
+        if (!todo) return null;
+        var msg = null;
+        if (todo.gmail_message_id) {
+          var mr = await supabaseDbRequest('task_messages', 'select=sender,body_text,rfc822_message_id,rfc822_references&gmail_message_id=eq.' + encodeURIComponent(todo.gmail_message_id) + '&direction=eq.inbound&limit=1');
+          msg = (mr && mr.ok && Array.isArray(mr.data)) ? (mr.data[0] || null) : null;
+        }
+        var doctor = '';
+        if (todo.matched_user_id) {
+          var pr = await supabaseDbRequest('user_profiles', 'select=first_name,last_name&user_id=eq.' + encodeURIComponent(todo.matched_user_id) + '&limit=1');
+          var pf = (pr && pr.ok && Array.isArray(pr.data)) ? pr.data[0] : null;
+          if (pf) doctor = [pf.first_name, pf.last_name].filter(Boolean).join(' ').trim();
+        }
+        // No thread id: the message arrived in another mailbox, and a Gmail
+        // thread id only means something inside the mailbox it came from. The
+        // reply is threaded for the recipient by In-Reply-To / References.
+        return {
+          id: todo.id, sender_email: todo.sender_email, sender_name: '', subject: todo.subject, summary: todo.ai_summary, body: (msg && msg.body_text) || '',
+          gmail_message_id: todo.gmail_message_id, thread_id: '', rfc822_message_id: (msg && msg.rfc822_message_id) || '', rfc822_references: (msg && msg.rfc822_references) || '',
+          received_at: todo.created_at, resolved_at: todo.resolved_at, doctor_name: doctor
+        };
+      }
+    },
+    rowForKey: rowForKey,
+    emailBlocked: isEmailSuppressed,
+    bookingLink: CONSULT_CALENDLY_URL,
+    tz: taTz,
+    by: by,
+    disabled: isTaskAssistantDisabled(),
+    log: function (m) { console.error(m); }
+  };
+}
+
 // One WhatsApp Web export applied to the board. Shared by the board's upload
 // button (/api/ceo/pipeline/whatsapp-import) and the owner's Mac, which posts
 // the same shape twice a day (/api/pipeline/whatsapp-sync). Returns
@@ -86358,6 +86448,8 @@ Return ONLY valid JSON with no markdown formatting:
         /^\/api\/ceo\/pipeline\/person\/[^/]+\/done$/.test(pathname) || /^\/api\/ceo\/pipeline\/email-find\/[^/]+\/dismiss$/.test(pathname) ||
         /^\/api\/ceo\/pipeline\/person\/[^/]+\/expected-start$/.test(pathname) || pathname === '/api/ceo/income-expectation' ||
         /^\/api\/ceo\/pipeline\/person\/[^/]+\/payment-hold$/.test(pathname) ||
+        /^\/api\/ceo\/pipeline\/person\/[^/]+\/contact$/.test(pathname) ||
+        pathname === '/api/ceo/assist/plan' || pathname === '/api/ceo/assist/execute' ||
         /^\/api\/ceo\/xero\/invoice\/[^/]+\/owner-status$/.test(pathname) ||
         /^\/api\/ceo\/xero\/invoice\/[^/]+\/doctor$/.test(pathname)))) {
     if (!isSupabaseDbConfigured()) { sendJson(res, 503, { ok: false, message: 'Requires Supabase.' }); return; }
@@ -86423,6 +86515,8 @@ Return ONLY valid JSON with no markdown formatting:
       var plTzReq = String(url.searchParams.get('tz') || '').trim();
       if (plTzReq && /^[A-Za-z_+\-\/0-9]{1,64}$/.test(plTzReq)) { try { new Intl.DateTimeFormat('en-US', { timeZone: plTzReq }); plTz = plTzReq; } catch (e) { /* keep the account zone */ } }
       var plOut = (await loadCeoPipelineBoard(plT0, plTz)).board;
+      // The buttons open the assistant only while it is switched on.
+      plOut.assist = { enabled: !isTaskAssistantDisabled() };
       plOut.generated_in_ms = Date.now() - plT0;
       sendJson(res, 200, plOut);
       return;
@@ -86539,6 +86633,72 @@ Return ONLY valid JSON with no markdown formatting:
       await plEvent(esRow.id, 'note', esDate === null ? 'Expected start cleared' : 'Expected start ' + esDate + ' (' + esBasis + ')');
       sendJson(res, 200, { ok: true, id: esRow.id, expected_start: esDate, expected_start_basis: esDate === null ? null : esBasis,
         message: esDate === null ? 'Start date cleared for ' + (esRow.name || 'this doctor') + '.' : 'Start date saved for ' + (esRow.name || 'this doctor') + '.' });
+      return;
+    }
+
+    // POST /api/ceo/assist/plan {kind: 'person'|'invoice'|'email'|'lead', id, instruction?}
+    // POST /api/ceo/assist/execute {plan_id, steps: [{i, …edited fields}], next_step_after?}
+    // The "do it for me, with my approval" assistant. Planning sends nothing;
+    // executing runs the STORED plan, to a recipient read again from the board.
+    // All of it lives in lib/task-assistant.js.
+    if (pathname === '/api/ceo/assist/plan' || pathname === '/api/ceo/assist/execute') {
+      var taBody = await plReadBody();
+      if (!taBody) return;
+      var taLib = require('./lib/task-assistant.js');
+      if (isTaskAssistantDisabled()) { sendJson(res, 503, { ok: false, disabled: true, message: 'The assistant is switched off.' }); return; }
+      var taOut;
+      try {
+        var taDeps = await buildTaskAssistantDeps(plBy, plRowForKey);
+        taOut = pathname === '/api/ceo/assist/plan'
+          // planOnly is for a local read-only script, never for the browser.
+          ? await taLib.planTask(taDeps, { kind: taBody.kind, id: taBody.id, instruction: taBody.instruction })
+          : await taLib.executePlan(taDeps, { plan_id: taBody.plan_id, steps: taBody.steps, next_step_after: taBody.next_step_after });
+      } catch (e) {
+        console.error('[assist] failed:', e && e.message);
+        taOut = { status: 500, json: { ok: false, message: 'The assistant hit a problem. Nothing more was done.' } };
+      }
+      sendJson(res, taOut.status, taOut.json);
+      return;
+    }
+
+    // POST /api/ceo/pipeline/person/:id/contact {find: true} or {phone?, email?}
+    // find: look for this doctor's phone and email in everything already held
+    // (lib/contact-lookup.js) and save what is found into EMPTY fields only.
+    // Otherwise: the owner typed them in, and what he typed is saved.
+    var plContactM = pathname.match(/^\/api\/ceo\/pipeline\/person\/([^/]+)\/contact$/);
+    if (plContactM) {
+      var pcBody = await plReadBody();
+      if (!pcBody) return;
+      var pcLib = require('./lib/contact-lookup.js');
+      var pcKey = decodeURIComponent(plContactM[1]);
+      if (pcBody.find === true) {
+        var pcTz = metaAds.adsConfig(process.env).accountTimeZone;
+        var pcLoaded = await loadCeoPipelineBoard(Date.now(), pcTz);
+        var pcPerson = (pcLoaded.board.people || []).filter(function (p) { return p && (String(p.id) === pcKey || (p.row_id && String(p.row_id) === pcKey)); })[0] || null;
+        if (!pcPerson) { sendJson(res, 404, { ok: false, message: 'That doctor is not on the board.' }); return; }
+        var pcGmail = null;
+        try { pcGmail = isGmailConfigured() ? await getGmailClient(String(process.env.PIPELINE_REFRESH_MAILBOX || process.env.CONTRACT_SCAN_MAILBOX || 'hello@mygplink.com.au').trim().toLowerCase()) : null; } catch (e) { pcGmail = null; }
+        var pcLr = require('./lib/pipeline-live-refresh.js');
+        var pcSide = await pcLr.loadSideData(supabaseDbRequest, Date.now());
+        var pcRows = pcLr.rowsForPeople([pcPerson], pcLoaded.rows || [])[pcPerson.id] || [];
+        var pcFound = await pcLib.lookupContact({ sb: supabaseDbRequest, gmail: pcGmail, nowMs: Date.now(), tz: pcTz, by: plBy }, pcPerson,
+          { rows: pcRows, people: pcLoaded.board.people, calls: pcSide.calls, dtInbound: pcSide.dtInbound });
+        var pcHas = !!(pcFound.phone || pcFound.email);
+        sendJson(res, 200, {
+          ok: true, found: pcHas, phone: pcFound.phone || '', email: pcFound.email || '', sources: pcFound.sources || {}, looked: pcLib.lookedWords(pcFound),
+          message: pcHas ? 'Found ' + [pcFound.phone ? 'a phone number (' + (pcFound.sources.phone || 'on file') + ')' : '', pcFound.email ? 'an email address (' + (pcFound.sources.email || 'on file') + ')' : ''].filter(Boolean).join(' and ') + ' for ' + pcPerson.name + '.'
+            : 'No phone or email found for ' + pcPerson.name + '. ' + pcLib.lookedWords(pcFound)
+        });
+        return;
+      }
+      var pcCheck = pcLib.validateOwnerContact(pcBody);
+      if (!pcCheck.ok) { sendJson(res, 400, { ok: false, message: pcCheck.message }); return; }
+      var pcRow = await plRowForKey(pcKey, 'id,name,phone,email');
+      if (!pcRow.row) { sendJson(res, pcRow.status, { ok: false, message: pcRow.message }); return; }
+      var pcUpd = await plPatchPerson(pcRow.row.id, pcCheck.value);
+      if (!pcUpd || !pcUpd.ok) { sendJson(res, 500, { ok: false, message: 'Could not save.' }); return; }
+      await plEvent(pcRow.row.id, 'note', 'Contact details added by hand: ' + [pcCheck.value.phone ? 'phone' : '', pcCheck.value.email ? 'email' : ''].filter(Boolean).join(' and '));
+      sendJson(res, 200, { ok: true, phone: pcCheck.value.phone || pcRow.row.phone || '', email: pcCheck.value.email || pcRow.row.email || '', message: 'Saved for ' + (pcRow.row.name || 'this doctor') + '.' });
       return;
     }
 

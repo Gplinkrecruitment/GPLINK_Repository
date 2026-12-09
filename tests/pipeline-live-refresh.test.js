@@ -349,6 +349,49 @@ function makeWorld(over) {
   return { deps, writes, prompts, gmailCalls, rows };
 }
 
+describe('runPipelineLiveRefresh: contact details for people with none (lib/contact-lookup.js)', () => {
+  const noContact = (over) => ({
+    rows: [Object.assign({ id: 'row-kana', name: 'Dr Kana Bellweather', phone: null, email: null, user_id: null, stage: 'warm', source: 'whatsapp_personal', source_ref: '447700900555@c.us',
+      status_note: 'Chatting', next_step: 'Send the link', waiting_on_owner: false, wait_note: null, last_message_at: iso(NOW - 2 * DAY), last_message_from: 'them', last_message_snippet: 'Thanks!', updated_at: iso(NOW - 2 * DAY), metadata: {} }, over || {})],
+    people: [{ id: 'row-kana', row_id: 'row-kana', user_id: null, name: 'Dr Kana Bellweather', phone: '', email: '', stage: 'warm', status: 'Chatting', wait: '', next: 'Send the link' }]
+  });
+
+  it('finds the phone behind a personal WhatsApp chat, saves it and reads the business chat with it in the same run', async () => {
+    const w = makeWorld(noContact());
+    const dtUrls = [];
+    const inner = w.deps.doubletick.fetch;
+    w.deps.doubletick.fetch = async (u) => { dtUrls.push(String(u)); return inner(u); };
+    const out = await lr.runPipelineLiveRefresh(w.deps);
+    expect(out.ok).toBe(true);
+    expect(out.detail.contacts_found).toBe(1);
+    expect(out.detail.contacts).toEqual({ candidates: 1, checked: 1, found: 1, names: ['Dr Kana Bellweather'] });
+    const save = w.writes.find((x) => x.table === 'pipeline_people' && x.method === 'PATCH' && x.body.phone);
+    expect(save.body.phone).toBe('+447700900555');
+    expect(save.body.metadata.contact_found.phone_from).toBe('personal WhatsApp chat');
+    expect(w.writes.find((x) => x.table === 'pipeline_events' && x.body[0].created_by === 'contact-lookup').body[0].kind).toBe('note');
+    expect(dtUrls.some((u) => /customerNumber=447700900555/.test(u))).toBe(true);
+    // The card write later in the run keeps what was found.
+    const later = w.writes.filter((x) => x.table === 'pipeline_people' && x.method === 'PATCH' && x.body.metadata && x.body.metadata.live).pop();
+    if (later) expect(later.body.metadata.contact_found.phone_from).toBe('personal WhatsApp chat');
+  });
+
+  it('remembers a doctor it found nothing for in its own run record, writes nothing on their row, and never fails the run', async () => {
+    const w = makeWorld(noContact({ source_ref: '183920475529174@lid' }));
+    const out = await lr.runPipelineLiveRefresh(w.deps);
+    expect(out.ok).toBe(true);
+    expect(out.detail.contacts_found).toBe(0);
+    expect(Object.keys(out.detail.contacts_checked)).toEqual(['row-kana']);
+    expect(w.writes.some((x) => x.table === 'pipeline_people' && x.body && (x.body.phone || x.body.email))).toBe(false);
+    // The lookup's own Gmail search failing is a note, not a failed refresh.
+    const broken = makeWorld(noContact({ source_ref: '183920475529174@lid' }));
+    const list = broken.deps.gmail.users.messages.list;
+    broken.deps.gmail.users.messages.list = async (p) => { if (/^from:"/.test(p.q)) throw new Error('gmail down'); return list(p); };
+    const res = await lr.runPipelineLiveRefresh(broken.deps);
+    expect(res.ok).toBe(true);
+    expect(res.detail.contacts.checked).toBe(1);
+  });
+});
+
 describe('runPipelineLiveRefresh', () => {
   it('reads every channel, updates the cards, makes a row for an app doctor, and records the run', async () => {
     const w = makeWorld();

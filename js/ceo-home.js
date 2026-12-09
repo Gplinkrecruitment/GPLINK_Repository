@@ -119,7 +119,11 @@
   function personRow(p, tone, names) {
     var pl = PL();
     var id = escAttr(p.id);
-    var btns = plBtn(esc(p.next || 'Open'), 'open', tone === 'red' ? 'primary' : '', 'data-id="' + id + '" title="' + escAttr(pl.openLabel(p)) + '"');
+    // With the assistant on, the next step is drafted for approval and the
+    // chat, thread or candidate page keeps its own small button (as on the board).
+    var helped = !!(pl.assistFor && pl.assistFor(p));
+    var btns = plBtn(esc(p.next || 'Open'), 'open', tone === 'red' ? 'primary' : '', 'data-id="' + id + '" title="' + escAttr(helped ? 'The assistant drafts this for you to approve' : pl.openLabel(p)) + '"');
+    if (helped && p.open && p.open.kind && p.open.kind !== 'none') btns += plBtn(p.open.kind === 'app' ? 'Open candidate' : p.open.kind === 'gmail' ? 'Open email' : 'Open chat', 'open-chat', 'ghost', 'data-id="' + id + '" title="' + escAttr(pl.openLabel(p)) + '"');
     if (p.find && p.find.gmail_message_id) {
       var g = escAttr(p.find.gmail_message_id);
       btns += plBtn('Confirm', 'find-confirm', '', 'data-id="' + id + '" data-gm="' + g + '"') + plBtn('Dismiss', 'find-dismiss', 'ghost', 'data-gm="' + g + '"');
@@ -146,7 +150,10 @@
   function invoiceRow(i) {
     var pl = PL();
     var url = i.state === 'not_invoiced' ? pl.xeroHome : (i.url || pl.xeroHome);
-    var btns = linkBtn(INVOICE_VERB[i.state] || 'Open', url, 'primary');
+    // An overdue invoice that is really owed and not on hold: the assistant drafts the chase.
+    var chase = i.state === 'overdue' && !!(pl.assistOn && pl.assistOn()) && pl.xeroUnpaid(i) && !i.hold;
+    var btns = chase ? plBtn('Chase payment', 'assist-invoice', 'primary', 'data-inv="' + escAttr(i.id) + '" title="The assistant drafts the email for you to approve"') + linkBtn('Xero', url, 'ghost')
+      : linkBtn(INVOICE_VERB[i.state] || 'Open', url, 'primary');
     if (pl.xeroUnpaid(i)) btns += plBtn('Paid outside Xero', 'owner-open', 'ghost', 'data-inv="' + escAttr(i.id) + '"');
     var what = i.state === 'overdue' ? (i.days != null ? 'Overdue by ' + i.days + ' days' : 'Overdue') + (i.note ? '. ' + i.note : '')
       : i.state === 'check' ? 'Not sure if this was paid' + (i.last ? '. ' + i.last : '')

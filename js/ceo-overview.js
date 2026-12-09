@@ -463,6 +463,16 @@
   }
   // "Needs you" as data: each item carries the Overview's row (row) and its
   // buttons (acts), plus plain-text who / tag / what for the home section.
+  // Is the "do it for me" assistant on? The switch arrives with the pipeline
+  // board (js/ceo-pipeline.js), so until that has loaded the buttons are absent.
+  // Urgent emails are mostly AHPRA / regulator mail that arrives in another
+  // mailbox and is the RSO's to answer. An assisted reply would go out from
+  // hello@, so it stays off until the owner asks for it and it has been checked
+  // against one real email (9 Dec 2026). The server side is built and tested.
+  var ASSIST_URGENT_EMAIL = false;
+  function assistOn() {
+    return !!(window.CeoAssist && typeof window.CeoAssist.open === 'function' && window.CeoPipeline && window.CeoPipeline.assistOn && window.CeoPipeline.assistOn());
+  }
   function needItems(d) {
     var N = d.needs || {};
     var R = (d.status && d.status.registration) || {};
@@ -483,7 +493,9 @@
       var replyOpen = { kind: 'whatsapp', attrs: waAttrs, ext: true, hint: 'Open the WhatsApp chat in DoubleTick' };
       items.push({
         who: x.name || 'Lead', tag: 'replied', what: '“' + clip(x.quote || '', 80) + '” ' + noteT, open: replyOpen,
-        acts: [{ label: 'Chat', act: 'whatsapp-chat', tone: 'ghost', attrs: waAttrs }].concat(primary ? [primary] : [], [{ label: 'Done', act: 'callback-done', tone: 'ghost', attrs: 'data-id="' + escAttr(x.id) + '"' }]),
+        acts: [{ label: 'Chat', act: 'whatsapp-chat', tone: 'ghost', attrs: waAttrs }].concat(primary ? [primary] : [],
+          assistOn() ? [{ label: 'Reply for me', act: 'assist-lead', tone: 'ghost', attrs: 'data-id="' + escAttr(x.id) + '" data-name="' + escAttr(x.name || '') + '"' }] : [],
+          [{ label: 'Done', act: 'callback-done', tone: 'ghost', attrs: 'data-id="' + escAttr(x.id) + '"' }]),
         row: {
         id: 'reply-' + x.id, name: x.name,
         title: esc(x.name || 'Lead') + ' <span class="ov-muted ov-small">replied “' + esc(clip(x.quote || '', 80)) + '”</span>',
@@ -533,7 +545,9 @@
         : ((u.case_id || u.user_id) ? { kind: 'candidate', attrs: 'data-case="' + escAttr(u.case_id || '') + '" data-user="' + escAttr(u.user_id || '') + '"', hint: 'Open the doctor' } : null);
       items.push({
         who: u.who || 'Unknown sender', tag: 'urgent email', what: clip(u.subject || '', 80) + (u.summary ? '. ' + clip(u.summary, 160) : ''), open: uOpen,
-        acts: ((u.case_id || u.user_id) ? [{ label: 'Open doctor', act: 'open-doctor', tone: '', attrs: 'data-case="' + escAttr(u.case_id || '') + '" data-user="' + escAttr(u.user_id || '') + '"' }] : []).concat([{ label: 'Handled', act: 'email-handled', tone: 'ghost', attrs: 'data-id="' + escAttr(u.id) + '"' }]),
+        acts: ((u.case_id || u.user_id) ? [{ label: 'Open doctor', act: 'open-doctor', tone: '', attrs: 'data-case="' + escAttr(u.case_id || '') + '" data-user="' + escAttr(u.user_id || '') + '"' }] : []).concat(
+          (assistOn() && ASSIST_URGENT_EMAIL) ? [{ label: 'Reply for me', act: 'assist-email', tone: 'ghost', attrs: 'data-id="' + escAttr(u.id) + '" data-name="' + escAttr(u.who || '') + '"' }] : [],
+          [{ label: 'Handled', act: 'email-handled', tone: 'ghost', attrs: 'data-id="' + escAttr(u.id) + '"' }]),
         row: {
         id: 'mail-' + u.id, name: u.who || '@', icon: '@', avCls: 'ov-red',
         title: esc(u.who || 'Unknown sender') + ' <span class="ov-muted ov-small">urgent email</span>',
@@ -781,6 +795,9 @@
         if (note == null || !String(note).trim()) return;
         return mutate(b, '/api/ceo/escalation/' + encodeURIComponent(id) + '/respond', { note: String(note).trim() }, 'Response sent, returned to RSO.');
       }
+      // The assistant drafts the reply; nothing is sent until Approve (js/ceo-assist.js).
+      case 'assist-email': if (assistOn()) window.CeoAssist.open({ kind: 'email', id: id, name: b.getAttribute('data-name') || 'Urgent email', task: 'Reply to this email' }); return;
+      case 'assist-lead': if (assistOn()) window.CeoAssist.open({ kind: 'lead', id: id, name: b.getAttribute('data-name') || 'Lead', task: 'Reply to them' }); return;
       case 'email-handled': return mutate(b, '/api/admin/va/incoming-questions/' + encodeURIComponent(id) + '/resolve', {}, 'Marked handled.', { fadeRow: true });
       case 'nudge': return mutate(b, '/api/admin/va/nudge', { user_id: user }, 'Nudge sent.');
       case 'nudge-all': return nudgeAll(b);

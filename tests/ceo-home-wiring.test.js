@@ -18,15 +18,15 @@ const code = stripComments(mod);
 
 describe('CEO Overview home section wiring', () => {
   it('loads the module and stylesheet with a cache buster, after both modules it reads from', () => {
-    expect(html).toContain('<script src="/js/ceo-home.js?v=20261209a"></script>');
+    expect(html).toContain('<script src="/js/ceo-home.js?v=20261210a"></script>');
     expect(html).toContain('<link rel="stylesheet" href="/css/ceo-home.css?v=20261209c" />');
     const i = (s) => html.indexOf(s);
     expect(i('/js/ceo-overview.js?v=')).toBeGreaterThan(-1);
     expect(i('/js/ceo-overview.js?v=')).toBeLessThan(i('/js/ceo-pipeline.js?v='));
     expect(i('/js/ceo-pipeline.js?v=')).toBeLessThan(i('/js/ceo-home.js?v='));
     // The modules it depends on were re-served under a new version with it.
-    expect(html).toContain('/js/ceo-overview.js?v=20261209c');
-    expect(html).toContain('/js/ceo-pipeline.js?v=20261209c');
+    expect(html).toContain('/js/ceo-overview.js?v=20261210a');
+    expect(html).toContain('/js/ceo-pipeline.js?v=20261210a');
   });
 
   it('mounts first in the Overview panel, above the pipeline folds and the folded Overview', () => {

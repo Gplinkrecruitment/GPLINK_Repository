@@ -262,6 +262,8 @@
     holding: function () { return formOpen(); },
     show: showFold,
     openLabel: function (p) { return openLabel(p); },
+    assistOn: function () { return assistOn(); },
+    assistFor: function (p) { return assistFor(p); },
     xeroUnpaid: function (i) { return isXeroUnpaid(i); },
     xeroConnect: XERO_CONNECT,
     xeroHome: XERO_HOME
@@ -659,9 +661,21 @@
   }
   // The buttons for one doctor: the next step, then Done, or Confirm and
   // Dismiss when an email find is waiting. Board cards and list rows share them.
+  // Is the "do it for me" assistant on? (js/ceo-assist.js loaded and the server
+  // has not switched it off with TASK_ASSISTANT_DISABLED.)
+  function assistOn() {
+    return !!(state.data && state.data.assist && state.data.assist.enabled && window.CeoAssist && typeof window.CeoAssist.open === 'function');
+  }
+  // May the assistant take this doctor's next step? Not an email find that
+  // still needs Confirm or Dismiss.
+  function assistFor(p) { return !!p && assistOn() && !/^find-/.test(String(p.id)); }
   function personActs(p) {
     var id = escAttr(p.id);
-    var acts = btn(esc(p.next || 'Open'), 'open', 'pl-sm' + (p.flag === 'red' ? ' pl-primary' : ''), 'data-id="' + id + '" title="' + escAttr(openLabel(p)) + '"');
+    var helped = assistFor(p);
+    var acts = btn(esc(p.next || 'Open'), 'open', 'pl-sm' + (p.flag === 'red' ? ' pl-primary' : ''), 'data-id="' + id + '" title="' + escAttr(helped ? 'The assistant drafts this for you to approve' : openLabel(p)) + '"');
+    // With the assistant on, the next step opens the assistant; the chat,
+    // thread or candidate page stays one press away.
+    if (helped && p.open && p.open.kind && p.open.kind !== 'none') acts += btn(p.open.kind === 'app' ? 'Open candidate' : p.open.kind === 'gmail' ? 'Open email' : 'Open chat', 'open-chat', 'pl-sm pl-ghost', 'data-id="' + id + '" title="' + escAttr(openLabel(p)) + '"');
     if (p.find && p.find.gmail_message_id) {
       var g = escAttr(p.find.gmail_message_id);
       acts += btn('Confirm', 'find-confirm', 'pl-sm pl-good', 'data-id="' + id + '" data-gm="' + g + '"') + btn('Dismiss', 'find-dismiss', 'pl-sm pl-ghost', 'data-gm="' + g + '"');
@@ -708,7 +722,10 @@
     var doc = i.state === 'not_invoiced' ? { note: '', acts: '' } : docBits(i, i.id);
     if (doc.note) sub.push(doc.note);
     var url = i.url || XERO_HOME;
-    var act = i.state === 'overdue' ? link('Chase', url, 'pl-sm pl-primary')
+    // Overdue, really owed and not on hold: the assistant drafts the chase.
+    var chase = i.state === 'overdue' && assistOn() && isXeroUnpaid(i) && !i.hold;
+    var act = chase ? btn('Chase payment', 'assist-invoice', 'pl-sm pl-primary', 'data-inv="' + escAttr(i.id) + '" title="The assistant drafts the email for you to approve"') + link('Xero', url, 'pl-sm pl-ghost')
+      : i.state === 'overdue' ? link('Chase', url, 'pl-sm pl-primary')
       : i.state === 'check' ? link('Check Xero', url, 'pl-sm')
       : i.state === 'decide' ? link('Decide', url, 'pl-sm')
       : i.state === 'not_invoiced' ? link('Raise invoice', XERO_HOME, 'pl-sm')
@@ -836,7 +853,36 @@
       return;
     }
     if ((o.kind === 'whatsapp' || o.kind === 'gmail') && /^https:\/\//.test(o.url || '')) { window.open(o.url, '_blank', 'noopener'); return; }
-    ATS.toast('No phone, chat or email on file for ' + (p.name || 'this person') + '. Use Done to note the next step.', 'error');
+    lookUpContact(p);
+  }
+  // Nothing to open for this doctor: look for their phone and email in what is
+  // already held (their WhatsApp chat, the app, enquiries, booked calls, their
+  // own emails). Found: saved, and the board is read again. Not found: say
+  // where it looked and offer a form to type them in.
+  function contactFormHtml(p, looked) {
+    return '<form class="pl-form pl-contact-form" data-pl-form="contact" data-id="' + escAttr(p.id) + '">' +
+      '<div class="pl-form-h">No phone or email on file for ' + esc(p.name || 'this person') + '</div>' +
+      (looked ? '<div class="pl-note">' + esc(looked) + '</div>' : '') +
+      '<label>Phone, with country code<input class="pl-input" name="phone" maxlength="40" placeholder="+44 …"></label>' +
+      '<label>Email<input class="pl-input" name="email" type="email" maxlength="200"></label>' +
+      '<div class="pl-btn-row">' + btn('Save', 'contact-save', 'pl-sm pl-primary', 'data-id="' + escAttr(p.id) + '"') + btn('Cancel', 'form-cancel', 'pl-sm pl-ghost') + '<span class="pl-form-err"></span></div></form>';
+  }
+  function lookUpContact(p) {
+    if (state.lookingUp) return;
+    state.lookingUp = true;
+    ATS.toast('Looking for ' + (p.name || 'their') + ' contact details…');
+    post(null, '/api/ceo/pipeline/person/' + encodeURIComponent(p.id) + '/contact', { find: true }).then(function (d) {
+      state.lookingUp = false;
+      if (d && d.ok && d.found) { ATS.toast(d.message || 'Found their details.'); load(true); return; }
+      closeForms();
+      var card = revealCard(p.id);
+      if (!card) { ATS.toast((d && d.message) || 'No phone or email on file for ' + (p.name || 'this person') + '.', 'error'); return; }
+      var acts = card.querySelector('.pl-acts');
+      if (acts) acts.hidden = true;
+      card.insertAdjacentHTML('beforeend', contactFormHtml(p, (d && d.ok && d.looked) || ''));
+      var first = card.querySelector('.pl-contact-form input');
+      if (first) first.focus();
+    });
   }
   function onClick(e) {
     var b = e.target.closest('[data-pl-act]');
@@ -853,7 +899,36 @@
       render();
       return;
     }
-    if (act === 'open') { openPerson(person(b.getAttribute('data-id'))); return; }
+    if (act === 'open') {
+      var op = person(b.getAttribute('data-id'));
+      // The next step goes to the assistant, which drafts it and waits for
+      // Approve. Switched off (or not loaded): what the button always did.
+      if (assistFor(op)) { window.CeoAssist.open({ kind: 'person', id: op.id, name: op.name, task: op.next || 'Follow up' }); return; }
+      openPerson(op);
+      return;
+    }
+    if (act === 'open-chat') { openPerson(person(b.getAttribute('data-id'))); return; }
+    if (act === 'assist-invoice') {
+      var ai = b.getAttribute('data-inv');
+      var aiRow = ((state.data && state.data.invoices) || []).filter(function (x) { return String(x.id) === String(ai); })[0] || {};
+      if (assistOn()) window.CeoAssist.open({ kind: 'invoice', id: ai, name: (aiRow.number || 'Invoice') + (aiRow.practice ? ' · ' + aiRow.practice : ''), task: 'Chase payment' });
+      else if (/^https:\/\//.test(aiRow.url || '')) window.open(aiRow.url, '_blank', 'noopener');
+      return;
+    }
+    if (act === 'contact-save') {
+      var cf = b.closest('form');
+      var cid = b.getAttribute('data-id');
+      var cphone = cf.elements.phone ? String(cf.elements.phone.value || '').trim() : '';
+      var cemail = cf.elements.email ? String(cf.elements.email.value || '').trim() : '';
+      if (!cphone && !cemail) { formErr(cf, 'Type a phone number or an email address.'); return; }
+      post(b, '/api/ceo/pipeline/person/' + encodeURIComponent(cid) + '/contact', { phone: cphone || null, email: cemail || null }).then(function (d) {
+        if (!d.ok) { formErr(cf, d.message || 'Could not save.'); return; }
+        ATS.toast(d.message || 'Saved.');
+        closeForms();
+        load(true);
+      });
+      return;
+    }
     if (act === 'form-cancel') { closeForms(); return; }
     if (act === 'add-open') {
       closeForms();
@@ -1110,7 +1185,7 @@
     var f = e.target.closest && e.target.closest('.pl-form');
     if (!f || !root() || !root().contains(f)) return;
     e.preventDefault();
-    var save = f.querySelector('[data-pl-act="add-save"],[data-pl-act="done-save"],[data-pl-act="find-confirm-yes"],[data-pl-act="owner-save"],[data-pl-act="fc-income-save"],[data-pl-act="hold-save"],[data-pl-act="doc-save"]');
+    var save = f.querySelector('[data-pl-act="add-save"],[data-pl-act="done-save"],[data-pl-act="find-confirm-yes"],[data-pl-act="owner-save"],[data-pl-act="fc-income-save"],[data-pl-act="hold-save"],[data-pl-act="doc-save"],[data-pl-act="contact-save"]');
     if (save) save.click();
   }
   function onKey(e) {

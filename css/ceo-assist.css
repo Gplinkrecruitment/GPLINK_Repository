@@ -1,0 +1,72 @@
+/* ============================================================================
+ * ceo-assist.css — the "do it for me, with my approval" panel (js/ceo-assist.js).
+ * Every class is ta-* (never an ad-/ads- prefix or suffix: the owner's ad
+ * blocker hides those). Colour, radius and font tokens come from the page's
+ * :root. Scoped to #taRoot, which sits on <body> above everything else.
+ * ========================================================================== */
+
+#taRoot { color: var(--text); font-family: var(--sans); }
+#taRoot button, #taRoot input, #taRoot select, #taRoot textarea { font: inherit; color: inherit; }
+#taRoot .ta-shade { position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 1200; }
+#taRoot .ta-panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(520px, 100vw); background: var(--bg-elevated); border-left: 1px solid var(--panel-border-hover); box-shadow: var(--shadow-lg); z-index: 1201; display: flex; flex-direction: column; }
+#taRoot .ta-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 16px 18px 12px; border-bottom: 1px solid var(--panel-border); }
+#taRoot .ta-title { font-size: 16px; font-weight: 600; letter-spacing: -.01em; }
+#taRoot .ta-task { font-size: 12.5px; color: var(--text-muted); margin-top: 2px; }
+#taRoot .ta-x { background: transparent; border: 0; font-size: 22px; line-height: 1; color: var(--text-muted); cursor: pointer; padding: 2px 6px; border-radius: 6px; }
+#taRoot .ta-x:hover { color: var(--text); background: rgba(255,255,255,.06); }
+#taRoot .ta-body { flex: 1; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 14px; }
+#taRoot .ta-foot { display: flex; gap: 8px; justify-content: flex-end; padding: 12px 18px; border-top: 1px solid var(--panel-border); }
+#taRoot .ta-foot:empty { display: none; }
+
+#taRoot .ta-summary { font-size: 14px; line-height: 1.5; padding: 10px 12px; border-radius: var(--radius); background: var(--blue-dim); border: 1px solid rgba(96,165,250,.3); }
+#taRoot .ta-summary.ta-ok { background: var(--green-dim); border-color: rgba(52,211,153,.3); }
+#taRoot .ta-summary.ta-bad { background: var(--red-dim); border-color: rgba(239,68,68,.35); color: #fecaca; }
+#taRoot .ta-wait { display: flex; align-items: center; gap: 10px; font-size: 14px; }
+#taRoot .ta-spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--panel-border-hover); border-top-color: var(--blue); animation: ta-turn .8s linear infinite; flex: none; }
+@keyframes ta-turn { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #taRoot .ta-spin { animation: none; } }
+
+#taRoot .ta-step { background: var(--panel); border: 1px solid var(--panel-border); border-radius: var(--radius); padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+#taRoot .ta-step-h { display: flex; align-items: center; gap: 8px; }
+#taRoot .ta-num { width: 20px; height: 20px; border-radius: 50%; background: var(--blue-dim); color: var(--blue); font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; flex: none; }
+#taRoot .ta-kind { font-size: 13px; font-weight: 600; }
+#taRoot .ta-to, #taRoot .ta-when { font-size: 12.5px; color: var(--text-muted); }
+#taRoot .ta-to b { color: var(--text); font-weight: 600; }
+#taRoot .ta-fields { display: flex; flex-wrap: wrap; gap: 8px; }
+#taRoot .ta-fields:empty { display: none; }
+#taRoot .ta-field { display: flex; flex-direction: column; gap: 4px; flex: 1 1 100%; min-width: 0; }
+#taRoot .ta-field.ta-short { flex: 1 1 130px; }
+#taRoot .ta-lbl { font-size: 11.5px; color: var(--text-muted); display: flex; justify-content: space-between; gap: 8px; }
+#taRoot .ta-count { font-family: var(--mono); font-size: 10.5px; color: var(--text-dim); }
+#taRoot .ta-input { width: 100%; box-sizing: border-box; background: var(--bg); border: 1px solid var(--panel-border-hover); border-radius: 8px; padding: 8px 10px; font-size: 13px; line-height: 1.5; }
+#taRoot textarea.ta-input { resize: vertical; min-height: 60px; }
+#taRoot .ta-input:focus { outline: none; border-color: var(--blue); }
+#taRoot .ta-preview { white-space: pre-wrap; font-size: 12.5px; line-height: 1.5; background: var(--bg); border: 1px dashed var(--panel-border-hover); border-radius: 8px; padding: 8px 10px; color: var(--text-muted); }
+#taRoot .ta-note { font-size: 12px; color: var(--text-muted); line-height: 1.5; }
+#taRoot .ta-dropped { color: #fde68a; }
+#taRoot .ta-reason { font-size: 13px; line-height: 1.5; }
+#taRoot .ta-link { font-family: var(--mono); font-size: 11.5px; color: var(--blue); word-break: break-all; }
+#taRoot .ta-points { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.6; }
+#taRoot .ta-again { border-top: 1px solid var(--panel-border); padding-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+#taRoot .ta-ask { font-size: 13px; line-height: 1.5; padding: 8px 10px; border-radius: 8px; background: var(--amber-dim); border: 1px solid rgba(251,191,36,.3); color: #fde68a; }
+#taRoot .ta-ask b { color: #fff; }
+#taRoot .ta-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#taRoot .ta-err { font-size: 12px; color: #fca5a5; }
+#taRoot .ta-err:empty { display: none; }
+
+#taRoot .ta-results { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+#taRoot .ta-res { display: flex; gap: 10px; font-size: 13px; line-height: 1.5; align-items: flex-start; }
+#taRoot .ta-mark { width: 20px; height: 20px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; flex: none; }
+#taRoot .ta-res.ta-ok .ta-mark { background: var(--green-dim); color: var(--green); }
+#taRoot .ta-res.ta-bad .ta-mark { background: var(--red-dim); color: #fca5a5; }
+#taRoot .ta-res.ta-skip { color: var(--text-muted); }
+#taRoot .ta-res.ta-skip .ta-mark { background: rgba(255,255,255,.06); }
+#taRoot .ta-a { color: var(--blue); }
+
+#taRoot .ta-btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--panel-border-hover); background: rgba(255,255,255,.04); color: var(--text); font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; }
+#taRoot .ta-btn:hover { background: rgba(255,255,255,.08); }
+#taRoot .ta-btn.ta-primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+#taRoot .ta-btn.ta-primary:hover { background: #3b8df6; }
+#taRoot .ta-btn.ta-ghost { background: transparent; border-color: transparent; color: var(--text-muted); }
+#taRoot .ta-btn.ta-ghost:hover { color: var(--text); background: rgba(255,255,255,.05); }
+#taRoot .ta-btn[disabled] { opacity: .45; cursor: default; pointer-events: none; }
