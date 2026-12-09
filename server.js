@@ -6832,6 +6832,7 @@ var ahpraUploadCheck = require('./lib/ahpra-upload-check.js');
 // AHPRA "registration granted" (Final Notice) detection/parsing + the two one-click drafts
 // (practice: engage a migration agent; GP: send passports). See handleAhpraRegistrationGranted.
 var ahpraRegGranted = require('./lib/ahpra-registration-granted.js');
+var complianceAckReply = require('./lib/ahpra-compliance-ack-reply.js');
 var registrationGrantedEmails = require('./lib/registration-granted-emails.js');
 // Visa stage: the one email that hands the doctor over to the migration agent. See _ensureAgentHandoverTask.
 var migrationAgentHandover = require('./lib/migration-agent-handover.js');
@@ -23981,7 +23982,7 @@ async function handleAhpraRegistrationGranted(input) {
         ? 'The schedule of conditions gives the doctor 30 days' + (effective ? ' from ' + fmt(effective) : '') + ' to acknowledge the conditions to the AHPRA Compliance Team' +
           (item.deadline ? ' (AHPRA deadline ' + fmt(item.deadline) + ')' : '') + '. The Compliance Team writes to the doctor, not to us, so ask the doctor: ' +
           'has the Compliance Team written, and has the acknowledgement been sent? A draft message is ready on this card. ' +
-          'When the doctor confirms, file the Compliance Team email they forward and mark this complete.'
+          'When the doctor replies that it is done (on the AHPRA portal or by email), this card closes itself. If they forward a Compliance Team email, file it.'
         : 'AHPRA conditions tracker (' + (regNumber || 'registration') + '). Due ' + fmt(item.due) + '.' +
           (item.key === 'renewal' ? ' Registration expires ' + fmt(expiry) + '.' : '') +
           (/_3m$|_5m$|_6m$|location/.test(item.key) && commencement ? ' Counted from commencement on ' + fmt(commencement) + '.' : ''),
@@ -26912,6 +26913,9 @@ async function _recordPracticeReplyFollowup(caseId, task, reply) {
   if (task && task.task_type === 'migration_agent') return _recordMigrationAgentReply(caseId, task, reply);
   // The handover card: the doctor and the agent talking to each other is not work for us.
   if (task && task.task_type === 'visa_stage') return _recordAgentHandoverReply(caseId, task, reply);
+  // The "have the AHPRA conditions been acknowledged?" card: the doctor's own word that it is
+  // done closes it (_recordComplianceAckReply checks it is that card; other followups return null).
+  if (task && task.task_type === 'followup') return _recordComplianceAckReply(caseId, task, reply);
   if (!task || task.task_type !== 'practice_pack_child' || !task.related_document_key) return null;
   // section_g auto-delivers and has no detail panel at all — nothing here can help it.
   if (task.related_document_key === 'section_g') return null;
@@ -27339,6 +27343,121 @@ async function _loadHandoverAttachment(doc, ctx) {
     return { buffer: Buffer.from(fileRes.data), mimeType: u.mime_type || (metaRes.data && metaRes.data.mimeType) || 'application/octet-stream', file_name: /\.[A-Za-z0-9]{2,5}$/.test(u.file_name || '') ? u.file_name : dName };
   }
   return null;
+}
+
+// ── Compliance acknowledgement card (registration granted): the doctor replied ─────────────
+/**
+ * The doctor replied on the "have the AHPRA conditions been acknowledged to the Compliance
+ * Team?" card. Until 2026-12-09 the reply was filed and the card stayed open and overdue, still
+ * saying "waiting on the doctor to reply" (Dr Obanimoh had answered that she acknowledged on her
+ * AHPRA portal and had no email to forward). Owner: accept the doctor's confirmation and close
+ * the card; the same for any future doctor who says something similar.
+ *
+ * Two-phase like its siblings: the "doctor replied" marker is written FIRST and always, then the
+ * reply is read. The card closes only when lib/ahpra-compliance-ack-reply.js shouldAutoClose
+ * agrees (from the doctor, a clear yes, quoted from their own words). With the AI off, over
+ * budget or unsure, the card stays open with the marker for the RSO to read. Never sends.
+ *
+ * @returns {Promise<Object|null>} the stored gp_reply metadata, or null when not this card
+ */
+async function _recordComplianceAckReply(caseId, task, reply) {
+  if (!isSupabaseDbConfigured() || !task || !task.id) return null;
+  reply = reply || {};
+  var res = await supabaseDbRequest('registration_tasks', 'select=metadata,status&id=eq.' + encodeURIComponent(task.id) + '&limit=1');
+  var row = (res.ok && Array.isArray(res.data) && res.data[0]) ? res.data[0] : null;
+  var meta = row ? row.metadata : null;
+  if (typeof meta === 'string') { try { meta = JSON.parse(meta); } catch (e) { meta = null; } }
+  if (!meta || typeof meta !== 'object') return null;
+  if (!meta.conditions_tracker || meta.tracker_key !== ahpraRegGranted.COMPLIANCE_ACK_KEY) return null;
+  var status = String((row && row.status) || '');
+  if (status === 'completed' || status === 'complete' || status === 'cancelled') return null;
+
+  var nowIso = new Date().toISOString();
+  var gm = (meta.gp_message && typeof meta.gp_message === 'object') ? meta.gp_message : {};
+  meta.gp_reply = { received_at: nowIso, message_id: reply.messageId || null, sender: String(reply.sender || ''), subject: String(reply.subject || ''), read_status: 'pending' };
+  var firstPatch = { metadata: meta, updated_at: nowIso };
+  if (status.indexOf('waiting') === 0) firstPatch.status = 'open';
+  await supabaseDbRequest('registration_tasks', 'id=eq.' + encodeURIComponent(task.id), { method: 'PATCH', body: firstPatch });
+
+  // The doctor's address is the account's own email, never the editable "To" box on the card.
+  var gpEmail = '';
+  try {
+    var caseRes = await supabaseDbRequest('registration_cases', 'select=user_id&id=eq.' + encodeURIComponent(caseId) + '&limit=1');
+    var gpUserId = (caseRes.ok && Array.isArray(caseRes.data) && caseRes.data[0]) ? caseRes.data[0].user_id : '';
+    if (gpUserId) {
+      var profRes = await supabaseDbRequest('user_profiles', 'select=email&user_id=eq.' + encodeURIComponent(gpUserId) + '&limit=1');
+      gpEmail = (profRes.ok && Array.isArray(profRes.data) && profRes.data[0]) ? String(profRes.data[0].email || '') : '';
+    }
+  } catch (e) { gpEmail = ''; }
+
+  var verdict = await _readComplianceAckReply(task, reply, gm);
+  var decision = complianceAckReply.shouldAutoClose(verdict, { sender: reply.sender, gpEmail: gpEmail, replyText: reply.text });
+
+  // Re-read so a concurrent write on the card (the RSO sending another message) is not clobbered.
+  var res2 = await supabaseDbRequest('registration_tasks', 'select=metadata,status&id=eq.' + encodeURIComponent(task.id) + '&limit=1');
+  var row2 = (res2.ok && Array.isArray(res2.data) && res2.data[0]) ? res2.data[0] : null;
+  var meta2 = row2 ? row2.metadata : null;
+  if (typeof meta2 === 'string') { try { meta2 = JSON.parse(meta2); } catch (e) { meta2 = null; } }
+  if (!meta2 || typeof meta2 !== 'object') meta2 = meta;
+  var status2 = String((row2 && row2.status) || status);
+  var doneIso = new Date().toISOString();
+  meta2.gp_reply = Object.assign({}, meta2.gp_reply || meta.gp_reply, {
+    read_status: verdict ? 'read' : 'unread',
+    acknowledged: verdict ? verdict.acknowledged : null,
+    how: verdict ? verdict.how : '',
+    quote: verdict ? verdict.quote : '',
+    summary: verdict ? verdict.summary : '',
+    auto_close: decision.close, auto_close_reason: decision.reason
+  });
+  var patch = { metadata: meta2, updated_at: doneIso };
+  var closing = decision.close && status2 !== 'completed' && status2 !== 'cancelled';
+  if (closing) {
+    meta2.ack_confirmed = { confirmed_at: doneIso, source: 'doctor_reply', how: verdict.how || '', quote: verdict.quote || '', message_id: reply.messageId || null };
+    patch.status = 'completed';
+    patch.completed_at = doneIso;
+    patch.completed_by = 'system:doctor_confirmed';
+  }
+  await supabaseDbRequest('registration_tasks', 'id=eq.' + encodeURIComponent(task.id), { method: 'PATCH', body: patch });
+  if (closing) {
+    await _logCaseEvent(caseId, task.id, 'status_change', 'Doctor confirmed the AHPRA conditions are acknowledged, card closed',
+      complianceAckReply.closeNote(verdict) + (verdict.quote ? ' In their words: "' + verdict.quote + '"' : ''), 'system').catch(function () {});
+  } else if (verdict && verdict.summary) {
+    await _logCaseEvent(caseId, task.id, 'note', 'Doctor replied about the AHPRA conditions, needs a read', verdict.summary, 'system').catch(function () {});
+  }
+  return meta2.gp_reply;
+}
+
+// Ask the model what the doctor said about their own acknowledgement. Returns the parsed verdict
+// or null (AI unconfigured, over budget, timed out, junk) — null never closes anything.
+async function _readComplianceAckReply(task, reply, gm) {
+  var apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) return null;
+  var withinBudget = true;
+  try { withinBudget = await checkAnthropicBudget(); } catch (e) { withinBudget = true; }
+  if (!withinBudget) return null;
+  var msgs = complianceAckReply.buildAckReplyMessages({ replyText: reply.text || '', requestText: (gm && gm.bodyText) || '' });
+  if (!msgs.replyText) return null;
+  var controller = new AbortController();
+  var timer = setTimeout(function () { controller.abort(); }, 30000);
+  try {
+    var aiResp = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST', signal: controller.signal,
+      headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: SUGGEST_REPLY_MODEL, max_tokens: 500, system: msgs.system, messages: [{ role: 'user', content: msgs.userText }] }),
+    });
+    clearTimeout(timer);
+    if (!aiResp.ok) { console.warn('[compliance-ack-reply] AI request failed', aiResp.status, 'for task', task.id); return null; }
+    var aiData = await aiResp.json();
+    if (aiData.usage) {
+      recordAnthropicSpend(aiData.usage.input_tokens || 0, aiData.usage.output_tokens || 0,
+        aiData.usage.cache_read_input_tokens || 0, aiData.usage.cache_creation_input_tokens || 0);
+    }
+    return complianceAckReply.parseAckReplyResult((aiData.content && aiData.content[0] && aiData.content[0].text) || '');
+  } catch (aiErr) {
+    clearTimeout(timer);
+    console.warn('[compliance-ack-reply] AI read error:', aiErr.message, 'for task', task.id);
+    return null;
+  }
 }
 
 // ── Migration-agent card (registration granted): the practice replied ──────────────────────

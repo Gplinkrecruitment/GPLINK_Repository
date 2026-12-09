@@ -2900,14 +2900,24 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
     var lastOut=null;thread.forEach(function(m){if(m.direction==='outbound')lastOut=m;});
     var h='<div class="ops-expand-section">';
     if(task.status==='completed'||task.status==='complete'){
-      h+='<div style="background:#f0fdf4;border:1px solid #86efac;border-radius:8px;padding:8px 12px;font-size:11px"><span style="color:#15803d">✅ Done — the doctor has confirmed the conditions were acknowledged to the Compliance Team.</span></div>';
+      var ac=(meta.ack_confirmed&&typeof meta.ack_confirmed==='object')?meta.ack_confirmed:null;
+      var acHow=ac?({portal:' on the AHPRA portal',email:' by email to the Compliance Team',form:' on a form'}[ac.how]||''):'';
+      h+='<div style="background:#f0fdf4;border:1px solid #86efac;border-radius:8px;padding:8px 12px;font-size:11px"><span style="color:#15803d">'+(ac&&ac.source==='doctor_reply'
+        ?'✅ Closed automatically. The doctor confirmed the conditions were acknowledged'+esc(acHow)+'.'+(ac.quote?' In their words: “'+esc(ac.quote)+'”':'')
+        :'✅ Done — the doctor has confirmed the conditions were acknowledged'+(ac?esc(acHow):' to the Compliance Team')+'.')+'</span></div>';
       if(thread.length)h+=opsRenderThread(thread);
       h+='</div>';
       return h;
     }
     h+='<div style="background:#eff6ff;border:1px solid #3b82f6;border-radius:8px;padding:8px 12px;margin-bottom:10px;font-size:12px;color:#1d4ed8;line-height:1.5">'+esc(task.description||'Ask the doctor whether the AHPRA Compliance Team has written and whether the conditions have been acknowledged.')+(meta.ack_deadline?' <strong>AHPRA deadline: '+esc(fmtD(meta.ack_deadline))+'.</strong>':'')+'</div>';
-    if(lastOut){
-      h+='<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Message sent '+esc(fmtDT(lastOut.created_at))+'. Waiting on the doctor to reply. When they confirm, file the Compliance Team email they forward and mark this complete.</div>';
+    // The doctor's latest reply, when it came after our last message: say so (the line used to read
+    // "waiting on the doctor to reply" with their answer sitting right underneath it).
+    var lastIn=null;thread.forEach(function(m){if(m.direction==='inbound')lastIn=m;});
+    var gr=(meta.gp_reply&&typeof meta.gp_reply==='object')?meta.gp_reply:null;
+    if(lastIn&&(!lastOut||new Date(lastIn.created_at)>new Date(lastOut.created_at))){
+      h+='<div style="background:#fffbeb;border:1px solid #fcd34d;border-radius:8px;padding:8px 12px;margin-bottom:8px;font-size:12px;color:#92400e;line-height:1.5"><strong>The doctor replied '+esc(fmtDT(lastIn.created_at))+'.</strong> '+(gr&&gr.summary?esc(gr.summary)+' ':'')+'Read the reply below. If they say the acknowledgement is done (on the AHPRA portal or by email), mark this complete.</div>';
+    }else if(lastOut){
+      h+='<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Message sent '+esc(fmtDT(lastOut.created_at))+'. Waiting on the doctor to reply. When they reply that it is done (on the AHPRA portal or by email), this card closes itself.</div>';
     }
     h+='<div class="ops-whatsapp-composer">';
     h+='<div class="ops-expand-label">'+(lastOut?'Send another message to the doctor':'Message to the doctor — review, edit, then send')+'</div>';
