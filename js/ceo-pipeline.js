@@ -19,7 +19,10 @@
  *         /person/:id/expected-start and /api/ceo/income-expectation (forecast),
  *         /person/:id/payment-hold ("Payments on hold" under the forecast:
  *         put on hold until something happens, change, remove, confirm one the
- *         12-hourly reader found; lib/payment-hold.js).
+ *         12-hourly reader found; lib/payment-hold.js),
+ *         /api/ceo/xero/invoice/:id/doctor ("Name the doctor" on an invoice
+ *         Xero names nobody on; Confirm or Change one the 12-hourly reader
+ *         named; lib/invoice-doctor-resolver.js).
  * The income forecast (payload.forecast, lib/income-forecast.js) is drawn as an
  * inline SVG stacked bar chart under the money tiles.
  * No alert/confirm/prompt: every input is an inline form.
@@ -40,6 +43,7 @@
   var OWNER_STATUS = '/api/ceo/xero/invoice/';
   var EXPECTED_START = '/expected-start';
   var PAYMENT_HOLD = '/payment-hold';
+  var INVOICE_DOCTOR = '/doctor';
   var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   var INCOME_EXPECTATION = '/api/ceo/income-expectation';
   var FC_KIND_ORDER = ['overdue', 'invoiced', 'plan', 'second_half', 'to_invoice', 'manual'];
@@ -466,11 +470,48 @@
     var head = '<div class="pl-fc-dh"><b>' + esc(fcBucketTitle(b)) + '</b> <span class="pl-mono">' + esc(money(b.total)) + '</span> <span class="pl-muted">· ' + esc(plural(items.length, 'payment')) + '</span></div>';
     if (!items.length) return head + '<div class="pl-small pl-dim">Nothing expected here.</div>';
     return head + '<div class="pl-rows">' + items.map(function (it) {
+      var doc = docBits(it, it.invoice_id);
       return '<div class="pl-row pl-fc-item"><i class="pl-fc-sw pl-fc-sw-' + fcKind(it.kind) + '"></i><div class="pl-main">' +
         '<div class="pl-t"><span class="pl-mono">' + esc(money(it.amount_inc_gst)) + '</span> &nbsp;' + esc(it.doctor || 'No doctor named') +
         (it.from ? ' <span class="pl-muted">· ' + esc(it.from) + '</span>' : '') + ' ' + pill(it.confidence || 'unknown', CONF_TONE[it.confidence] || 'grey') + '</div>' +
-        '<div class="pl-s">' + (it.invoice_number ? '<span class="pl-mono pl-dim">' + esc(it.invoice_number) + '</span> · ' : '') + esc(kindLabel(f, it.kind)) + ' · ' + esc(it.basis || '') + '</div></div></div>';
+        '<div class="pl-s">' + (it.invoice_number ? '<span class="pl-mono pl-dim">' + esc(it.invoice_number) + '</span> · ' : '') + esc(kindLabel(f, it.kind)) + ' · ' + esc(it.basis || '') +
+        (doc.note && it.doctor ? ' · ' + doc.note : '') + '</div></div>' +
+        (doc.acts ? '<div class="pl-row-acts pl-doc-acts">' + doc.acts + '</div>' : '') + '</div>';
     }).join('') + '</div>';
+  }
+  /* ---------- which doctor an invoice is for (lib/invoice-doctor-resolver.js) ----------
+   * An invoice Xero names nobody on gets a "Name the doctor" button. One the
+   * 12-hourly reader named says where it read that, with Confirm and Change.
+   * x is an invoice row or a forecast line; inv is the Xero invoice id. */
+  var NAMED_FROM = { email: 'email', whatsapp: 'WhatsApp', zoom: 'a Zoom summary', board: 'the board', invoice: 'the invoice text' };
+  function docBits(x, inv) {
+    var out = { note: '', acts: '' };
+    if (!x || !inv || /^plan-/.test(String(inv))) return out;
+    var n = x.named || null;
+    var id = 'data-inv="' + escAttr(inv) + '"';
+    if (!x.doctor && !x.person_id) {
+      if (n && n.guess) out.note = '<span class="pl-ambertxt">might be ' + esc(n.guess) + ', check</span>';
+      out.acts = btn('Name the doctor', 'doc-open', 'pl-sm', id);
+    } else if (n && x.person_id && n.by === 'live-refresh') {
+      var who = id + ' data-person="' + escAttr(x.person_id) + '"';
+      out.note = '<span class="pl-ambertxt"' + (n.quote ? ' title="' + escAttr(n.quote) + '"' : '') + '>named from ' + esc(NAMED_FROM[n.source] || 'messages') + ', check it</span>';
+      out.acts = btn('Confirm', 'doc-confirm', 'pl-sm pl-good', who + ' title="Yes, this is the right doctor."') + btn('Change', 'doc-open', 'pl-sm pl-ghost', who);
+    } else if (n && x.person_id) {
+      out.acts = btn('Change doctor', 'doc-open', 'pl-sm pl-ghost', id + ' data-person="' + escAttr(x.person_id) + '"');
+    }
+    return out;
+  }
+  function docFormHtml(inv, current) {
+    var id = escAttr(inv);
+    var people = ((state.data && state.data.people) || []).filter(function (p) { return p && p.id && p.name && !/^find-/.test(String(p.id)); })
+      .slice().sort(function (a, b) { return String(a.name).localeCompare(String(b.name)); });
+    return '<form class="pl-form pl-doc-form" data-pl-form="doc" data-inv="' + id + '">' +
+      '<label class="pl-doc-pick">Which doctor is this invoice for?<select class="pl-input" name="person_id"><option value="">Pick a doctor on the board</option>' +
+      people.map(function (p) { return '<option value="' + escAttr(p.id) + '"' + (current && String(current) === String(p.id) ? ' selected' : '') + '>' + esc(p.name + (p.practice ? ' · ' + p.practice : '')) + '</option>'; }).join('') + '</select></label>' +
+      '<label>Or someone not on the board<input class="pl-input" name="name" maxlength="120" placeholder="Dr …"></label>' +
+      '<label>Their practice (optional)<input class="pl-input" name="practice" maxlength="200"></label>' +
+      '<div class="pl-btn-row">' + btn('Save', 'doc-save', 'pl-sm pl-primary', 'data-inv="' + id + '"') + btn('Cancel', 'form-cancel', 'pl-sm pl-ghost') +
+      (current ? btn('Remove the doctor', 'doc-clear', 'pl-sm pl-ghost', 'data-inv="' + id + '"') : '') + '<span class="pl-form-err"></span></div></form>';
   }
   function fcDoctors(f) {
     var ds = f.doctors || [];
@@ -578,6 +619,9 @@
   }
   function fcSelect(key) {
     if (!state.data || !state.data.forecast || state.fcSel === key) return;
+    // A "Name the doctor" form open on a line in the list stays put.
+    var det0 = document.getElementById('pl-fc-detail');
+    if (det0 && det0.querySelector('.pl-form')) return;
     state.fcSel = key;
     var el = root();
     if (!el) return;
@@ -621,6 +665,10 @@
     if (p.find && p.find.gmail_message_id) {
       var g = escAttr(p.find.gmail_message_id);
       acts += btn('Confirm', 'find-confirm', 'pl-sm pl-good', 'data-id="' + id + '" data-gm="' + g + '"') + btn('Dismiss', 'find-dismiss', 'pl-sm pl-ghost', 'data-gm="' + g + '"');
+    } else if (p.named_from && p.named_from.invoice_id) {
+      // A doctor the 12-hourly reader added because an invoice turned out to be theirs.
+      var nf = 'data-inv="' + escAttr(p.named_from.invoice_id) + '"' + (p.named_from.quote ? ' title="' + escAttr(p.named_from.quote) + '"' : '');
+      acts += btn('Confirm', 'doc-confirm', 'pl-sm pl-good', nf + ' data-person="' + id + '"') + btn('Not this doctor', 'doc-clear', 'pl-sm pl-ghost', nf);
     } else {
       acts += btn('Done', 'done-open', 'pl-sm pl-ghost', 'data-id="' + id + '"');
     }
@@ -656,6 +704,9 @@
     else if (i.hold) sub.push(esc(i.due || 'on hold') + (i.hold.set_by === 'live-refresh' ? ' <span class="pl-ambertxt">(read from messages, check it)</span>' : ''));
     else if (i.due) sub.push('due ' + esc(i.due));
     if (i.last) sub.push('<span class="pl-dim">' + esc(i.last) + '</span>');
+    // Which doctor it is for: name them, or check the one the reader named.
+    var doc = i.state === 'not_invoiced' ? { note: '', acts: '' } : docBits(i, i.id);
+    if (doc.note) sub.push(doc.note);
     var url = i.url || XERO_HOME;
     var act = i.state === 'overdue' ? link('Chase', url, 'pl-sm pl-primary')
       : i.state === 'check' ? link('Check Xero', url, 'pl-sm')
@@ -665,6 +716,7 @@
       : link('Open', url, 'pl-sm pl-ghost');
     if (isXeroUnpaid(i)) act += btn('Paid outside Xero', 'owner-open', 'pl-sm pl-ghost', 'data-inv="' + escAttr(i.id) + '"');
     if (i.state === 'xero_fix') act += btn('Undo', 'owner-undo', 'pl-sm pl-ghost', 'data-inv="' + escAttr(i.id) + '"');
+    act += doc.acts;
     return '<div class="pl-row' + (i.state === 'xero_fix' ? ' pl-row-fix' : '') + '" data-inv-row="' + escAttr(i.id || '') + '"><div class="pl-avatar pl-av-' + st[1] + '">$</div><div class="pl-main">' +
       '<div class="pl-t"><span class="pl-mono">' + (i.amount == null ? '<span class="pl-muted">amount ?</span>' : esc(money(i.amount))) + '</span> &nbsp;' + esc(i.practice || 'Unknown practice') +
       (i.who ? ' <span class="pl-muted">(' + esc(i.who) + ')</span>' : '') + ' ' + pill(st[0], st[1]) + '</div>' +
@@ -963,6 +1015,39 @@
       });
       return;
     }
+    // Which doctor an invoice is for: the inline form opens under the line.
+    if (act === 'doc-open') {
+      closeForms();
+      var drow = b.closest('.pl-row');
+      if (!drow || !root().contains(drow)) return;
+      var dacts = drow.querySelector('.pl-row-acts');
+      if (dacts) dacts.hidden = true;
+      drow.insertAdjacentHTML('afterend', docFormHtml(b.getAttribute('data-inv'), b.getAttribute('data-person') || ''));
+      var dfirst = drow.nextElementSibling && drow.nextElementSibling.querySelector('select[name="person_id"]');
+      if (dfirst) dfirst.focus();
+      return;
+    }
+    if (act === 'doc-save' || act === 'doc-confirm' || act === 'doc-clear') {
+      var dinv = b.getAttribute('data-inv');
+      var dform = b.closest('form');
+      var dbody2;
+      if (act === 'doc-clear') dbody2 = { clear: true };
+      else if (act === 'doc-confirm') dbody2 = { person_id: b.getAttribute('data-person') };
+      else {
+        var dname = String((dform.elements.name && dform.elements.name.value) || '').trim();
+        var dpick = String((dform.elements.person_id && dform.elements.person_id.value) || '');
+        if (!dname && !dpick) { formErr(dform, 'Pick the doctor, or type their name.'); return; }
+        dbody2 = dname ? { name: dname, practice: String((dform.elements.practice && dform.elements.practice.value) || '').trim() || null } : { person_id: dpick };
+      }
+      if (!dinv) return;
+      post(b, OWNER_STATUS + encodeURIComponent(dinv) + INVOICE_DOCTOR, dbody2).then(function (d) {
+        if (!d.ok) { if (dform) formErr(dform, d.message || 'Could not save.'); else ATS.toast('Failed: ' + (d.message || 'could not save'), 'error'); return; }
+        ATS.toast(act === 'doc-confirm' ? 'Confirmed. ' + (d.message || '') : (d.message || 'Saved.'));
+        if (dform) closeForms();
+        load(true);
+      });
+      return;
+    }
     if (act === 'banner-close') { state.xeroBanner = null; render(); return; }
     if (act === 'xero-sync') {
       if (state.syncing) return;
@@ -1025,7 +1110,7 @@
     var f = e.target.closest && e.target.closest('.pl-form');
     if (!f || !root() || !root().contains(f)) return;
     e.preventDefault();
-    var save = f.querySelector('[data-pl-act="add-save"],[data-pl-act="done-save"],[data-pl-act="find-confirm-yes"],[data-pl-act="owner-save"],[data-pl-act="fc-income-save"],[data-pl-act="hold-save"]');
+    var save = f.querySelector('[data-pl-act="add-save"],[data-pl-act="done-save"],[data-pl-act="find-confirm-yes"],[data-pl-act="owner-save"],[data-pl-act="fc-income-save"],[data-pl-act="hold-save"],[data-pl-act="doc-save"]');
     if (save) save.click();
   }
   function onKey(e) {

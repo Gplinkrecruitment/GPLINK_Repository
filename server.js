@@ -11860,7 +11860,7 @@ async function respondServerError(res, err, context) {
 // live refresh (lib/pipeline-live-refresh.js), so the refresh works on exactly
 // the people the owner sees. Every read degrades to [] so the board still
 // draws the app's own people when a table is missing.
-// Returns { board, rows (pipeline_people), events (pipeline_events) }.
+// Returns { board, rows (pipeline_people), events (pipeline_events), invoices (xero_invoices) }.
 async function loadCeoPipelineBoard(nowMs, tz) {
   var plLib = require('./lib/ceo-pipeline.js');
   var plRows = function (p) { return p.then(function (r) { return (r && r.ok && Array.isArray(r.data)) ? r.data : []; }, function () { return []; }); };
@@ -11890,7 +11890,9 @@ async function loadCeoPipelineBoard(nowMs, tz) {
     scheduled_calls: plSched, doubletick_messages: plDt, xero_invoices: plInvoices, email_contract_finds: plFinds,
     pipeline_sync_state: plSync, income_expectations: plExpect, nowMs: nowMs, tz: tz
   });
-  return { board: plBoard, rows: plPeople, events: plEvents };
+  // invoices: the raw Xero mirror rows, for lib/invoice-doctor-resolver.js
+  // (already read above, so it costs the refresh no extra query).
+  return { board: plBoard, rows: plPeople, events: plEvents, invoices: plInvoices };
 }
 
 // The 12-hourly live refresh of that board: reads each doctor's recent email
@@ -11913,6 +11915,10 @@ async function runCeoPipelineLiveRefresh(opts) {
     extractEmailMeta: extractEmailMeta,
     doubletick: DOUBLETICK_API_KEY ? { fetch: fetch, baseUrl: DOUBLETICK_BASE_URL, apiKey: DOUBLETICK_API_KEY, wabaNumber: HAZEL_WHATSAPP_NUMBER } : null,
     read: lrLib.createAnthropicReader({ apiKey: ANTHROPIC_API_KEY, model: lrModel, url: ANTHROPIC_MESSAGES_URL, checkBudget: checkAnthropicBudget, recordSpend: recordAnthropicSpend }),
+    // The same reader asked a different question: which doctor is an invoice
+    // for, when Xero names nobody on it (lib/invoice-doctor-resolver.js).
+    readInvoiceDoctor: String(process.env.INVOICE_DOCTOR_RESOLVER_DISABLED || '').trim().toLowerCase() === 'true' ? null
+      : lrLib.createAnthropicReader({ apiKey: ANTHROPIC_API_KEY, model: lrModel, url: ANTHROPIC_MESSAGES_URL, checkBudget: checkAnthropicBudget, recordSpend: recordAnthropicSpend, system: require('./lib/invoice-doctor-resolver.js').SYSTEM_PROMPT }),
     tz: lrTz,
     timeBudgetMs: lrOpts.timeBudgetMs,
     force: lrOpts.force === true,
@@ -86352,7 +86358,8 @@ Return ONLY valid JSON with no markdown formatting:
         /^\/api\/ceo\/pipeline\/person\/[^/]+\/done$/.test(pathname) || /^\/api\/ceo\/pipeline\/email-find\/[^/]+\/dismiss$/.test(pathname) ||
         /^\/api\/ceo\/pipeline\/person\/[^/]+\/expected-start$/.test(pathname) || pathname === '/api/ceo/income-expectation' ||
         /^\/api\/ceo\/pipeline\/person\/[^/]+\/payment-hold$/.test(pathname) ||
-        /^\/api\/ceo\/xero\/invoice\/[^/]+\/owner-status$/.test(pathname)))) {
+        /^\/api\/ceo\/xero\/invoice\/[^/]+\/owner-status$/.test(pathname) ||
+        /^\/api\/ceo\/xero\/invoice\/[^/]+\/doctor$/.test(pathname)))) {
     if (!isSupabaseDbConfigured()) { sendJson(res, 503, { ok: false, message: 'Requires Supabase.' }); return; }
     var plCtx = requireCeoSession(req, res);
     if (!plCtx) return;
@@ -86695,6 +86702,24 @@ Return ONLY valid JSON with no markdown formatting:
         message: osStatus === null ? osNo + ': back to what Xero says.' : osStatus === 'paid_outside_xero' ? osNo + ' marked paid outside Xero.' : osStatus === 'not_owed' ? osNo + ' marked not owed.' : osNo + ' marked to chase.' });
       return;
     }
+
+    // POST /api/ceo/xero/invoice/:invoiceId/doctor {person_id} | {name, practice?} | {clear: true}
+    // Which doctor an invoice is for, when Xero names nobody on it (owner
+    // 9 Dec 2026). Links the invoice to a board doctor (adding them when they
+    // are not on the board), or takes the doctor off again. Only
+    // xero_invoices.pipeline_person_id is written, which the Xero sync never
+    // sends for these invoices. The owner's choice is recorded (by: 'owner')
+    // so the 12-hourly reader never overrides it. All logic and validation:
+    // lib/invoice-doctor-resolver.js handleOwnerInvoiceDoctor.
+    var plDoctorM = pathname.match(/^\/api\/ceo\/xero\/invoice\/([^/]+)\/doctor$/);
+    if (plDoctorM) {
+      var idBody = await plReadBody();
+      if (!idBody) return;
+      var idOut = await require('./lib/invoice-doctor-resolver.js').handleOwnerInvoiceDoctor(
+        { sb: supabaseDbRequest, by: plBy, nowMs: Date.now(), rowForKey: plRowForKey }, decodeURIComponent(plDoctorM[1]), idBody);
+      sendJson(res, idOut.status, idOut.json);
+      return;
+    }
   }
 
   // ── Xero (read-only) — CEO Overview "Pipeline & money" board ─────────────
@@ -86900,7 +86925,7 @@ Return ONLY valid JSON with no markdown formatting:
     var lrCronOut = await runCeoPipelineLiveRefresh({ timeBudgetMs: 230000 });
     var lrCd = lrCronOut.detail || {};
     res.gpCronDetail = lrCronOut.ok
-      ? ('checked ' + (lrCd.checked || 0) + ' of ' + (lrCd.due || 0) + ' due, updated ' + (lrCd.updated || 0) + (lrCd.remaining ? ', ' + lrCd.remaining + ' left' : '') + (lrCd.errors ? ', ' + lrCd.errors + ' failed' : ''))
+      ? ('checked ' + (lrCd.checked || 0) + ' of ' + (lrCd.due || 0) + ' due, updated ' + (lrCd.updated || 0) + (lrCd.remaining ? ', ' + lrCd.remaining + ' left' : '') + (lrCd.errors ? ', ' + lrCd.errors + ' failed' : '') + (lrCd.invoices_named ? ', ' + lrCd.invoices_named + ' invoice(s) named' : ''))
       : ('error: ' + String(lrCronOut.error || '').slice(0, 200));
     sendJson(res, lrCronOut.ok ? 200 : 500, lrCronOut);
     return;
@@ -86938,7 +86963,7 @@ Return ONLY valid JSON with no markdown formatting:
     var lrNd = lrNowOut.detail || {};
     sendJson(res, 200, Object.assign({}, lrNowOut, {
       message: lrNowOut.ok
-        ? 'Checked ' + (lrNd.checked || 0) + ' doctor' + (lrNd.checked === 1 ? '' : 's') + ': ' + (lrNd.updated || 0) + ' card' + (lrNd.updated === 1 ? '' : 's') + ' updated.' + (lrNd.remaining ? ' ' + lrNd.remaining + ' still to check, press again.' : '')
+        ? 'Checked ' + (lrNd.checked || 0) + ' doctor' + (lrNd.checked === 1 ? '' : 's') + ': ' + (lrNd.updated || 0) + ' card' + (lrNd.updated === 1 ? '' : 's') + ' updated.' + (lrNd.invoices_named ? ' Worked out the doctor for ' + lrNd.invoices_named + ' invoice' + (lrNd.invoices_named === 1 ? '' : 's') + '.' : '') + (lrNd.remaining ? ' ' + lrNd.remaining + ' still to check, press again.' : '')
         : 'The check failed: ' + lrNowOut.error
     }));
     return;

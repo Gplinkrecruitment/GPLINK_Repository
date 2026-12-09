@@ -14,8 +14,8 @@ const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\
 
 describe('CEO pipeline board wiring', () => {
   it('loads the module and stylesheet with a cache buster, after the Overview module', () => {
-    expect(html).toContain('/js/ceo-pipeline.js?v=20261209b');
-    expect(html).toContain('/css/ceo-pipeline.css?v=20261209b');
+    expect(html).toContain('/js/ceo-pipeline.js?v=20261209c');
+    expect(html).toContain('/css/ceo-pipeline.css?v=20261209c');
     expect(html.indexOf('/js/ceo-overview.js?v=')).toBeLessThan(html.indexOf('/js/ceo-pipeline.js?v='));
   });
 
@@ -107,6 +107,39 @@ describe('CEO pipeline board wiring', () => {
     const holdCode = mod.slice(mod.indexOf('function holdLine'), mod.indexOf('function fcIncomeForm'));
     expect(holdCode.length).toBeGreaterThan(500);
     expect(holdCode).not.toMatch(/[—–]/);
+  });
+
+  it('lets the owner name the doctor on an invoice Xero names nobody on, inline (2026-12-09)', () => {
+    // Same endpoint family as "Paid outside Xero", served by the board block.
+    expect(mod).toContain("var INVOICE_DOCTOR = '/doctor';");
+    expect(mod).toContain('OWNER_STATUS + encodeURIComponent(dinv) + INVOICE_DOCTOR');
+    expect(server).toContain('/^\\/api\\/ceo\\/xero\\/invoice\\/([^/]+)\\/doctor$/');
+    expect(server).toContain("require('./lib/invoice-doctor-resolver.js').handleOwnerInvoiceDoctor(");
+    // On invoice rows and on the forecast's lines.
+    expect(mod).toContain('var doc = docBits(it, it.invoice_id);');
+    expect(mod).toContain("docBits(i, i.id)");
+    expect(mod).toContain('Name the doctor');
+    expect(mod).toContain('Which doctor is this invoice for?');
+    expect(mod).toContain('Or someone not on the board');
+    expect(mod).toContain(", check it</span>'");
+    expect(mod).toContain("'>named from ' + esc(NAMED_FROM[n.source] || 'messages')");
+    expect(mod).toContain("might be ' + esc(n.guess) + ', check");
+    for (const act of ['doc-open', 'doc-save', 'doc-confirm', 'doc-clear']) expect(mod).toContain("'" + act + "'");
+    // Pick from the board's doctors, or type someone else.
+    expect(mod).toContain('<select class="pl-input" name="person_id">');
+    expect(mod).toContain('{ person_id: dpick }');
+    expect(mod).toContain('{ clear: true }');
+    // Enter saves; the form survives the 60 s redraw and a hover over another bar.
+    expect(mod).toContain('[data-pl-act="doc-save"]');
+    expect(mod).toContain("if (det0 && det0.querySelector('.pl-form')) return;");
+    expect(mod).toContain('class="pl-form pl-doc-form"');
+    expect(css).toContain('.pl-doc-form');
+    // A doctor the reader added gets Confirm / Not this doctor on their card.
+    expect(mod).toContain("p.named_from && p.named_from.invoice_id");
+    expect(mod).toContain('Not this doctor');
+    const docCode = mod.slice(mod.indexOf('var NAMED_FROM'), mod.indexOf('function fcDoctors'));
+    expect(docCode.length).toBeGreaterThan(800);
+    expect(docCode).not.toMatch(/[—–]/);
   });
 
   it('never uses browser dialogs', () => {

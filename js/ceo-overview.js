@@ -517,6 +517,17 @@
         open: eOpen
       } });
     });
+    // Only the newest three escalations are listed (lib/ceo-overview.js). Say
+    // how many more are waiting: resolving one brings the next one up, which
+    // otherwise looks as if Resolve did nothing (owner, 9 Dec 2026).
+    var escMore = (Number(R.escalated) || 0) - escs.length;
+    if (escMore > 0) {
+      items.push({
+        who: escMore + ' more escalation' + (escMore === 1 ? '' : 's') + ' waiting', tag: '', what: 'Only the newest ' + escs.length + ' are listed. When you resolve one, the next one moves up.', open: null,
+        acts: [{ label: 'See them all', act: 'rso-tab', tone: 'ghost' }],
+        row: { id: 'esc-more', name: 'RSO', icon: '+', avCls: 'ov-amber', title: esc(escMore + ' more escalation' + (escMore === 1 ? '' : 's') + ' waiting'), sub: esc('Only the newest ' + escs.length + ' are listed. When you resolve one, the next one moves up.'), open: null }
+      });
+    }
     urgent.forEach(function (u) {
       var uOpen = u.gmail_url ? { kind: 'url', attrs: 'data-url="' + escAttr(u.gmail_url) + '"', ext: true, hint: 'Open the email in Gmail' }
         : ((u.case_id || u.user_id) ? { kind: 'candidate', attrs: 'data-case="' + escAttr(u.case_id || '') + '" data-user="' + escAttr(u.user_id || '') + '"', hint: 'Open the doctor' } : null);
@@ -761,7 +772,10 @@
         if (!window.confirm('Mark ' + (b.getAttribute('data-name') || 'this lead') + ' as "do not call"? Hayley will never ring them again (chase emails stop too).')) return;
         return mutate(b, '/api/ceo/leads/' + encodeURIComponent(id) + '/hazel', { action: 'do_not_call' }, 'Marked do not call.');
       case 'callback-done': return mutate(b, '/api/ceo/leads/' + encodeURIComponent(id) + '/callback-done', {}, 'Marked done.', { fadeRow: true });
-      case 'esc-resolve': return mutate(b, '/api/ceo/escalation/' + encodeURIComponent(id) + '/resolve', {}, 'Escalation resolved.', { fadeRow: true });
+      case 'esc-resolve': return mutate(b, '/api/ceo/escalation/' + encodeURIComponent(id) + '/resolve', {}, (function () {
+        var left = Math.max(0, (Number(((state.data || {}).status || {}).registration && state.data.status.registration.escalated) || 0) - 1);
+        return 'Escalation resolved. ' + (left ? left + ' still waiting.' : 'None left.');
+      })(), { fadeRow: true });
       case 'esc-respond': {
         var note = window.prompt('Reply to the RSO (goes back on the task):');
         if (note == null || !String(note).trim()) return;
@@ -882,7 +896,7 @@
       }
       ATS.toast((d && d.message && typeof d.message === 'string' && opts.useServerMessage) ? d.message : okMsg);
       b.textContent = label;
-      if (opts.fadeRow) { var r = b.closest('.ov-row'); if (r) r.classList.add('ov-done'); }
+      if (opts.fadeRow) { var r = b.closest('.ov-row'); if (r) r.classList.add('ov-done'); var hr = b.closest('.hm-row'); if (hr) hr.classList.add('hm-done'); }
       if (!opts.noRefetch) refetch(); else b.disabled = false;
       return d;
     });

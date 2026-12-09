@@ -142,3 +142,7 @@
 @media (prefers-reduced-motion: reduce) {
   #homeRoot .hm-btn, .hm-fold-s::before { transition: none; }
 }
+
+/* A row just resolved: fades until the list reloads, so the click visibly did something. */
+.hm-row.hm-done { opacity: .35; transition: opacity .3s; }
+.hm-row.hm-done .hm-who { text-decoration: line-through; }
