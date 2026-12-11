@@ -5170,7 +5170,10 @@
           '</div>'
         : '';
       var action = '';
-      if (item.mode === 'request_institution') {
+      if (item.status === 'ahpra_confirmed') {
+        // AHPRA wrote to say it has this, so there is nothing left to upload or request.
+        action = '<div style="color:var(--gp-green-ink,#15803d);font-size:13px;font-weight:600;">✓ AHPRA has confirmed they received this. Nothing more to do.</div>';
+      } else if (item.mode === 'request_institution') {
         if (item.status === 'requested') {
           action = '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--gp-green-ink,#15803d);font-size:13px;font-weight:600;">' +
             '<span>✓ Marked as requested — we will confirm receipt with AHPRA.</span>' +

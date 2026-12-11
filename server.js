@@ -263,6 +263,7 @@ aiTextSafety.installAnthropicRequestGuard(globalThis);
 const agreementVariants = require('./lib/agreement-variants.js');
 const ahpraConflictLetterLib = require('./lib/ahpra-conflict-letter.js');
 const { buildConflictLetterEmail, isConflictLetterConfirmation, shouldEnsureConflictLetter, isConflictOfInterestItem, isConflictFollowupEmail, splitOutConflictItems } = ahpraConflictLetterLib;
+const ahpraS80Confirm = require('./lib/ahpra-s80-confirm.js');
 const onboardingNudge = require('./lib/onboarding-nudge.js');
 const dropoffNudges = require('./lib/dropoff-nudges.js');
 const docAiReview = require('./lib/doc-ai-review.js');
@@ -3045,6 +3046,8 @@ async function _completeConflictLetterFromCc(task, caseId, emailMeta, currentMsg
       detail: 'From: ' + (emailMeta.sender || '') + ' to ' + (emailMeta.to || ''), actor: 'system:practice_cc' }]
   }).catch(function () {});
   console.log('[conflict-letter] Auto-closed task', task.id, '— practice_cc confirmation from', emailMeta.sender);
+  // The confirm-receipt reply to AHPRA waits for the conflict statement; this may have been the last item.
+  _queueS80ReplyCheck(caseId || task.case_id);
   return true;
 }
 
@@ -5817,6 +5820,46 @@ async function _createAhpraS80Bundle(gpCase, emailMeta, currentMsgId, extraction
     }
   }
 
+  // Already tracked: an officer's reply quotes the original notice underneath, so reading it again
+  // lists the same documents a second time. Dr Hatice Akkas (2026-12-08): AHPRA's "I acknowledge
+  // the receipt of the employment letters…" email re-listed the Certificate of Good Standing and
+  // the SPPA-00 under its quoted history, and a second "needs review" tray repeated both while the
+  // first copies were still open. Leave out any item that matches one still being worked on (or
+  // one AHPRA already confirmed) for the same application. Not on the deliberate paths (the
+  // 6-card "Send to GP" and the manual ingest pass force): there the RSO chose to make them.
+  var alreadyTracked = [];
+  if (!opts.force && items.length > 0) {
+    try {
+      var exRes = await supabaseDbRequest('registration_tasks',
+        'select=id,title,status,metadata&case_id=eq.' + encodeURIComponent(gpCase.id) +
+        '&task_type=eq.ahpra_action_item&order=created_at.asc&limit=300');
+      var exRows = (exRes.ok && Array.isArray(exRes.data)) ? exRes.data : [];
+      if (exRows.length) {
+        var keptItems = [];
+        // What the officer wrote THIS time: a finished item named here is a chase, not an echo.
+        var newOfficerText = ahpraS80.stripQuotedReply(emailMeta.bodyText || '');
+        items.forEach(function (it) {
+          var hit = ahpraS80Confirm.findTrackedDuplicate(it, exRows, { reference: reference, newText: newOfficerText, messageId: currentMsgId || null });
+          if (hit) alreadyTracked.push({ title: String(it.title || ''), task_id: hit.id, task_title: hit.title || '' });
+          else keptItems.push(it);
+        });
+        items = keptItems;
+      }
+    } catch (e) { console.error('[AHPRA] s80 already-tracked check failed (creating every item):', e && e.message); }
+    if (alreadyTracked.length) {
+      try {
+        await _logCaseEvent(gpCase.id, alreadyTracked[0].task_id, 'note', 'AHPRA email repeats items already being handled',
+          'Not added again: ' + alreadyTracked.map(function (a) { return a.task_title || a.title; }).join('; ') +
+          (items.length ? '. New items still go to the review tray.' : '. Nothing new to add.'),
+          'ahpra_email_pipeline', { gmail_message_id: currentMsgId || null });
+      } catch (e) { /* non-critical */ }
+      if (items.length === 0) {
+        console.log('[AHPRA] s80 notice ' + (currentMsgId || '') + ' only repeats ' + alreadyTracked.length + ' open item(s) — no new tray');
+        return { created: 0, skipped: true, reason: 'already_tracked', tracked: alreadyTracked };
+      }
+    }
+  }
+
   // Fail loud: if reading produced nothing, still create one tray entry from the
   // raw letter so the notice is never silently dropped.
   if (items.length === 0) {
@@ -5942,6 +5985,247 @@ async function _createAhpraS80Bundle(gpCase, emailMeta, currentMsgId, extraction
 
   console.log('[AHPRA] Created s80 holding-tray bundle ' + bundleId + ' with ' + created + ' item(s) for case ' + gpCase.id);
   return { created: created, bundleId: bundleId, deadline: deadline, reference: reference || null, skipped: false, emailsQueued: emailsQueued };
+}
+
+// ── s80: AHPRA says it already has an item → close it ──
+// Dr Hatice Akkas (2026-12-08): she emailed her employer letters straight to the AHPRA officer,
+// who replied "I acknowledge the receipt of the employment letters from your employers and can
+// confirm that you meet the ELS via PLAB." The employment-letters item stayed open, still asking
+// the team to check and send a letter AHPRA already had. Every email from AHPRA is now read
+// against the items still being worked on, and an item the officer says was received, accepted
+// or is no longer needed is closed, with the officer's own words kept as the reason.
+// Only AHPRA's new text is read (the quoted notice underneath would "confirm" nothing but repeat
+// the asks), and an item closes only when the words the model quotes really are in that text.
+var S80_CONFIRM_HINT_RE = /receiv|receipt|acknowledg|sighted|accept|satisf|\bmeets?\b|\bmet\b|no longer|not required|confirm/i;
+
+async function _s80ConfirmModelCall(promptText) {
+  if (!process.env.ANTHROPIC_API_KEY) return null;
+  if (!(await checkAnthropicBudget())) { console.log('[AHPRA] s80 confirmation check skipped — daily AI budget reached'); return null; }
+  var controller = new AbortController();
+  var timer = setTimeout(function () { controller.abort(); }, 30000);
+  try {
+    var res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: AHPRA_S80_EXTRACT_MODEL,
+        max_tokens: 1000,
+        thinking: { type: 'disabled' },
+        system: ahpraS80Confirm.CONFIRMATION_SYSTEM,
+        messages: [{ role: 'user', content: promptText }]
+      })
+    });
+    var data = await res.json();
+    if (data && data.usage) {
+      recordAnthropicSpend(data.usage.input_tokens || 0, data.usage.output_tokens || 0,
+        data.usage.cache_read_input_tokens || 0, data.usage.cache_creation_input_tokens || 0);
+    }
+    return (data && data.content && data.content[0] && data.content[0].text) || '';
+  } finally { clearTimeout(timer); }
+}
+
+function _s80TaskMeta(t) {
+  var m = t && t.metadata;
+  if (typeof m === 'string') { try { m = JSON.parse(m); } catch (e) { m = null; } }
+  return (m && typeof m === 'object') ? m : {};
+}
+
+async function _resolveS80ItemsFromOfficerEmail(gpCase, emailMeta, currentMsgId) {
+  var out = { resolved: [], checked: 0 };
+  if (!gpCase || !gpCase.id || !emailMeta) return out;
+  var caseId = gpCase.id;
+  var newText = ahpraS80.stripQuotedReply(emailMeta.bodyText || '');
+  if (!newText || !S80_CONFIRM_HINT_RE.test(newText)) return out;
+
+  var s80Res = await supabaseDbRequest('registration_tasks',
+    'select=*&case_id=eq.' + encodeURIComponent(caseId) + '&task_type=eq.ahpra_action_item&order=created_at.asc&limit=300');
+  var clRes = await supabaseDbRequest('registration_tasks',
+    'select=*&case_id=eq.' + encodeURIComponent(caseId) + '&task_type=eq.ahpra_conflict_letter&order=created_at.desc&limit=20');
+  var candidates = [];
+  ((s80Res.ok && Array.isArray(s80Res.data)) ? s80Res.data : []).forEach(function (t) {
+    var m = _s80TaskMeta(t);
+    if (!m.s80 || m.review_status !== 'active' || m.mode === 'reply' || m.ahpra_confirmed) return;
+    if (t.status === 'cancelled') return;
+    // Finished items are asked about too: a document the doctor asked an institution to send shows
+    // "completed" once she taps "Mark as requested", and one the team sent is completed on sending,
+    // but AHPRA has not yet said it has either. Confirming them keeps the reply from asking again.
+    candidates.push({ task: t, kind: 's80', id: t.id, title: t.title || '', what: m.detail || t.description || '' });
+  });
+  ((clRes.ok && Array.isArray(clRes.data)) ? clRes.data : []).forEach(function (t) {
+    if (t.status === 'completed' || t.status === 'complete' || t.status === 'cancelled') return;
+    candidates.push({ task: t, kind: 'conflict', id: t.id,
+      title: 'Conflict-of-interest statement from the supervising practice',
+      what: t.description || 'A statement from the supervisor on how the conflict of interest will be managed.' });
+  });
+  if (!candidates.length) return out;
+  out.checked = candidates.length;
+
+  var promptItems = candidates.map(function (c) { return { id: c.id, title: c.title, what: c.what }; });
+  var raw = null;
+  try {
+    raw = await _s80ConfirmModelCall(ahpraS80Confirm.buildConfirmationPrompt({ items: promptItems, subject: emailMeta.subject || '', bodyText: newText }));
+  } catch (e) { console.error('[AHPRA] s80 confirmation check failed:', e && e.message); return out; }
+  if (!raw) return out;
+  var hits = ahpraS80Confirm.parseConfirmation(raw, { items: promptItems, bodyText: newText });
+  if (!hits.length) return out;
+
+  var nowIso = new Date().toISOString();
+  var officer = { name: '', email: String(emailMeta.sender || '').replace(/^.*<([^>]+)>.*$/, '$1').trim() };
+  var nameMatch = String(emailMeta.sender || '').match(/^\s*"?([^"<]+?)"?\s*</);
+  if (nameMatch) officer.name = nameMatch[1].trim();
+  for (var i = 0; i < hits.length; i++) {
+    var hit = hits[i];
+    var cand = candidates.find(function (c) { return c.id === hit.id; });
+    if (!cand) continue;
+    var t = cand.task;
+    var m = _s80TaskMeta(t);
+    var confirmation = { at: nowIso, gmail_message_id: currentMsgId || null, evidence: hit.evidence, officer: officer, subject: String(emailMeta.subject || '').slice(0, 300) };
+    var patch = { updated_at: nowIso, metadata: null };
+    if (cand.kind === 'conflict') {
+      patch.metadata = Object.assign({}, m, { confirmed_at: nowIso, confirmed_via: 'ahpra_confirmation', confirmed_gmail_message_id: currentMsgId || null, ahpra_confirmed: confirmation });
+    } else {
+      patch.metadata = Object.assign({}, m, { ahpra_confirmed: confirmation });
+    }
+    if (t.status !== 'completed') {
+      patch.status = 'completed';
+      patch.completed_at = nowIso;
+      patch.completed_by = 'system:ahpra_confirmation';
+    }
+    var pr = await supabaseDbRequest('registration_tasks', 'id=eq.' + encodeURIComponent(t.id), { method: 'PATCH', body: patch });
+    if (!pr || !pr.ok) { console.error('[AHPRA] could not close AHPRA-confirmed item', t.id); continue; }
+    out.resolved.push({ id: t.id, title: t.title || cand.title, evidence: hit.evidence, kind: cand.kind });
+    // Keep AHPRA's email on the item it closed, so the team can open it from there.
+    try {
+      await supabaseDbRequest('task_messages', '', { method: 'POST', body: [{
+        task_id: t.id, case_id: caseId, direction: 'inbound', channel: 'email',
+        sender: emailMeta.sender || '', recipient: emailMeta.to || '', cc: emailMeta.cc || null,
+        subject: emailMeta.subject || '', body_text: String(emailMeta.bodyText || '').substring(0, 50000),
+        body_html: emailMeta.bodyHtml || null,
+        rfc822_message_id: emailMeta.rfc822MessageId || null, rfc822_references: emailMeta.rfc822References || null,
+        gmail_message_id: currentMsgId || '', gmail_thread_id: t.gmail_thread_id || emailMeta.threadId || null,
+        is_document_delivery: false, created_at: nowIso
+      }] });
+    } catch (e) { /* non-critical */ }
+    try {
+      await _logCaseEvent(caseId, t.id, t.status !== 'completed' ? 'completed' : 'note',
+        t.status !== 'completed' ? 'AHPRA confirmed it has this — closed' : 'AHPRA confirmed it has this',
+        (t.title || cand.title) + '. AHPRA wrote: "' + hit.evidence + '"', 'system:ahpra_confirmation',
+        { gmail_message_id: currentMsgId || null });
+    } catch (e) { /* non-critical */ }
+  }
+  if (out.resolved.length) {
+    console.log('[AHPRA] officer email ' + (currentMsgId || '') + ' confirmed ' + out.resolved.length + ' item(s) on case ' + caseId + ' — closed');
+    try { await _maybeCreateS80CombinedReplies(caseId); } catch (e) { console.error('[AHPRA] reply check after confirmation failed:', e && e.message); }
+  }
+  return out;
+}
+
+// ── s80: the single "Reply to AHPRA to confirm receipt", once the whole notice is done ──
+// It used to appear the moment the doctor's institution-request items were all marked, whatever
+// else the notice still needed. Dr Hatice Akkas (2026-12-08) tapped "Mark as requested" on her one
+// such item (a Certificate of Good Standing from Turkey) and the team got a draft telling AHPRA
+// "the requested items have now been actioned" while the amended SPPA-00, the employer letters and
+// the supervisor's conflict-of-interest statement were all still outstanding. Now every item on
+// the notice must be dealt with and no conflict letter may be open (ahpraS80Confirm.combinedReplyDecision).
+// Called after anything that can finish an item; safe to call any number of times.
+async function _maybeCreateS80CombinedReplies(caseId, opts) {
+  opts = opts || {};
+  var out = { created: [] };
+  if (!caseId || !isSupabaseDbConfigured()) return out;
+  var rowsRes = await supabaseDbRequest('registration_tasks',
+    'select=*&case_id=eq.' + encodeURIComponent(caseId) + '&task_type=eq.ahpra_action_item&order=created_at.asc&limit=300');
+  var rows = (rowsRes.ok && Array.isArray(rowsRes.data)) ? rowsRes.data : [];
+  var bundles = {};
+  rows.forEach(function (t) {
+    var m = _s80TaskMeta(t);
+    if (!m.s80 || !m.bundle_id) return;
+    if (opts.bundleId && m.bundle_id !== opts.bundleId) return;
+    t.metadata = m;
+    (bundles[m.bundle_id] = bundles[m.bundle_id] || []).push(t);
+  });
+  var bundleIds = Object.keys(bundles);
+  if (!bundleIds.length) return out;
+  var clRes = await supabaseDbRequest('registration_tasks',
+    'select=id,status&case_id=eq.' + encodeURIComponent(caseId) + '&task_type=eq.ahpra_conflict_letter&limit=20');
+  var conflictLetterOpen = ((clRes.ok && Array.isArray(clRes.data)) ? clRes.data : []).some(function (t) {
+    return t.status !== 'completed' && t.status !== 'complete' && t.status !== 'cancelled';
+  });
+  var gpFullName = null;
+  for (var b = 0; b < bundleIds.length; b++) {
+    var bid = bundleIds[b];
+    var items = bundles[bid];
+    var decision = ahpraS80Confirm.combinedReplyDecision({ bundleItems: items, conflictLetterOpen: conflictLetterOpen });
+    if (!decision.create) continue;
+    // Re-check immediately before inserting to narrow the double-fire race (two completions
+    // landing together both passing the decision above).
+    var recheck = await supabaseDbRequest('registration_tasks',
+      'select=id,status,metadata&case_id=eq.' + encodeURIComponent(caseId) + '&task_type=eq.ahpra_action_item&limit=300');
+    var replyNow = ((recheck.ok && Array.isArray(recheck.data)) ? recheck.data : []).some(function (t) {
+      var m = _s80TaskMeta(t);
+      return m.bundle_id === bid && m.mode === 'reply' && (t.status !== 'cancelled' || !m.withdrawn_premature);
+    });
+    if (replyNow) continue;
+    if (gpFullName === null) {
+      gpFullName = '';
+      try {
+        var cRes = await supabaseDbRequest('registration_cases', 'select=user_id&id=eq.' + encodeURIComponent(caseId) + '&limit=1');
+        var uid = (cRes.ok && Array.isArray(cRes.data) && cRes.data[0]) ? cRes.data[0].user_id : null;
+        if (uid) {
+          var pRes = await supabaseDbRequest('user_profiles', 'select=first_name,last_name&user_id=eq.' + encodeURIComponent(uid) + '&limit=1');
+          var p = (pRes.ok && Array.isArray(pRes.data) && pRes.data[0]) ? pRes.data[0] : {};
+          gpFullName = [(p.first_name || ''), (p.last_name || '')].join(' ').trim();
+        }
+      } catch (e) { /* the draft falls back to "the applicant" */ }
+    }
+    var anchor = decision.requestedItems[0];
+    var am = anchor.metadata || {};
+    var draft = ahpraS80.buildCombinedReplyDraft({
+      gpFullName: gpFullName,
+      reference: am.reference || '',
+      threadSubject: am.thread_subject || '',
+      officerName: (am.officer && am.officer.name) || '',
+      requestedItems: decision.requestedItems.map(function (t) { return { title: t.title, institution: (t.metadata && t.metadata.institution) || '' }; }),
+      uploadItems: decision.uploadItems.map(function (t) { return { title: t.title }; })
+    });
+    var replyTask = await _createRegTask(caseId, {
+      task_type: 'ahpra_action_item',
+      title: 'Reply to AHPRA to confirm receipt',
+      description: 'Every item on this AHPRA notice is done. Review the draft and send it on the original AHPRA thread.',
+      priority: 'high',
+      status: 'open',
+      due_date: anchor.ahpra_deadline || null,
+      related_stage: 'ahpra',
+      ahpra_deadline: anchor.ahpra_deadline || null,
+      gmail_thread_id: anchor.gmail_thread_id || '',
+      source_trigger: 's80_combined_reply',
+      metadata: {
+        s80: true,
+        bundle_id: bid,
+        reference: am.reference || null,
+        review_status: 'active',
+        owner: 'team',
+        mode: 'reply',
+        kind: 'reply',
+        detail: draft.body,
+        draft: draft,
+        thread_subject: am.thread_subject || '',
+        original_email: am.original_email || null,
+        officer: am.officer || null
+      },
+      _actor: 'system'
+    });
+    if (replyTask && replyTask.id) out.created.push({ id: replyTask.id, bundle_id: bid });
+    else console.error('[AHPRA] Combined-reply task insert failed for bundle ' + bid + ' (case ' + caseId + ')');
+  }
+  return out;
+}
+
+// Fire-and-forget form for completion paths whose response must not wait on (or fail because of)
+// the reply check.
+function _queueS80ReplyCheck(caseId, opts) {
+  if (!caseId) return;
+  _maybeCreateS80CombinedReplies(caseId, opts).catch(function (e) { console.error('[AHPRA] reply check failed:', e && e.message); });
 }
 
 // ── s80: one email per GP-owned action item, staggered 1 minute apart ──
@@ -7873,6 +8157,12 @@ async function processGmailNotification(emailAddress, notifiedHistoryId, options
           }
         }
       }
+      // An AHPRA reply on a thread we track is filed here and never reaches the AHPRA step below,
+      // so check it for "we have received …" now (the same check the AHPRA step runs).
+      if (earlyResponseMatched && earlyGpCase && earlyGpCase.id && isAhpraSender(emailMeta.sender)) {
+        try { await _resolveS80ItemsFromOfficerEmail(earlyGpCase, emailMeta, currentMsgId); }
+        catch (rsEarlyErr) { console.error('[Gmail] AHPRA confirmation check (thread reply) error:', rsEarlyErr.message); }
+      }
       if (earlyResponseMatched) continue;
 
       // ── AHPRA "practice uploads": document from a sender we could not place by address ──
@@ -8070,6 +8360,7 @@ async function processGmailNotification(emailAddress, notifiedHistoryId, options
                 }]
               }).catch(function () {});
               console.log('[conflict-letter] Auto-closed task', _cloTask.id, '— practice_cc confirmation from', emailMeta.sender);
+              _queueS80ReplyCheck(_cloTask.case_id);
               _conflictLetterClosed = true;
             }
           }
@@ -8512,6 +8803,12 @@ async function processGmailNotification(emailAddress, notifiedHistoryId, options
           }
         }
         if (isAhpra) {
+          // First: does AHPRA say it already has any item we are still chasing? Closing those
+          // before the notice reader runs means a reply that also re-lists them makes no new task.
+          if (gpCase && gpCase.id) {
+            try { await _resolveS80ItemsFromOfficerEmail(gpCase, emailMeta, currentMsgId); }
+            catch (rsErr) { console.error('[Gmail] AHPRA confirmation check error:', rsErr.message); }
+          }
           try { await _processAhpraEmail(emailMeta, currentMsgId, gpCase, ahpraProcessOpts); }
           catch (ahErr) { console.error('[Gmail] AHPRA email processing error:', ahErr.message); }
         }
@@ -23257,7 +23554,8 @@ async function _processAhpraEmail(emailMeta, sourceMsgId, preMatchedCase, opts) 
         _s80ConflictOnly = !!(_s80Bundle && _s80Bundle.reason === 'conflict_handled_by_letter');
         if (_s80Bundle && !_s80ConflictOnly && (_s80Bundle.created > 0 || _s80Bundle.skipped)) {
           console.log('[AHPRA Email] request_from_gp -> s80 Who/How review tray:', JSON.stringify(_s80Bundle));
-          await _logCaseEvent(caseId, null, 'system', 'AHPRA email received — documents requested',
+          await _logCaseEvent(caseId, null, 'system',
+            _s80Bundle.reason === 'already_tracked' ? 'AHPRA email received — only items already being worked on' : 'AHPRA email received — documents requested',
             triage.summary, 'ahpra_email_pipeline', { officer_email: triage.officer_email || emailMeta.sender });
           return; // tray created — do NOT also create the lumped ahpra_correspondence card
         }
@@ -72057,6 +72355,8 @@ Return ONLY valid JSON with no markdown formatting:
         else status = 'todo';
       }
       if (t.status === 'completed' && status === 'todo') status = (m.mode === 'request_institution') ? 'requested' : 'approved';
+      // AHPRA itself told us it has this (lib/ahpra-s80-confirm.js): nothing left for anyone to do.
+      if (m.ahpra_confirmed) status = 'ahpra_confirmed';
       s80Items.push({
         id: t.id,
         title: t.title || '',
@@ -72109,77 +72409,24 @@ Return ONLY valid JSON with no markdown formatting:
       const m = (t.metadata && typeof t.metadata === 'object') ? t.metadata : {};
       return m.s80 && m.bundle_id === mcMeta.bundle_id;
     });
-    const replyExists = bundleTasks.some(function (t) { const m = t.metadata || {}; return m.mode === 'reply'; });
+    // A live reply (not one the team removed) means the confirm-receipt email is already being
+    // written; un-marking an item under it would make that email wrong.
+    const replyExists = bundleTasks.some(function (t) { const m = t.metadata || {}; return m.mode === 'reply' && t.status !== 'cancelled'; });
     if (!mcDone && replyExists) { sendJson(res, 409, { ok: false, message: 'The reply to AHPRA is already in progress and can no longer be changed.' }); return; }
+    if (!mcDone && mcMeta.ahpra_confirmed) { sendJson(res, 409, { ok: false, message: 'AHPRA has already confirmed it received this.' }); return; }
     mcMeta.gp_marked_complete_at = mcDone ? new Date().toISOString() : null;
     await supabaseDbRequest('registration_tasks', 'id=eq.' + encodeURIComponent(mcTaskId), {
       method: 'PATCH', body: { status: mcDone ? 'completed' : 'waiting_on_gp', metadata: mcMeta, completed_by: mcDone ? 'gp' : null, completed_at: mcDone ? new Date().toISOString() : null, updated_at: new Date().toISOString() }
     });
-    // Reflect this change locally for the all-complete check.
-    bundleTasks.forEach(function (t) { if (t.id === mcTaskId) t.metadata = mcMeta; });
+    // The team's "Reply to AHPRA to confirm receipt" is made only once EVERY item on the notice is
+    // dealt with (and no conflict-of-interest letter is still open), not as soon as this doctor's
+    // own institution requests are marked. See _maybeCreateS80CombinedReplies.
     let replyCreated = false;
-    if (mcDone && !replyExists) {
-      const requestItems = bundleTasks.filter(function (t) {
-        const m = t.metadata || {};
-        return m.owner === 'gp' && m.mode === 'request_institution' && m.review_status === 'active' && t.status !== 'cancelled';
-      });
-      const allDone = requestItems.length > 0 && requestItems.every(function (t) { return t.metadata && t.metadata.gp_marked_complete_at; });
-      if (allDone) {
-        // Re-check immediately before inserting to narrow the double-fire race
-        // (two near-simultaneous mark-complete calls both passing the earlier guard).
-        const recheck = await supabaseDbRequest('registration_tasks', 'select=metadata&case_id=eq.' + encodeURIComponent(mcTask.case_id) + '&task_type=eq.ahpra_action_item&limit=200');
-        const replyNow = (recheck.ok && Array.isArray(recheck.data) ? recheck.data : []).some(function (t) {
-          const m = (t.metadata && typeof t.metadata === 'object') ? t.metadata : {};
-          return m.bundle_id === mcMeta.bundle_id && m.mode === 'reply';
-        });
-        if (!replyNow) {
-          const uploadItems = bundleTasks.filter(function (t) {
-            const m = t.metadata || {};
-            return m.owner === 'gp' && m.mode === 'upload' && m.upload && m.upload.status === 'approved';
-          });
-          const profRes = await supabaseDbRequest('user_profiles', 'select=first_name,last_name&user_id=eq.' + encodeURIComponent(s80UserId) + '&limit=1');
-          const prof = (profRes.ok && Array.isArray(profRes.data) && profRes.data[0]) ? profRes.data[0] : {};
-          const gpFullName = [(prof.first_name || ''), (prof.last_name || '')].join(' ').trim();
-          const draft = ahpraS80.buildCombinedReplyDraft({
-            gpFullName: gpFullName,
-            reference: mcMeta.reference || '',
-            threadSubject: mcMeta.thread_subject || '',
-            officerName: (mcMeta.officer && mcMeta.officer.name) || '',
-            requestedItems: requestItems.map(function (t) { return { title: t.title, institution: (t.metadata && t.metadata.institution) || '' }; }),
-            uploadItems: uploadItems.map(function (t) { return { title: t.title }; })
-          });
-          const replyTask = await _createRegTask(mcTask.case_id, {
-            task_type: 'ahpra_action_item',
-            title: 'Reply to AHPRA to confirm receipt',
-            description: 'All of the GP\'s institution-request items are done. Review the draft and send it on the original AHPRA thread.',
-            priority: 'high',
-            status: 'open',
-            due_date: mcTask.ahpra_deadline || null,
-            related_stage: 'ahpra',
-            ahpra_deadline: mcTask.ahpra_deadline || null,
-            gmail_thread_id: mcTask.gmail_thread_id || '',
-            source_trigger: 's80_combined_reply',
-            metadata: {
-              s80: true,
-              bundle_id: mcMeta.bundle_id,
-              reference: mcMeta.reference || null,
-              review_status: 'active',
-              owner: 'team',
-              mode: 'reply',
-              kind: 'reply',
-              detail: draft.body,
-              draft: draft,
-              thread_subject: mcMeta.thread_subject || '',
-              original_email: mcMeta.original_email || null
-            },
-            _actor: 'system'
-          });
-          // Only claim success if the insert actually produced a row — otherwise the
-          // GP would be told "we'll reply" when no team task exists.
-          if (replyTask && replyTask.id) replyCreated = true;
-          else console.error('[AHPRA] Combined-reply task insert failed for bundle ' + mcMeta.bundle_id + ' (case ' + mcTask.case_id + ')');
-        }
-      }
+    if (mcDone) {
+      try {
+        const rc = await _maybeCreateS80CombinedReplies(mcTask.case_id, { bundleId: mcMeta.bundle_id });
+        replyCreated = !!(rc && rc.created && rc.created.length);
+      } catch (e) { console.error('[AHPRA] reply check after mark-complete failed:', e && e.message); }
     }
     sendJson(res, 200, { ok: true, reply_created: replyCreated });
     return;
@@ -75658,6 +75905,13 @@ Return ONLY valid JSON with no markdown formatting:
       await _logCaseEvent(updated.case_id, taskId, evType, evTitle, evDetail, adminCtx.email);
       await supabaseDbRequest('registration_cases', 'id=eq.' + encodeURIComponent(updated.case_id), { method: 'PATCH', body: { last_va_action_at: new Date().toISOString() } });
     }
+    // Finishing or removing an AHPRA item (the team's "Mark done" / "Remove"), or closing the
+    // conflict letter, may leave the whole notice dealt with: make the confirm-receipt reply then.
+    if (updated && (patch.status === 'completed' || patch.status === 'cancelled') &&
+        (updated.task_type === 'ahpra_action_item' || updated.task_type === 'ahpra_conflict_letter')) {
+      try { await _maybeCreateS80CombinedReplies(updated.case_id); }
+      catch (e) { console.error('[ADMIN] AHPRA reply check failed:', e && e.message); }
+    }
     sendJson(res, 200, { ok: true, task: updated });
     return;
   }
@@ -76445,6 +76699,10 @@ Return ONLY valid JSON with no markdown formatting:
     } catch (e) { /* non-critical */ }
     await _logCaseEvent(task.case_id, taskId, decision === 'approve' ? 'completed' : 'status_change',
       decision === 'approve' ? 'AHPRA upload approved' : 'AHPRA upload rejected', decision === 'reject' ? reason : (task.title || ''), adminCtx.email);
+    if (decision === 'approve') {
+      try { await _maybeCreateS80CombinedReplies(task.case_id, { bundleId: meta.bundle_id || undefined }); }
+      catch (e) { console.error('[AHPRA] reply check after approve failed:', e && e.message); }
+    }
     sendJson(res, 200, { ok: true });
     return;
   }
@@ -76664,6 +76922,8 @@ Return ONLY valid JSON with no markdown formatting:
       await supabaseDbRequest('task_messages', '', { method: 'POST', body: [{ task_id: orTaskId, case_id: orTask.case_id, direction: 'outbound', channel: 'email', sender: orSender.from, recipient: orTo, cc: orCc || null, subject: orSentSubject, body_text: stripRemainingHtmlTags(orBodyHtml.replace(/<br\s*\/?>/gi, '\n'), ''), gmail_thread_id: sendResult.threadId || orThreadId || null, rfc822_message_id: sendResult.rfc822MessageId || null, created_at: new Date().toISOString() }] });
     } catch (e) { /* non-critical */ }
     await _logCaseEvent(orTask.case_id, orTaskId, 'completed', 'AHPRA item sent to officer', (orIsStatement ? 'The practice\'s emailed statement (in the body)' : (orUp.file_name || 'document')) + ' emailed to ' + orTo, adminCtx.email);
+    try { await _maybeCreateS80CombinedReplies(orTask.case_id, { bundleId: orMeta.bundle_id || undefined }); }
+    catch (e) { console.error('[AHPRA] reply check after officer send failed:', e && e.message); }
     sendJson(res, 200, { ok: true, sent: true });
     return;
   }
@@ -95366,6 +95626,9 @@ module.exports.__testUtils = {
   listDoctorHiddenPracticeRefs,
   __resetDoctorHiddenPracticesCacheForTest,
   _createRegTask,
+  _createAhpraS80Bundle,
+  _resolveS80ItemsFromOfficerEmail,
+  _maybeCreateS80CombinedReplies,
   resolveCareerContractTermsFromStorage,
   parseEmailListWithNames,
   isOurOwnAddress,
