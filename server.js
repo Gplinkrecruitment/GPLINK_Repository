@@ -188,6 +188,8 @@ const { fillSppaQ7, readSppaPracticeStatus, extractAltSupervisorNames, amendSppa
 const altCvRecover = require('./lib/alt-supervisor-cv-recover.js');
 const driveDocFolders = require('./lib/drive-doc-folders.js');
 const adminDocFile = require('./lib/admin-doc-file.js');
+// Reads and amends any stored PDF form (or flat scan) for the dashboard form editor.
+const pdfFormEdit = require('./lib/pdf-form-edit.js');
 // Turns the doctor's drawn signature into an executed PDF (GP side of the
 // same signing experience the practice gets on our recruitment agreement).
 const gpAgreementSign = require('./lib/gp-agreement-sign.js');
@@ -8191,7 +8193,7 @@ async function processGmailNotification(emailAddress, notifiedHistoryId, options
               var _acCaseRes = await supabaseDbRequest('registration_cases', 'select=id&user_id=eq.' + encodeURIComponent(_acApp.user_id) + '&status=eq.active&limit=1');
               var _acCaseId = (_acCaseRes.ok && _acCaseRes.data && _acCaseRes.data[0]) ? _acCaseRes.data[0].id : null;
               if (_acCaseId) {
-                var _acSppa = await supabaseDbRequest('registration_tasks', 'select=id,metadata,case_id&case_id=eq.' + encodeURIComponent(_acCaseId) + '&related_document_key=eq.sppa_00&limit=1');
+                var _acSppa = await supabaseDbRequest('registration_tasks', 'select=id,metadata,case_id&case_id=eq.' + encodeURIComponent(_acCaseId) + '&related_document_key=eq.sppa_00&task_type=eq.practice_pack_child&limit=1');
                 var _acTask = (_acSppa.ok && _acSppa.data && _acSppa.data[0]) ? _acSppa.data[0] : null;
                 var _acMd = _acTask ? _acTask.metadata : null;
                 if (typeof _acMd === 'string') try { _acMd = JSON.parse(_acMd); } catch (e) { _acMd = {}; }
@@ -10515,6 +10517,317 @@ async function resolveGpDocumentCountryForUser(userId) {
   if (typeof state === 'string') { try { state = JSON.parse(state); } catch (e) { state = null; } }
   if (!state || typeof state !== 'object') state = {};
   return resolveGpDocumentCountry(prof.registration_country, state.gp_selected_country);
+}
+
+// Every stored copy of one of the doctor's documents, best first, as
+// { row, bucket, path, onboarding }. Shared by the admin document preview and the form
+// editor so both always open the SAME file for a slot.
+//
+// 1. user_documents rows with a stored file. A GP can hold SEVERAL rows for one
+//    document_key: the table is keyed (user_id, document_key, country_code), and
+//    mixed-case country codes split them further ('AU' vs 'uk'). Taking `limit=1` with no
+//    country filter once picked an AU careers-CV row whose object had been removed and
+//    reported "No document is stored" while the real prepared CV sat under 'uk'. So the
+//    row for the GP's resolved document country comes first, then the newest of the rest,
+//    and callers TRY each one: a row pointing at a dead path must not mask a sibling row
+//    that has the file.
+// 2. The original onboarding upload (a separate key namespace, no row of its own).
+async function listGpDocumentCandidates(userId, key) {
+  const out = [];
+  if (!userId || !key) return out;
+  const rowsRes = await supabaseDbRequest('user_documents',
+    'select=*&user_id=eq.' + encodeURIComponent(userId) + '&document_key=eq.' + encodeURIComponent(key));
+  const rows = rowsRes.ok && Array.isArray(rowsRes.data) ? rowsRes.data : [];
+  const withFile = rows.filter((row) => row && (row.storage_path || row.file_url));
+  if (withFile.length) {
+    const country = await resolveGpDocumentCountryForUser(userId);
+    const rank = (row) => (normalizeDocumentCountry(row.country_code) === country ? 0 : 1);
+    withFile.sort((a, b) => rank(a) - rank(b)
+      || String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+    withFile.forEach((row) => out.push({ row, bucket: row.storage_bucket || SUPABASE_DOCUMENT_BUCKET, path: row.storage_path || row.file_url, onboarding: false }));
+  }
+  const obKey = Object.prototype.hasOwnProperty.call(ONBOARDING_DOC_KEY_ALIASES, key) ? ONBOARDING_DOC_KEY_ALIASES[key] : '';
+  if (obKey) {
+    for (const ctry of ['uk', 'ie', 'nz']) {
+      out.push({ row: null, bucket: SUPABASE_DOCUMENT_BUCKET, path: buildOnboardingDocumentStoragePath(userId, ctry, obKey), onboarding: true });
+    }
+  }
+  return out;
+}
+
+// The first candidate whose bytes can actually be read, with those bytes; null when none.
+async function downloadGpDocument(userId, key) {
+  const candidates = await listGpDocumentCandidates(userId, key);
+  for (const c of candidates) {
+    const dl = await supabaseStorageDownloadObject(c.bucket, c.path);
+    if (dl && dl.buffer && dl.buffer.length) return Object.assign({}, c, { buffer: dl.buffer, mimeType: dl.mimeType });
+  }
+  return null;
+}
+
+// ── Dashboard form editor (any stored PDF) ─────────────────────────────────────
+// Staff open a stored PDF in pages/pdf-editor.html (form mode), tick boxes, fill fields or add
+// marks, and save. Built after AHPRA returned Dr Akkas's SPPA-00 because none of its tick boxes
+// were ticked, and her card had no way to amend the form (2026-12-11).
+// The ORIGINAL is always kept:
+//   task_document  a file on a task card: each save is a NEW task_documents row beside it.
+//   gp_document    a slot in the doctor's documents: the original bytes are copied to
+//                  form-edit-history/ before the slot's file is overwritten.
+//   s80_item       an AHPRA "requested information" item about the SPPA-00: the edits are
+//                  applied to the case's ORIGINAL SPPA-00 and the result becomes the item's own
+//                  amended copy (metadata.upload). The edits are stored too (edited_form), so the
+//                  next session reapplies them to the original instead of stacking ink on ink.
+const FORM_EDITOR_SOURCES = ['task_document', 'gp_document', 's80_item'];
+const FORM_EDITOR_MAX_ITEMS = 500;
+const FORM_EDITOR_S80_FILE_NAME = 'SPPA-00 (amended).pdf';
+
+function _formEditorId(v) {
+  return (typeof v === 'string' || typeof v === 'number') ? String(v).trim().slice(0, 200) : '';
+}
+
+function _formEditorFail(res, status, message, extra) {
+  sendJson(res, status, Object.assign({ ok: false, message: message }, extra || {}));
+  return null;
+}
+
+// The file a request names, read with get(name) from the query (GET) or the JSON body (POST).
+function formEditorParseSource(get) {
+  const src = _formEditorId(get('src'));
+  if (FORM_EDITOR_SOURCES.indexOf(src) < 0) return { error: 'The editor did not say which file to open.' };
+  if (src === 'task_document') {
+    const docId = _formEditorId(get('doc_id'));
+    return docId ? { src, doc_id: docId } : { error: 'Which file? The file id is missing.' };
+  }
+  if (src === 'gp_document') {
+    const caseId = _formEditorId(get('case_id'));
+    const rawKey = get('key');
+    const key = sanitizeUserString(typeof rawKey === 'string' ? rawKey : '', 120);
+    return (caseId && key) ? { src, case_id: caseId, key } : { error: 'Which document? The case and the document slot are both needed.' };
+  }
+  const taskId = _formEditorId(get('task_id'));
+  return taskId ? { src, task_id: taskId } : { error: 'Which AHPRA item? The item id is missing.' };
+}
+
+// lib/pdf-form-edit.js tags what went wrong; staff read these in the editor.
+function formEditorPdfError(err) {
+  const code = err && err.code;
+  if (code === 'NOT_PDF') return { status: 415, message: 'This file is not a PDF, so it cannot be edited here.' };
+  if (code === 'PDF_ENCRYPTED') return { status: 422, message: 'This PDF is password-protected, so it cannot be edited here.' };
+  if (code === 'PDF_UNREADABLE') return { status: 422, message: 'This PDF is damaged or in a form the editor cannot read, so it cannot be edited here.' };
+  return { status: 500, message: 'The PDF could not be edited. Nothing was saved.' };
+}
+
+// The same rule the AHPRA card uses to offer "Edit SPPA-00" (pages/admin.html). The s80 source is
+// always the SPPA-00, so an item about anything else must not get an "SPPA-00 (amended)" upload.
+function _formEditorIsSppaItem(task, meta) {
+  return meta.kind === 'supervised_practice_plan' || /sppa/i.test(String(task.title || '') + ' ' + String(meta.deliverable || ''));
+}
+
+// The changes in a save body, bounded and reduced to the shapes lib/pdf-form-edit.js reads. For an
+// AHPRA item they are also stored in its metadata, so nothing else may ride along.
+function formEditorCleanEdits(body) {
+  const rawFields = body && body.fields != null ? body.fields : [];
+  const rawMarks = body && body.marks != null ? body.marks : [];
+  if (!Array.isArray(rawFields) || !Array.isArray(rawMarks)) return { error: 'The changes were not in the expected format. Nothing was saved.' };
+  if (rawFields.length > FORM_EDITOR_MAX_ITEMS || rawMarks.length > FORM_EDITOR_MAX_ITEMS) {
+    return { error: 'Too many changes in one save (at most ' + FORM_EDITOR_MAX_ITEMS + ' fields and ' + FORM_EDITOR_MAX_ITEMS + ' marks). Nothing was saved.' };
+  }
+  const byName = new Map();
+  rawFields.forEach((f) => {
+    if (!f || typeof f !== 'object' || typeof f.name !== 'string' || !f.name.trim()) return;
+    const name = f.name.slice(0, 300);
+    let value = f.value;
+    if (typeof value === 'boolean') { /* checkbox */ }
+    else if (typeof value === 'string') value = value.slice(0, 5000);
+    else if (typeof value === 'number' && Number.isFinite(value)) value = String(value);
+    else if (value == null) value = '';
+    else return;
+    byName.set(name, { name, value }); // the last change to a field wins
+  });
+  const marks = [];
+  rawMarks.forEach((m) => {
+    if (!m || typeof m !== 'object') return;
+    const kind = String(m.kind || '');
+    if (pdfFormEdit.MARK_KINDS.indexOf(kind) < 0) return;
+    const page = Number(m.page), x = Number(m.x), y = Number(m.y);
+    if (!Number.isInteger(page) || page < 0 || !Number.isFinite(x) || !Number.isFinite(y)) return;
+    const out = { page, kind, x, y };
+    const size = Number(m.size);
+    if (m.size != null && Number.isFinite(size) && size > 0) out.size = Math.min(size, 200);
+    if (kind === 'text') {
+      const text = typeof m.text === 'string' ? m.text.slice(0, 300) : '';
+      if (!text.trim()) return;
+      out.text = text;
+    }
+    marks.push(out);
+  });
+  return { fields: Array.from(byName.values()), marks, rawCount: rawFields.length + rawMarks.length };
+}
+
+// The ORIGINAL SPPA-00 an AHPRA item's amended copy is made from. sourceDoc
+// (metadata.edited_form.source_doc) pins the file earlier edits were made on, so a later practice
+// upload does not silently change what the stored edits apply to.
+async function formEditorS80Original(caseId, userId, sourceDoc) {
+  if (sourceDoc && sourceDoc.src === 'task_document' && sourceDoc.doc_id) {
+    const pr = await supabaseDbRequest('task_documents',
+      'select=id,case_id,filename,attachment_url&id=eq.' + encodeURIComponent(String(sourceDoc.doc_id)) + '&limit=1');
+    const prow = (pr.ok && Array.isArray(pr.data) && pr.data[0]) ? pr.data[0] : null;
+    const pd = (prow && String(prow.case_id) === String(caseId)) ? adminDocFile.decodeDataUrl(prow.attachment_url) : null;
+    if (pd) return { buffer: pd.buffer, fileName: prow.filename || 'SPPA-00.pdf', sourceDoc: { src: 'task_document', doc_id: prow.id } };
+  } else if (sourceDoc && sourceDoc.src === 'gp_document') {
+    const pg = await downloadGpDocument(userId, 'sppa_00');
+    if (pg) return { buffer: pg.buffer, fileName: (pg.row && pg.row.file_name) || 'SPPA-00.pdf', sourceDoc: { src: 'gp_document', key: 'sppa_00' } };
+  }
+  // The practice pack's SPPA-00 task. task_type matters: the conflict-letter and alt-supervisor
+  // tasks also carry related_document_key 'sppa_00' and hold no SPPA-00.
+  const tr = await supabaseDbRequest('registration_tasks',
+    'select=id&case_id=eq.' + encodeURIComponent(caseId) + '&related_document_key=eq.sppa_00&task_type=eq.practice_pack_child');
+  const ids = (tr.ok && Array.isArray(tr.data)) ? tr.data.map((t) => t && t.id).filter(Boolean) : [];
+  if (ids.length) {
+    const dr = await supabaseDbRequest('task_documents',
+      'select=id,filename,attachment_url,created_at&task_id=in.(' + ids.map((id) => encodeURIComponent(String(id))).join(',') + ')'
+      + '&is_current=eq.true&category=neq.alt_supervisor_cv&order=created_at.desc&limit=5');
+    const rows = (dr.ok && Array.isArray(dr.data)) ? dr.data : [];
+    for (const row of rows) {
+      const d = row ? adminDocFile.decodeDataUrl(row.attachment_url) : null;
+      if (d) return { buffer: d.buffer, fileName: row.filename || 'SPPA-00.pdf', sourceDoc: { src: 'task_document', doc_id: row.id } };
+    }
+  }
+  const g = await downloadGpDocument(userId, 'sppa_00');
+  if (g) return { buffer: g.buffer, fileName: (g.row && g.row.file_name) || 'SPPA-00.pdf', sourceDoc: { src: 'gp_document', key: 'sppa_00' } };
+  return null;
+}
+
+// Access check, then the bytes the editor works on. Sends the error itself and returns null when it
+// cannot; otherwise a context for the save step. opts.bytes === false skips loading the file (an
+// AHPRA item's "remove the amended copy" needs only the item).
+async function formEditorLoad(adminCtx, source, res, opts) {
+  const wantBytes = !(opts && opts.bytes === false);
+  const notPdf = 'This file is not a PDF, so it cannot be edited here.';
+
+  if (source.src === 'task_document') {
+    const r = await supabaseDbRequest('task_documents',
+      'select=id,task_id,case_id,filename,mime_type,attachment_url,is_current,category,uploaded_by,google_drive_file_id&id=eq.' + encodeURIComponent(source.doc_id) + '&limit=1');
+    const row = (r.ok && Array.isArray(r.data) && r.data[0]) ? r.data[0] : null;
+    if (!row) return _formEditorFail(res, 404, 'That file was not found. It may have been removed.');
+    const caseRow = row.case_id ? await fetchCaseAssignmentById(row.case_id) : await fetchCaseAssignmentByTaskId(row.task_id);
+    if (!(await ensureAdminCaseAccess(adminCtx, caseRow, res))) return null;
+    const decoded = adminDocFile.decodeDataUrl(row.attachment_url);
+    if (!decoded) {
+      return _formEditorFail(res, 404, 'Only a copy stored in the app can be edited.'
+        + (row.google_drive_file_id ? ' This file is kept only in Google Drive.' : ' No copy of this file is stored in the app.'));
+    }
+    if (!pdfFormEdit.isPdfBuffer(decoded.buffer)) return _formEditorFail(res, 415, notPdf);
+    return { src: 'task_document', buffer: decoded.buffer, fileName: row.filename || 'document.pdf', caseId: row.case_id || (caseRow && caseRow.id) || null, taskId: row.task_id || null, docRow: row };
+  }
+
+  if (source.src === 'gp_document') {
+    const caseRow = await fetchCaseAssignmentById(source.case_id);
+    if (!(await ensureAdminCaseAccess(adminCtx, caseRow, res))) return null;
+    if (!caseRow || !caseRow.user_id) return _formEditorFail(res, 404, 'That doctor\'s case was not found.');
+    const got = await downloadGpDocument(caseRow.user_id, source.key);
+    if (!got) return _formEditorFail(res, 404, 'No document is stored for this slot yet.');
+    if (!pdfFormEdit.isPdfBuffer(got.buffer)) return _formEditorFail(res, 415, notPdf);
+    return { src: 'gp_document', buffer: got.buffer, fileName: (got.row && got.row.file_name) || (source.key + '.pdf'), caseId: caseRow.id, userId: caseRow.user_id, taskId: null, gpDoc: got };
+  }
+
+  // s80_item
+  const caseRow = await fetchCaseAssignmentByTaskId(source.task_id);
+  if (!(await ensureAdminCaseAccess(adminCtx, caseRow, res))) return null;
+  const tr = await supabaseDbRequest('registration_tasks',
+    'select=id,case_id,task_type,title,status,metadata&id=eq.' + encodeURIComponent(source.task_id) + '&limit=1');
+  const task = (tr.ok && Array.isArray(tr.data) && tr.data[0]) ? tr.data[0] : null;
+  if (!task) return _formEditorFail(res, 404, 'That AHPRA item was not found.');
+  let meta = task.metadata;
+  if (typeof meta === 'string') { try { meta = JSON.parse(meta); } catch (e) { meta = null; } }
+  if (!meta || typeof meta !== 'object') meta = {};
+  if (task.task_type !== 'ahpra_action_item' || !meta.s80 || meta.mode === 'reply' || !_formEditorIsSppaItem(task, meta)) {
+    return _formEditorFail(res, 400, 'Only an AHPRA item about the SPPA-00 can be edited here.');
+  }
+  const userId = caseRow && caseRow.user_id;
+  if (!userId) return _formEditorFail(res, 404, 'That doctor\'s case was not found.');
+  const ctx = { src: 's80_item', buffer: null, fileName: 'SPPA-00.pdf', caseId: task.case_id, userId: userId, taskId: task.id, task: task, meta: meta, sourceDoc: null };
+  if (!wantBytes) return ctx;
+  const ef = (meta.edited_form && typeof meta.edited_form === 'object') ? meta.edited_form : null;
+  const orig = await formEditorS80Original(task.case_id, userId, ef && ef.source_doc);
+  if (!orig) return _formEditorFail(res, 404, 'No SPPA-00 is on file for this doctor yet.');
+  if (!pdfFormEdit.isPdfBuffer(orig.buffer)) return _formEditorFail(res, 415, 'The SPPA-00 on file is not a PDF, so it cannot be edited here.');
+  ctx.buffer = orig.buffer;
+  ctx.fileName = orig.fileName;
+  ctx.sourceDoc = orig.sourceDoc;
+  return ctx;
+}
+
+// Where an original is kept before a doctor's document is overwritten by the form editor.
+// Nothing lists Storage folders (every reader goes through user_documents or a known path), so
+// files here never show up as documents; they are found through the timeline event that names them.
+function buildFormEditHistoryStoragePath(userId, key, when) {
+  const stamp = String(when || new Date().toISOString()).replace(/[:.]/g, '-');
+  return [
+    'users',
+    sanitizeStoragePathSegment(userId, 80),
+    'form-edit-history',
+    sanitizeStoragePathSegment(key, 120),
+    sanitizeStoragePathSegment(stamp, 40) + '-original.pdf'
+  ].join('/');
+}
+
+// After the team's amended SPPA-00 has gone to the AHPRA officer, it becomes the doctor's SPPA-00:
+// filed in her documents and made the current file on the practice pack's SPPA-00 task. Best effort
+// (the email has already gone); the original stays as the previous task_documents version, and a
+// copy of the doctor's stored SPPA-00 is kept before her documents slot is overwritten.
+async function _fileSentAmendedSppa(caseId, itemTaskId, buffer, actor) {
+  const out = { archived: null, myDocuments: false, taskDocumentId: null };
+  if (!caseId || !buffer || !buffer.length) return out;
+  const caseRow = await fetchCaseAssignmentById(caseId);
+  const userId = caseRow && caseRow.user_id;
+  if (userId) {
+    // deliverToMyDocuments overwrites the slot's file in place; keep the one there first.
+    const existing = await downloadGpDocument(userId, 'sppa_00');
+    let safeToFile = true;
+    if (existing && existing.row) {
+      const archivePath = buildFormEditHistoryStoragePath(userId, 'sppa_00');
+      if (await supabaseStorageUploadBuffer(existing.bucket, archivePath, existing.buffer, existing.mimeType || 'application/pdf')) out.archived = archivePath;
+      else safeToFile = false;
+    }
+    if (safeToFile) {
+      // Filed quietly: this is our correction sent to AHPRA, not news the doctor needs an email about.
+      const delivered = await deliverToMyDocuments(userId, caseId, 'sppa_00', FORM_EDITOR_S80_FILE_NAME, buffer, 'application/pdf', { notifyGp: false });
+      out.myDocuments = !!(delivered && delivered.stored);
+    } else {
+      console.error('[FormEditor] could not keep the stored SPPA-00 before filing the amended copy; left her documents unchanged (case ' + caseId + ').');
+    }
+  }
+  const tr = await supabaseDbRequest('registration_tasks',
+    'select=id&case_id=eq.' + encodeURIComponent(caseId) + '&related_document_key=eq.sppa_00&task_type=eq.practice_pack_child&order=created_at.desc&limit=1');
+  const sppaTaskId = (tr.ok && Array.isArray(tr.data) && tr.data[0]) ? tr.data[0].id : null;
+  if (sppaTaskId) {
+    // Insert first, then retire the previous current copy, so the task is never left with none.
+    const ins = await supabaseDbRequest('task_documents', '', {
+      method: 'POST', headers: { Prefer: 'return=representation' },
+      body: [{ task_id: sppaTaskId, case_id: caseId, filename: FORM_EDITOR_S80_FILE_NAME, mime_type: 'application/pdf',
+        size_bytes: buffer.length, is_current: true, uploaded_by: 'admin_form_edit_sent',
+        attachment_url: 'data:application/pdf;base64,' + buffer.toString('base64') }]
+    });
+    const newId = (ins.ok && Array.isArray(ins.data) && ins.data[0]) ? ins.data[0].id : null;
+    if (newId) {
+      out.taskDocumentId = newId;
+      await supabaseDbRequest('task_documents',
+        'task_id=eq.' + encodeURIComponent(sppaTaskId) + '&is_current=eq.true&category=neq.alt_supervisor_cv&id=neq.' + encodeURIComponent(newId),
+        { method: 'PATCH', body: { is_current: false } });
+    }
+  }
+  const filedIn = [];
+  if (out.taskDocumentId) filedIn.push('the current SPPA-00 on the practice pack');
+  if (out.myDocuments) filedIn.push('the doctor\'s documents');
+  await _logCaseEvent(caseId, itemTaskId, 'note',
+    filedIn.length ? 'Amended SPPA-00 filed' : 'Amended SPPA-00 not filed',
+    filedIn.length
+      ? 'The amended SPPA-00 sent to AHPRA is now ' + filedIn.join(' and ') + '. The previous version is kept.'
+        + (filedIn.length < 2 ? ' It could not also be filed in ' + (out.taskDocumentId ? 'the doctor\'s documents' : 'the practice pack') + '.' : '')
+      : 'The amended SPPA-00 was sent to AHPRA but could not be filed in the practice pack or the doctor\'s documents. File it by hand.',
+    actor, { archive_path: out.archived, task_document_id: out.taskDocumentId, my_documents: out.myDocuments });
+  return out;
 }
 
 async function listPreparedDocumentRows(userId, country) {
@@ -76922,6 +77235,12 @@ Return ONLY valid JSON with no markdown formatting:
       await supabaseDbRequest('task_messages', '', { method: 'POST', body: [{ task_id: orTaskId, case_id: orTask.case_id, direction: 'outbound', channel: 'email', sender: orSender.from, recipient: orTo, cc: orCc || null, subject: orSentSubject, body_text: stripRemainingHtmlTags(orBodyHtml.replace(/<br\s*\/?>/gi, '\n'), ''), gmail_thread_id: sendResult.threadId || orThreadId || null, rfc822_message_id: sendResult.rfc822MessageId || null, created_at: new Date().toISOString() }] });
     } catch (e) { /* non-critical */ }
     await _logCaseEvent(orTask.case_id, orTaskId, 'completed', 'AHPRA item sent to officer', (orIsStatement ? 'The practice\'s emailed statement (in the body)' : (orUp.file_name || 'document')) + ' emailed to ' + orTo, adminCtx.email);
+    // An SPPA-00 the team amended in the dashboard editor is now what AHPRA holds: make it the
+    // doctor's SPPA-00 too. Best effort; the officer already has it, so this never fails the send.
+    if (!orIsStatement && orUp.kind === 'team_edit' && orMeta.edited_form && orMeta.edited_form.doc_key === 'sppa_00' && orDl && orDl.buffer) {
+      try { await _fileSentAmendedSppa(orTask.case_id, orTaskId, orDl.buffer, adminCtx.email); }
+      catch (e) { console.error('[AHPRA] filing the sent amended SPPA-00 failed:', e && e.message); }
+    }
     try { await _maybeCreateS80CombinedReplies(orTask.case_id, { bundleId: orMeta.bundle_id || undefined }); }
     catch (e) { console.error('[AHPRA] reply check after officer send failed:', e && e.message); }
     sendJson(res, 200, { ok: true, sent: true });
@@ -79439,14 +79758,16 @@ Return ONLY valid JSON with no markdown formatting:
       'select=attachment_url&task_id=eq.' + encodeURIComponent(taskId) + '&is_current=eq.true&category=neq.alt_supervisor_cv&limit=1');
     var doc = docRes.ok && docRes.data && docRes.data[0] ? docRes.data[0] : null;
 
-    // Fallback: resolve SPPA task via case_id (for AHPRA amendment tasks)
+    // Fallback: resolve SPPA task via case_id (for AHPRA amendment tasks).
+    // task_type matters: the conflict-letter and alt-supervisor tasks also carry
+    // related_document_key 'sppa_00', and picking one of those reported "No SPPA PDF".
     if (!doc || !doc.attachment_url) {
       var taskRes = await supabaseDbRequest('registration_tasks',
         'select=case_id&id=eq.' + encodeURIComponent(taskId) + '&limit=1');
       if (taskRes.ok && taskRes.data && taskRes.data[0]) {
         var caseId = taskRes.data[0].case_id;
         var sppaTaskRes = await supabaseDbRequest('registration_tasks',
-          'select=id&case_id=eq.' + encodeURIComponent(caseId) + '&related_document_key=eq.sppa_00&limit=1');
+          'select=id&case_id=eq.' + encodeURIComponent(caseId) + '&related_document_key=eq.sppa_00&task_type=eq.practice_pack_child&limit=1');
         var sppaTaskId = (sppaTaskRes.ok && sppaTaskRes.data && sppaTaskRes.data[0]) ? sppaTaskRes.data[0].id : null;
         if (sppaTaskId) {
           docRes = await supabaseDbRequest('task_documents',
@@ -80173,6 +80494,179 @@ Return ONLY valid JSON with no markdown formatting:
     return;
   }
 
+  // ── Form editor: open any stored PDF in the dashboard editor (pages/pdf-editor.html, ?src=) ──
+  // /pdf    the bytes; X-Form-Filename names the file.
+  // /fields the form's fields as stored, plus (AHPRA item only) the edits already saved on top of
+  //         the original, which the editor seeds as pending changes.
+  // Sources and how the original is kept: see FORM_EDITOR_SOURCES.
+  if ((pathname === '/api/admin/form-editor/pdf' || pathname === '/api/admin/form-editor/fields') && req.method === 'GET') {
+    if (!isSupabaseDbConfigured()) { sendJson(res, 503, { ok: false, message: 'Requires Supabase.' }); return; }
+    const feAdmin = requireAdminSession(req, res);
+    if (!feAdmin) return;
+    const feSource = formEditorParseSource((k) => url.searchParams.get(k));
+    if (feSource.error) { sendJson(res, 400, { ok: false, message: feSource.error }); return; }
+    const feCtx = await formEditorLoad(feAdmin, feSource, res);
+    if (!feCtx) return;
+    if (pathname === '/api/admin/form-editor/pdf') {
+      res.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': 'inline; filename="' + adminDocFile.safeInlineFilename(feCtx.fileName, 'document.pdf') + '"',
+        'X-Form-Filename': encodeURIComponent(feCtx.fileName || 'document.pdf'),
+        'Cache-Control': 'private, no-store',
+        ...SECURITY_HEADERS
+      });
+      res.end(feCtx.buffer);
+      return;
+    }
+    let feFields;
+    try { feFields = await pdfFormEdit.listFormFields(feCtx.buffer); }
+    catch (feErr) { const fm = formEditorPdfError(feErr); sendJson(res, fm.status, { ok: false, message: fm.message }); return; }
+    let feEdits = null;
+    const feEf = feCtx.src === 's80_item' ? feCtx.meta.edited_form : null;
+    if (feEf && typeof feEf === 'object' && (Array.isArray(feEf.fields) || Array.isArray(feEf.marks))) {
+      feEdits = { fields: Array.isArray(feEf.fields) ? feEf.fields : [], marks: Array.isArray(feEf.marks) ? feEf.marks : [] };
+    }
+    sendJson(res, 200, { ok: true, fields: feFields, edits: feEdits, file_name: feCtx.fileName });
+    return;
+  }
+
+  // ── Form editor: save. The original is always kept. ──
+  // Body: { src, doc_id | case_id+key | task_id, fields: [{name, value}], marks: [mark] }.
+  // For an AHPRA item the body is the FULL set of changes relative to the original SPPA-00 (the
+  // editor seeds the saved ones), and an empty set removes the amended copy.
+  if (pathname === '/api/admin/form-editor/save' && req.method === 'POST') {
+    if (!isSupabaseDbConfigured()) { sendJson(res, 503, { ok: false, message: 'Requires Supabase.' }); return; }
+    const fsAdmin = requireAdminSession(req, res);
+    if (!fsAdmin) return;
+    let fsBody;
+    try { fsBody = await readJsonBody(req); } catch (e) { sendJson(res, 400, { ok: false, message: 'The save could not be read. Nothing was saved.' }); return; }
+    if (!fsBody || typeof fsBody !== 'object' || Array.isArray(fsBody)) fsBody = {};
+    const fsSource = formEditorParseSource((k) => fsBody[k]);
+    if (fsSource.error) { sendJson(res, 400, { ok: false, message: fsSource.error }); return; }
+    const fsEdits = formEditorCleanEdits(fsBody);
+    if (fsEdits.error) { sendJson(res, 400, { ok: false, message: fsEdits.error }); return; }
+    const fsEmpty = !fsEdits.fields.length && !fsEdits.marks.length;
+    // Changes were sent but none could be read: never treat that as "undo everything".
+    if (fsEmpty && fsEdits.rawCount > 0) { sendJson(res, 400, { ok: false, message: 'None of the changes could be read. Nothing was saved.' }); return; }
+    if (fsEmpty && fsSource.src !== 's80_item') { sendJson(res, 400, { ok: false, message: 'Nothing was changed, so nothing was saved.' }); return; }
+
+    const fsCtx = await formEditorLoad(fsAdmin, fsSource, res, { bytes: !fsEmpty });
+    if (!fsCtx) return;
+    const fsNow = new Date().toISOString();
+
+    if (fsCtx.src === 's80_item') {
+      const fsUp = (fsCtx.meta.upload && typeof fsCtx.meta.upload === 'object') ? fsCtx.meta.upload : null;
+      // What went to the officer is the record of what AHPRA holds; it must not change underneath.
+      if (fsUp && fsUp.status === 'approved') { sendJson(res, 409, { ok: false, message: 'This item was already sent to AHPRA, so its amended copy can no longer be changed.' }); return; }
+      if (fsUp && fsUp.kind !== 'team_edit' && (fsUp.storage_path || fsUp.statement_text)) {
+        sendJson(res, 409, { ok: false, message: 'This item already holds a file from the doctor or the practice. Saving here would replace it, so nothing was saved.' }); return;
+      }
+      if (fsEmpty) {
+        if (!fsUp || fsUp.kind !== 'team_edit') { sendJson(res, 400, { ok: false, message: 'Nothing was changed, so nothing was saved.' }); return; }
+        // Every change was undone: the item goes back to having no amended copy.
+        const fsClearMeta = Object.assign({}, fsCtx.meta);
+        delete fsClearMeta.upload;
+        delete fsClearMeta.edited_form;
+        const fsClr = await supabaseDbRequest('registration_tasks', 'id=eq.' + encodeURIComponent(fsCtx.taskId), { method: 'PATCH', body: { metadata: fsClearMeta, updated_at: fsNow } });
+        if (!fsClr.ok) { sendJson(res, 502, { ok: false, message: 'Could not remove the amended copy. Please try again.' }); return; }
+        await _logCaseEvent(fsCtx.caseId, fsCtx.taskId, 'note', 'Amended SPPA-00 removed',
+          'Every change was undone in the dashboard editor, so this item no longer has an amended copy. The original SPPA-00 is unchanged.',
+          fsAdmin.email, { src: 's80_item', task_id: fsCtx.taskId, removed_storage_path: fsUp.storage_path || null });
+        sendJson(res, 200, { ok: true, cleared: true, amended: 0, marked: 0, skipped: [], saved: { src: 's80_item', file_name: '' } });
+        return;
+      }
+    }
+    // A doctor's onboarding upload has no documents row to point at an edited copy.
+    if (fsCtx.src === 'gp_document' && (!fsCtx.gpDoc.row || fsCtx.gpDoc.onboarding)) {
+      sendJson(res, 409, { ok: false, message: 'This document can only be viewed; upload a new copy instead.' }); return;
+    }
+
+    let fsResult;
+    try { fsResult = await pdfFormEdit.applyFormEdits(fsCtx.buffer, { fields: fsEdits.fields, marks: fsEdits.marks }); }
+    catch (fsErr) { const fm = formEditorPdfError(fsErr); sendJson(res, fm.status, { ok: false, message: fm.message }); return; }
+    const fsSkipped = Array.isArray(fsResult.skipped) ? fsResult.skipped : [];
+    if (!fsResult.amended && !fsResult.marked) {
+      sendJson(res, 422, { ok: false, message: 'None of the changes could be applied to this file, so nothing was saved.', skipped: fsSkipped }); return;
+    }
+    const fsBuf = fsResult.buffer;
+    const fsLogMeta = { src: fsCtx.src, amended: fsResult.amended, marked: fsResult.marked, skipped: fsSkipped.slice(0, 50) };
+    let fsSaved;
+
+    if (fsCtx.src === 'task_document') {
+      const fsRow = fsCtx.docRow;
+      const fsBase = String(fsRow.filename || 'document').replace(/\.pdf$/i, '').replace(/\s*\(edited\)\s*$/i, '').trim() || 'document';
+      const fsName = fsBase + ' (edited).pdf';
+      const fsNewRow = { task_id: fsRow.task_id, case_id: fsRow.case_id || fsCtx.caseId, filename: fsName, mime_type: 'application/pdf',
+        size_bytes: fsBuf.length, is_current: true, uploaded_by: 'admin_form_edit', attachment_url: 'data:application/pdf;base64,' + fsBuf.toString('base64') };
+      // Same category, or an SPPA-00 version would fall out of every "category != alt_supervisor_cv" read.
+      if (fsRow.category) fsNewRow.category = fsRow.category;
+      const fsIns = await supabaseDbRequest('task_documents', '', { method: 'POST', headers: { Prefer: 'return=representation' }, body: [fsNewRow] });
+      const fsNewId = (fsIns.ok && Array.isArray(fsIns.data) && fsIns.data[0]) ? fsIns.data[0].id : null;
+      if (!fsNewId) { sendJson(res, 502, { ok: false, message: 'Could not save the edited copy. The original is unchanged.' }); return; }
+      // The edited copy replaces the one it was made from only when that one was the current file.
+      if (fsRow.is_current) {
+        await supabaseDbRequest('task_documents', 'id=eq.' + encodeURIComponent(fsRow.id), { method: 'PATCH', body: { is_current: false } });
+      }
+      fsSaved = { src: 'task_document', file_name: fsName, doc_id: fsNewId };
+      fsLogMeta.doc_id = fsRow.id;
+      fsLogMeta.new_doc_id = fsNewId;
+    } else if (fsCtx.src === 'gp_document') {
+      const fsGot = fsCtx.gpDoc;
+      // Keep the original FIRST; never overwrite the slot without it.
+      const fsArchive = buildFormEditHistoryStoragePath(fsCtx.userId, fsSource.key, fsNow);
+      if (!(await supabaseStorageUploadBuffer(fsGot.bucket, fsArchive, fsCtx.buffer, 'application/pdf'))) {
+        sendJson(res, 502, { ok: false, message: 'Could not keep a copy of the original, so nothing was changed. Please try again.' }); return;
+      }
+      if (!(await supabaseStorageUploadBuffer(fsGot.bucket, fsGot.path, fsBuf, 'application/pdf'))) {
+        sendJson(res, 502, { ok: false, message: 'Could not store the edited copy. The original is unchanged.' }); return;
+      }
+      if (fsGot.row.id) {
+        await supabaseDbRequest('user_documents', 'id=eq.' + encodeURIComponent(fsGot.row.id), { method: 'PATCH', body: { file_size: fsBuf.length, updated_at: fsNow } });
+      }
+      fsSaved = { src: 'gp_document', file_name: fsGot.row.file_name || (fsSource.key + '.pdf'), storage_path: fsGot.path };
+      fsLogMeta.key = fsSource.key;
+      fsLogMeta.storage_path = fsGot.path;
+      fsLogMeta.archive_path = fsArchive;
+    } else {
+      const fsCountry = (await resolveGpDocumentCountryForUser(fsCtx.userId)) || 'uk';
+      const fsPath = buildPreparedDocumentStoragePath(fsCtx.userId, fsCountry, 'ahpra_s80_' + fsCtx.taskId + '_amended');
+      if (!(await supabaseStorageUploadBuffer(SUPABASE_DOCUMENT_BUCKET, fsPath, fsBuf, 'application/pdf'))) {
+        sendJson(res, 502, { ok: false, message: 'Could not store the amended copy. Nothing was changed.' }); return;
+      }
+      const fsMeta = Object.assign({}, fsCtx.meta);
+      // Same shape as the doctor's own s80 upload, so "View" and "Email AHPRA officer" send it as is.
+      fsMeta.upload = {
+        file_name: FORM_EDITOR_S80_FILE_NAME, storage_path: fsPath, storage_bucket: SUPABASE_DOCUMENT_BUCKET,
+        mime_type: 'application/pdf', file_size: fsBuf.length, status: 'under_review', reject_reason: '',
+        uploaded_at: fsNow, kind: 'team_edit', edited_by: fsAdmin.email, country: fsCountry
+      };
+      // Replaced, not merged: the body is the full set relative to the original. A field the form
+      // does not have is dropped so it is not re-offered next time.
+      fsMeta.edited_form = {
+        doc_key: 'sppa_00', at: fsNow, by: fsAdmin.email, amended: fsResult.amended, marked: fsResult.marked,
+        source_doc: fsCtx.sourceDoc,
+        fields: fsEdits.fields.filter((f) => fsSkipped.indexOf(f.name) < 0),
+        marks: fsEdits.marks
+      };
+      const fsUpd = await supabaseDbRequest('registration_tasks', 'id=eq.' + encodeURIComponent(fsCtx.taskId), { method: 'PATCH', body: { metadata: fsMeta, updated_at: fsNow } });
+      if (!fsUpd.ok) { sendJson(res, 502, { ok: false, message: 'The amended copy was stored but the item could not be updated. Please save again.' }); return; }
+      fsSaved = { src: 's80_item', file_name: FORM_EDITOR_S80_FILE_NAME, storage_path: fsPath };
+      fsLogMeta.task_id = fsCtx.taskId;
+      fsLogMeta.storage_path = fsPath;
+      fsLogMeta.source_doc = fsCtx.sourceDoc;
+    }
+
+    if (fsCtx.caseId) {
+      try {
+        await _logCaseEvent(fsCtx.caseId, fsCtx.taskId || null, 'note', 'Form edited in the dashboard',
+          fsSaved.file_name + ': ' + fsResult.amended + ' field(s) changed, ' + fsResult.marked + ' mark(s) added. The original is kept.',
+          fsAdmin.email, fsLogMeta);
+      } catch (e) { console.error('[FormEditor] timeline log failed:', e && e.message); }
+    }
+    sendJson(res, 200, { ok: true, amended: fsResult.amended, marked: fsResult.marked, skipped: fsSkipped, saved: fsSaved });
+    return;
+  }
+
   // ── Amend RSO-owned SPPA field and re-upload ──
   // ── Get SPPA-00 form fields for inline editing ──
   if (req.method === 'GET' && pathname.startsWith('/api/admin/va/task/') && pathname.endsWith('/sppa-form-fields')) {
@@ -80185,7 +80679,7 @@ Return ONLY valid JSON with no markdown formatting:
     var caseId = taskRes.data[0].case_id;
     // Find SPPA task + current PDF
     var sppaTaskRes = await supabaseDbRequest('registration_tasks',
-      'select=id&case_id=eq.' + encodeURIComponent(caseId) + '&related_document_key=eq.sppa_00&limit=1');
+      'select=id&case_id=eq.' + encodeURIComponent(caseId) + '&related_document_key=eq.sppa_00&task_type=eq.practice_pack_child&limit=1');
     var sppaTaskId = (sppaTaskRes.ok && sppaTaskRes.data && sppaTaskRes.data[0]) ? sppaTaskRes.data[0].id : null;
     if (!sppaTaskId) { sendJson(res, 404, { error: 'SPPA task not found' }); return; }
     var docRes = await supabaseDbRequest('task_documents',
@@ -80216,7 +80710,7 @@ Return ONLY valid JSON with no markdown formatting:
     var caseId = taskRes.data[0].case_id;
 
     var sppaTaskRes = await supabaseDbRequest('registration_tasks',
-      'select=id&case_id=eq.' + encodeURIComponent(caseId) + '&related_document_key=eq.sppa_00&limit=1');
+      'select=id&case_id=eq.' + encodeURIComponent(caseId) + '&related_document_key=eq.sppa_00&task_type=eq.practice_pack_child&limit=1');
     var sppaTaskId = (sppaTaskRes.ok && sppaTaskRes.data && sppaTaskRes.data[0]) ? sppaTaskRes.data[0].id : null;
     if (!sppaTaskId) { sendJson(res, 404, { error: 'SPPA task not found' }); return; }
 
@@ -80271,7 +80765,7 @@ Return ONLY valid JSON with no markdown formatting:
     const task = taskRes.data[0];
 
     var sppaTaskRes = await supabaseDbRequest('registration_tasks',
-      'select=id&case_id=eq.' + encodeURIComponent(task.case_id) + '&related_document_key=eq.sppa_00&limit=1');
+      'select=id&case_id=eq.' + encodeURIComponent(task.case_id) + '&related_document_key=eq.sppa_00&task_type=eq.practice_pack_child&limit=1');
     var sppaTaskId = (sppaTaskRes.ok && sppaTaskRes.data && sppaTaskRes.data[0]) ? sppaTaskRes.data[0].id : null;
     if (!sppaTaskId) { sendJson(res, 200, { ok: true }); return; }
 
@@ -80317,7 +80811,7 @@ Return ONLY valid JSON with no markdown formatting:
 
     // Find the SPPA-00 task for this case
     var sppaTaskRes = await supabaseDbRequest('registration_tasks',
-      'select=id&case_id=eq.' + encodeURIComponent(task.case_id) + '&related_document_key=eq.sppa_00&limit=1');
+      'select=id&case_id=eq.' + encodeURIComponent(task.case_id) + '&related_document_key=eq.sppa_00&task_type=eq.practice_pack_child&limit=1');
     var sppaTaskId = (sppaTaskRes.ok && sppaTaskRes.data && sppaTaskRes.data[0]) ? sppaTaskRes.data[0].id : null;
     if (!sppaTaskId) { sendJson(res, 404, { error: 'SPPA-00 task not found' }); return; }
 
@@ -80446,7 +80940,7 @@ Return ONLY valid JSON with no markdown formatting:
 
     // Find the SPPA-00 task for this case to get the current PDF
     var sppaTaskRes = await supabaseDbRequest('registration_tasks',
-      'select=id&case_id=eq.' + encodeURIComponent(task.case_id) + '&related_document_key=eq.sppa_00&limit=1');
+      'select=id&case_id=eq.' + encodeURIComponent(task.case_id) + '&related_document_key=eq.sppa_00&task_type=eq.practice_pack_child&limit=1');
     var sppaTaskId = (sppaTaskRes.ok && sppaTaskRes.data && sppaTaskRes.data[0]) ? sppaTaskRes.data[0].id : null;
     if (!sppaTaskId) { sendJson(res, 404, { error: 'SPPA-00 task not found for this case' }); return; }
 
@@ -81942,48 +82436,12 @@ Return ONLY valid JSON with no markdown formatting:
       return true;
     };
 
-    // 1. A user_documents row with a stored file.
-    //    A GP can hold SEVERAL rows for one document_key — the table is keyed
-    //    (user_id, document_key, country_code), and mixed-case country codes split
-    //    them further ('AU' vs 'uk'). The old query took `limit=1` with NO country
-    //    filter, so it returned an arbitrary row: for a GP with a careers CV under
-    //    'AU' (whose object had since been removed) and the real prepared CV under
-    //    'uk', it picked the AU row, failed to stream it, and reported "No document
-    //    is stored for this slot yet" while the freshly uploaded file sat unread.
-    //    Prefer the row for the GP's resolved document country, then the newest of
-    //    the rest, and actually TRY each one — a row pointing at a dead path must
-    //    not mask a sibling row that has the file.
-    const gdpRowsRes = await supabaseDbRequest('user_documents',
-      'select=*&user_id=eq.' + encodeURIComponent(gdpUserId) + '&document_key=eq.' + encodeURIComponent(gdpKey));
-    const gdpRows = gdpRowsRes.ok && Array.isArray(gdpRowsRes.data) ? gdpRowsRes.data : [];
-    const gdpWithFile = gdpRows.filter((row) => row && (row.storage_path || row.file_url));
-    if (gdpWithFile.length) {
-      const gdpCountry = await resolveGpDocumentCountryForUser(gdpUserId);
-      const gdpRank = (row) => (normalizeDocumentCountry(row.country_code) === gdpCountry ? 0 : 1);
-      gdpWithFile.sort((a, b) => gdpRank(a) - gdpRank(b)
-        || String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
-      for (const row of gdpWithFile) {
-        const s = await supabaseStorageCreateSignedUrl(row.storage_bucket || SUPABASE_DOCUMENT_BUCKET, row.storage_path || row.file_url, '');
-        if (s && await gdpStream(s)) return;
-      }
-    }
-
-    // 2. Original onboarding upload (separate key namespace).
-    const GDP_ONBOARDING = {
-      primary_medical_degree: 'onboarding_primary_med_degree',
-      specialist_qualification: 'onboarding_specialist_qualification',
-      cct_certificate: 'onboarding_cct_certificate',
-      onboarding_primary_med_degree: 'onboarding_primary_med_degree',
-      onboarding_specialist_qualification: 'onboarding_specialist_qualification',
-      onboarding_cct_certificate: 'onboarding_cct_certificate'
-    };
-    const gdpObKey = GDP_ONBOARDING[gdpKey];
-    if (gdpObKey) {
-      for (const ctry of ['uk', 'ie', 'nz']) {
-        const p = buildOnboardingDocumentStoragePath(gdpUserId, ctry, gdpObKey);
-        const s = await supabaseStorageCreateSignedUrl(SUPABASE_DOCUMENT_BUCKET, p, '');
-        if (s && await gdpStream(s)) return;
-      }
+    // The user_documents rows with a stored file (GP's country first, then newest), then
+    // the onboarding upload. Each is TRIED in turn: a row pointing at a dead path must not
+    // mask a sibling that has the file. Shared with the form editor (listGpDocumentCandidates).
+    for (const c of await listGpDocumentCandidates(gdpUserId, gdpKey)) {
+      const s = await supabaseStorageCreateSignedUrl(c.bucket, c.path, '');
+      if (s && await gdpStream(s)) return;
     }
 
     sendJson(res, 404, { ok: false, message: 'No document is stored for this slot yet.' });
@@ -95629,6 +96087,7 @@ module.exports.__testUtils = {
   _createAhpraS80Bundle,
   _resolveS80ItemsFromOfficerEmail,
   _maybeCreateS80CombinedReplies,
+  _fileSentAmendedSppa,
   resolveCareerContractTermsFromStorage,
   parseEmailListWithNames,
   isOurOwnAddress,

@@ -696,6 +696,7 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
 .doc-upload-btn:hover{background:rgba(96,165,250,.18);border-color:var(--blue,#60a5fa)}
 .doc-upload-btn input[type="file"]{position:absolute;inset:0;opacity:0;cursor:pointer;font-size:0}
 .doc-upload-btn{z-index:1}
+.doc-edit-btn{margin-left:6px;font-family:inherit}
 .doc-checklist{display:flex;flex-direction:column;gap:6px}
 .doc-checklist-item{display:flex;align-items:center;gap:10px;padding:10px 14px;background:var(--bg2,#171a22);border:1px solid var(--border,#2a2f3a);border-radius:8px}
 .doc-checklist-check{width:20px;height:20px;border-radius:5px;border:2px solid var(--muted,#9aa3b2);display:flex;align-items:center;justify-content:center;flex-shrink:0;font-size:12px;color:transparent}
@@ -3271,7 +3272,32 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
         if(m.kind==='needs_split'&&m.original_email&&m.original_email.body){
           html+='<details style="margin-top:8px;"><summary style="cursor:pointer;font-size:12px;color:var(--muted);">View original letter</summary><pre style="white-space:pre-wrap;font-size:12px;background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:10px;margin-top:6px;max-height:240px;overflow:auto;">'+esc(m.original_email.body)+'</pre></details>';
         }
-        html+='<div style="margin-top:8px;"><button type="button" data-s80-complete="'+esc(t.id)+'" style="background:none;border:1px solid var(--border);color:var(--muted);padding:7px 13px;border-radius:8px;font-weight:600;font-size:13px;cursor:pointer;">Mark done</button></div>';
+        // An SPPA-00 item the team fixes (e.g. "Amended SPPA-00 with checkboxes ticked"): amend the
+        // form here. The server keeps the original and files the amended copy as this item's upload,
+        // so it goes to the officer through the same email flow as an uploaded document.
+        var isSppaItem=m.kind==='supervised_practice_plan'||/sppa/i.test((t.title||'')+' '+(m.deliverable||''));
+        var s80Done=t.status==='completed'||t.status==='complete';
+        var s80MarkDone='<button type="button" data-s80-complete="'+esc(t.id)+'" style="background:none;border:1px solid var(--border);color:var(--muted);padding:7px 13px;border-radius:8px;font-weight:600;font-size:13px;cursor:pointer;">Mark done</button>';
+        if(isSppaItem&&!s80Done&&m.upload){
+          var ef=m.edited_form||{};
+          var efBits=[];
+          if(ef.by) efBits.push('by '+esc(ef.by));
+          if(ef.at) efBits.push(esc(fmtD(ef.at)));
+          var efCounts=[];
+          if(ef.amended) efCounts.push(ef.amended+(ef.amended===1?' field':' fields')+' changed');
+          if(ef.marked) efCounts.push(ef.marked+(ef.marked===1?' mark':' marks')+' added');
+          html+='<div style="font-size:12px;margin-top:6px;color:#065f46;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:8px;padding:6px 9px;"><strong>✅ Amended SPPA-00 ready</strong>'+(m.upload.file_name?': '+esc(m.upload.file_name):'')+(efBits.length?' · saved '+efBits.join(' on '):'')+(efCounts.length?' · '+efCounts.join(', '):'')+'. The original is kept.</div>';
+          html+='<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;">'
+            +'<a href="/api/admin/ahpra/item/file?task_id='+esc(t.id)+'" target="_blank" rel="noopener" style="background:#f1f5f9;color:#334155;border:1px solid var(--border);padding:7px 13px;border-radius:8px;font-weight:600;font-size:13px;text-decoration:none;">View</a>'
+            +'<button type="button" data-form-edit-src="s80_item" data-form-edit-task="'+esc(t.id)+'" data-form-edit-title="SPPA-00" style="background:#eff6ff;color:#2563eb;border:1px solid #bfdbfe;padding:7px 13px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer;">Edit again</button>'
+            +'<button type="button" data-s80-officer-accept="'+esc(t.id)+'" data-s80-case="'+esc(c.id)+'" style="background:#16a34a;color:#fff;border:none;padding:7px 13px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer;">Email AHPRA officer</button>'
+            +s80MarkDone+'</div>';
+          html+='<div id="s80OfficerComposer_'+esc(t.id)+'" style="display:none;margin-top:10px;border:1px solid var(--border);border-radius:10px;padding:10px;background:#f8fafc;"></div>';
+        } else if(isSppaItem&&!s80Done){
+          html+='<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;"><button type="button" data-form-edit-src="s80_item" data-form-edit-task="'+esc(t.id)+'" data-form-edit-title="SPPA-00" title="Tick boxes, fill fields or add marks. The original is kept." style="background:#2563eb;color:#fff;border:none;padding:7px 13px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer;">Edit SPPA-00</button>'+s80MarkDone+'</div>';
+        } else {
+          html+='<div style="margin-top:8px;">'+s80MarkDone+'</div>';
+        }
       }
       html+='</div>';
     });
@@ -3849,6 +3875,12 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
       if(caseId&&(doc.file_url||doc.file_name)){
         var dtaPrev='/api/admin/gp-document-preview?case_id='+encodeURIComponent(caseId)+'&key='+encodeURIComponent(doc.key);
         h+='<button type="button" class="btn sm" data-doc-view-url="'+escAttr(dtaPrev)+'" data-doc-view-label="'+escAttr(doc.label||'Document')+'" style="margin-right:8px">View</button>';
+        // Edit opens the form editor on this slot. Unknown file type: offer it anyway, the
+        // server answers "not a PDF" and the editor shows that.
+        var dtaMime=doc.mime_type||(doc.drive_file&&doc.drive_file.mimeType)||'';
+        if(/\.pdf$/i.test(doc.file_name||'')||/pdf/i.test(dtaMime)||(!doc.file_name&&!dtaMime)){
+          h+='<button type="button" class="btn sm" data-form-edit-src="gp_document" data-form-edit-case="'+escAttr(caseId)+'" data-form-edit-key="'+escAttr(doc.key)+'" data-form-edit-title="'+escAttr(doc.label||'Document')+'" title="Tick boxes, fill fields or add marks. The original is kept." style="margin-right:8px">Edit</button>';
+        }
       }
       h+='<span class="doc-placeholder-status s-'+esc(doc.status||'pending')+'">'+esc(docStatusLabel(doc.status))+'</span>';
       h+='</div>';
@@ -3965,6 +3997,14 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
     var uploadHtml=caseId
       ?('<label class="doc-upload-btn" title="'+escAttr(uploadTitle)+'">'+(hasFile?'↑ Replace':'+ Upload')+'<input type="file" data-candidate-doc-upload="'+esc(doc.key)+'" accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.heic"></label>')
       :'';
+    /* Edit a PDF in this slot in the form editor (ticks, crosses, text, fillable fields).
+       Kept inline (no helper) because tests evaluate this function on its own. A slot
+       whose file type is unknown still gets it: the server answers "not a PDF". */
+    var editMime=doc.mime_type||(doc.drive_file&&doc.drive_file.mimeType)||'';
+    var editable=viewable&&(/\.pdf$/i.test(doc.file_name||'')||/pdf/i.test(editMime)||(!doc.file_name&&!editMime));
+    if(editable){
+      uploadHtml+='<button type="button" class="doc-upload-btn doc-edit-btn" data-form-edit-src="gp_document" data-form-edit-case="'+escAttr(caseId)+'" data-form-edit-key="'+escAttr(doc.key)+'" data-form-edit-title="'+escAttr(doc.label||'Document')+'" title="Tick boxes, fill fields or add marks. The original is kept.">Edit</button>';
+    }
     return '<div class="'+cls+'"'+viewAttrs+'>'
       +thumbHtml
       +'<div class="doc-placeholder-info">'
@@ -7825,9 +7865,12 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
         contentHtml='<div class="doc-preview-fallback"><div style="font-size:16px;font-weight:700;margin-bottom:8px">'+esc(filename)+'</div><div style="color:var(--muted)">Preview link is unavailable.</div></div>';
       }
     }
+    // A PDF filed on a task card (docId = task_documents.id) can be amended in the form editor.
+    var canEditForm=!!docId&&(/\.pdf$/i.test(filename||'')||/^data:application\/pdf[;,]/i.test(dataUrl));
     overlay.innerHTML='<div class="doc-preview-modal">'
       +'<div class="doc-preview-header"><span class="doc-preview-title">'+esc(filename)+'</span>'
-      +(driveLink&&isDriveUrl(driveLink)?'<a href="'+safeUrl(driveLink)+'" target="_blank" rel="noopener" style="margin-left:auto;margin-right:14px;font-size:12px;font-weight:600;color:#64748b;text-decoration:none;white-space:nowrap" title="Opens Google Drive. Needs a Google account the file is shared with.">Open in Drive \u2197</a>':'')
+      +(canEditForm?'<button type="button" id="docPreviewEditForm" title="Tick boxes, fill fields or add marks. The original is kept." style="margin-left:auto;margin-right:14px;background:#2563eb;color:#fff;border:none;padding:6px 12px;border-radius:8px;font-weight:700;font-size:12px;cursor:pointer;white-space:nowrap">Edit form</button>':'')
+      +(driveLink&&isDriveUrl(driveLink)?'<a href="'+safeUrl(driveLink)+'" target="_blank" rel="noopener" style="margin-left:'+(canEditForm?'0':'auto')+';margin-right:14px;font-size:12px;font-weight:600;color:#64748b;text-decoration:none;white-space:nowrap" title="Opens Google Drive. Needs a Google account the file is shared with.">Open in Drive \u2197</a>':'')
       +'<button class="gp-email-modal-close" id="docPreviewClose">\u2715</button></div>'
       +'<div class="doc-preview-body">'+contentHtml+'</div>'
       +'</div>';
@@ -7835,6 +7878,9 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
     var closeModal=function(){overlay.remove();if(blobUrl)URL.revokeObjectURL(blobUrl);};
     overlay.addEventListener("click",function(ev){if(ev.target===overlay)closeModal();});
     document.getElementById("docPreviewClose").addEventListener("click",closeModal);
+    // The preview sits above the editor overlay, so close it first.
+    var editFormBtn=document.getElementById("docPreviewEditForm");
+    if(editFormBtn)editFormBtn.addEventListener("click",function(){closeModal();openFormEditor({src:'task_document',doc_id:docId},filename);});
     // Render .docx client-side
     if(docxBlob){
       _loadDocxPreview().then(function(docxLib){
@@ -8182,6 +8228,19 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
          profile Tasks view) previously had no handler for it, so the button did nothing here. */
       var _sgpBtn=e.target.closest("[data-ops-send-gp-email]");
       if(_sgpBtn){ await _opsSendToGp(_sgpBtn); return; }
+      /* Form editor (SPPA-00 on an AHPRA item, a PDF in the doctor's documents). Ahead of the
+         card's own click, which would otherwise open the viewer instead. */
+      var feBtn=e.target.closest("[data-form-edit-src]");
+      if(feBtn){ e.preventDefault(); e.stopPropagation();
+        openFormEditor({
+          src:feBtn.getAttribute("data-form-edit-src"),
+          case_id:feBtn.getAttribute("data-form-edit-case")||'',
+          key:feBtn.getAttribute("data-form-edit-key")||'',
+          task_id:feBtn.getAttribute("data-form-edit-task")||'',
+          doc_id:feBtn.getAttribute("data-form-edit-doc")||''
+        },feBtn.getAttribute("data-form-edit-title")||'');
+        return;
+      }
       /* AHPRA s80 actions */
       var s80Rel=e.target.closest("[data-s80-release]");
       if(s80Rel){ e.preventDefault();
@@ -11685,8 +11744,12 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
   window.ahpraAcknowledge = ahpraAcknowledge;
   // ── PDF Editor Modal ──
   var _pdfEditorTaskId = null;
+  // Set while the overlay holds the form editor (openFormEditor). Only one of the two editors
+  // is ever open, and each message listener below answers only to its own editor.
+  var _formEditorSource = null;
 
   function openPdfEditor(taskId, amendField) {
+    _formEditorSource = null;
     _pdfEditorTaskId = taskId;
     var iframe = document.getElementById('pdfEditorIframe');
     var url = '/pages/pdf-editor?taskId=' + encodeURIComponent(taskId);
@@ -11697,6 +11760,7 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
 
   function closePdfEditor() {
     _pdfEditorTaskId = null;
+    _formEditorSource = null;
     document.getElementById('pdfEditorOverlay').classList.remove('open');
     document.getElementById('pdfEditorIframe').src = 'about:blank';
   }
@@ -11755,6 +11819,74 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
   });
 
   window.openPdfEditor = openPdfEditor;
+
+  // ── Form editor: amend any stored PDF (ticks, crosses, text, fillable fields) ──
+  // Same overlay as the SPPA editor above, but the page loads and saves the file itself
+  // through /api/admin/form-editor/* and only tells us when it is done. The server keeps
+  // the original and stores the amended copy alongside it.
+  // source = { src:'task_document', doc_id } | { src:'gp_document', case_id, key } | { src:'s80_item', task_id }
+  function openFormEditor(source, title) {
+    source = source || {};
+    var params = new URLSearchParams();
+    ['src', 'doc_id', 'case_id', 'key', 'task_id'].forEach(function (k) {
+      if (source[k] != null && source[k] !== '') params.set(k, String(source[k]));
+    });
+    if (!params.get('src')) return;
+    if (title) params.set('title', String(title));
+    _pdfEditorTaskId = null;
+    _formEditorSource = Object.assign({}, source);
+    document.getElementById('pdfEditorIframe').src = '/pages/pdf-editor?' + params.toString();
+    document.getElementById('pdfEditorOverlay').classList.add('open');
+  }
+
+  // After a save, also refresh the list the edited file sits in: loadAll does not reload a
+  // doctor's documents or an open task card's file list.
+  function _formEditorRefreshSource(source) {
+    if (!source) return;
+    if (source.src === 'gp_document' && source.case_id) {
+      var fc = (S.cases || []).find(function (x) { return x.id === source.case_id; });
+      if (fc) {
+        if (S.va && S.va.gpDetailCache && S.va.gpDetailCache[fc.user_id]) delete S.va.gpDetailCache[fc.user_id].gpDocuments;
+        gpSwrDrop('/api/admin/gp-documents?case_id=' + encodeURIComponent(source.case_id));
+        loadGpDocuments(fc.user_id, source.case_id);
+      }
+    } else if (source.src === 'task_document' && source.doc_id && S._opsDocCache) {
+      var ftid = null;
+      Object.keys(S._opsDocCache).some(function (k) {
+        var hit = (S._opsDocCache[k] || []).some(function (d) { return String(d.id) === String(source.doc_id); });
+        if (hit) ftid = k;
+        return hit;
+      });
+      if (!ftid) return;
+      if (S.opsExpandedId === ftid) {
+        var fot = ((S.va && S.va.dashboard && S.va.dashboard.todays_tasks) || []).find(function (t) { return t.id === ftid; });
+        if (fot) renderExpandedOpsRow(fot);
+      } else {
+        loadGpTaskDetail(ftid);
+      }
+    }
+  }
+
+  window.addEventListener('message', function (evt) {
+    if (!_formEditorSource || _pdfEditorTaskId) return;
+    if (evt.origin !== location.origin) return;
+    var feFrame = document.getElementById('pdfEditorIframe');
+    if (feFrame && evt.source !== feFrame.contentWindow) return;
+    var data = evt.data || {};
+    if (data.type === 'form-editor-cancel') { closePdfEditor(); return; }
+    if (data.type === 'form-editor-saved') {
+      var source = _formEditorSource;
+      var res = data.result || {};
+      closePdfEditor();
+      var skipped = Array.isArray(res.skipped) ? res.skipped.length : 0;
+      // cleared: an empty save on an AHPRA item removed its amended copy (the original stays).
+      toast(res.cleared ? 'Amended copy removed. The original is kept.'
+        : 'Saved. The original is kept.' + (skipped ? ' ' + skipped + (skipped === 1 ? ' field' : ' fields') + ' could not be changed.' : ''));
+      Promise.resolve(loadAll(true)).then(function () { _formEditorRefreshSource(source); }).catch(function () {});
+    }
+  });
+  window.openFormEditor = openFormEditor;
+
   function _viewSppaDoc(docId) {
     var info = S._opsDocUrls && S._opsDocUrls[docId];
     if (info && info.url) {
