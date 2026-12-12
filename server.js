@@ -34854,6 +34854,94 @@ function _capUtm(utm) {
   return out;
 }
 
+// ── Ad-click attribution (Google Ads offline conversions) ───────────────────
+// The /start page posts the ad click that brought the visitor (remembered in
+// the browser by js/site-attribution.js). It is public, unauthenticated input,
+// so nothing is stored that is not on this whitelist and in the expected shape.
+// Stored as site_enquiries.metadata.attribution; {} when nothing valid arrived.
+const LEAD_ATTRIBUTION_CLICK_IDS = ['gclid', 'gbraid', 'wbraid'];
+const LEAD_ATTRIBUTION_CLICK_KEYS = ['gclid', 'gbraid', 'wbraid', 'landing_page', 'referrer', 'click_at'];
+const LEAD_ATTRIBUTION_FIRST_KEYS = ['first_landing_page', 'first_referrer', 'first_seen_at'];
+
+function _capAttribution(input) {
+  const out = {};
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return out;
+  const str = (key) => (typeof input[key] === 'string' ? input[key].trim() : '');
+  for (const key of LEAD_ATTRIBUTION_CLICK_IDS) {
+    const v = str(key);
+    if (v && /^[A-Za-z0-9_-]{1,200}$/.test(v)) out[key] = v;
+  }
+  // A path only: a query string could carry the ?lead= magic-link token, so
+  // anything with ? or # in it is dropped rather than trimmed and trusted.
+  for (const key of ['landing_page', 'first_landing_page']) {
+    const v = str(key);
+    if (v && v.length <= 200 && /^\/[^?#\s]*$/.test(v) && !v.startsWith('//')) out[key] = v;
+  }
+  for (const key of ['referrer', 'first_referrer']) {
+    const v = str(key).toLowerCase();
+    if (v && v.length <= 120 && /^[a-z0-9.-]+$/.test(v)) out[key] = v;
+  }
+  for (const key of ['click_at', 'first_seen_at']) {
+    const v = str(key);
+    if (!v || v.length > 40 || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(v)) continue;
+    const ms = Date.parse(v);
+    if (Number.isFinite(ms)) out[key] = new Date(ms).toISOString();
+  }
+  return out;
+}
+
+// Folds a later submission's attribution into what the lead row already holds.
+//   - nothing new            → the stored attribution is kept untouched;
+//   - a new ad click id      → the newer click replaces the older one (last
+//                              click wins, as Google's own attribution does);
+//   - new, but no click id   → never erases a stored click id; only fills gaps.
+// The first-touch fields always keep the EARLIEST first_seen_at.
+function mergeLeadAttribution(existing, incoming) {
+  const prev = _capAttribution(existing);
+  const next = _capAttribution(incoming);
+  if (!Object.keys(next).length) return prev;
+  if (!Object.keys(prev).length) return next;
+  const hasClick = (a) => LEAD_ATTRIBUTION_CLICK_IDS.some((k) => a[k]);
+  const out = {};
+  const clickFrom = (hasClick(next) || !hasClick(prev)) ? next : prev;
+  const clickFill = clickFrom === next ? (hasClick(next) ? {} : prev) : {};
+  for (const k of LEAD_ATTRIBUTION_CLICK_KEYS) {
+    if (clickFrom[k]) out[k] = clickFrom[k];
+    else if (clickFill[k]) out[k] = clickFill[k];
+  }
+  const prevFirst = Date.parse(prev.first_seen_at || '');
+  const nextFirst = Date.parse(next.first_seen_at || '');
+  const firstFrom = (Number.isFinite(nextFirst) && (!Number.isFinite(prevFirst) || nextFirst < prevFirst)) ? next : prev;
+  const firstOther = firstFrom === next ? prev : next;
+  const firstSrc = LEAD_ATTRIBUTION_FIRST_KEYS.some((k) => firstFrom[k]) ? firstFrom : firstOther;
+  for (const k of LEAD_ATTRIBUTION_FIRST_KEYS) if (firstSrc[k]) out[k] = firstSrc[k];
+  return out;
+}
+
+// Applies a later ad touch to an EXISTING lead's metadata (a recognised visitor
+// re-submitting the form, or booking without the form). Returns true when the
+// metadata changed. metadata.utm is the tags the lead first arrived with and is
+// never rewritten here; when a newer ad click arrives with different tags they
+// are kept beside it as metadata.utm_latest.
+function applyLeadAdTouch(metadata, body) {
+  if (!metadata || typeof metadata !== 'object') return false;
+  const incoming = _capAttribution(body && body.attribution);
+  if (!Object.keys(incoming).length) return false;
+  const before = JSON.stringify(_capAttribution(metadata.attribution));
+  const merged = mergeLeadAttribution(metadata.attribution, incoming);
+  let changed = false;
+  if (JSON.stringify(merged) !== before || !metadata.attribution) { metadata.attribution = merged; changed = true; }
+  const newClick = LEAD_ATTRIBUTION_CLICK_IDS.some((k) => incoming[k] && merged[k] === incoming[k]);
+  const utm = _capUtm(body && body.utm);
+  if (newClick && Object.keys(utm).length &&
+      JSON.stringify(utm) !== JSON.stringify(metadata.utm || {}) &&
+      JSON.stringify(utm) !== JSON.stringify(metadata.utm_latest || {})) {
+    metadata.utm_latest = utm;
+    changed = true;
+  }
+  return changed;
+}
+
 function buildConsultLeadRow(input) {
   // countryRecognised is what lets a lead qualify without the "are you a registered
   // GP?" question, which the live form no longer asks. See screenConsultLead.
@@ -34950,6 +35038,8 @@ function buildConsultLeadRow(input) {
       ip: input.ip || null,
       user_agent: String(input.userAgent || '').slice(0, 300),
       utm: _capUtm(input.utm),
+      // The ad click behind this enquiry (gclid etc.) — see _capAttribution.
+      attribution: _capAttribution(input.attribution),
       fb_lead_id: input.leadId || null,
       // Which Meta form (and ad) produced this lead. The form id is the A/B
       // arm marker for the straight-to-Calendly form test: booking rate per
@@ -60854,6 +60944,9 @@ async function handleApi(req, res, pathname) {
       if (reScreened) { delete consult.screened_out; if (!consult.token) consult.token = consultLead.generateConsultToken(); }
       else consult.screened_out = true;
       const metadata = Object.assign({}, known.metadata, { consult });
+      // A returning visitor may have come back through a newer ad. Keep that
+      // click, and never let an empty submission wipe the one already stored.
+      applyLeadAdTouch(metadata, body);
       const patch = {
         name: validated.value.name, email: validated.value.email,
         phone: validated.value.phone || null, state: validated.value.country || null, metadata
@@ -60873,7 +60966,7 @@ async function handleApi(req, res, pathname) {
       // isGp is a required boolean, so every value here is something the doctor
       // deliberately selected. That IS positive evidence, so a decline is safe.
       countryRecognised: true,
-      source: 'site_start_form', utm: body.utm, ip, userAgent: req.headers['user-agent']
+      source: 'site_start_form', utm: body.utm, attribution: body.attribution, ip, userAgent: req.headers['user-agent']
     }));
     const stored = await insertSiteEnquiryRow(row);
     if (!stored) { sendJson(res, 500, { ok: false, error: 'Failed to store enquiry.' }); return; }
@@ -60970,6 +61063,9 @@ async function handleApi(req, res, pathname) {
       call_booked_at: metadata.consult.call_booked_at || new Date().toISOString()
     });
     if (question) metadata.consult.call_question = question;
+    // A recognised lead books without the enquiry form, so this is where the ad
+    // click that brought them back gets recorded.
+    applyLeadAdTouch(metadata, body);
     // A late booking after the not_booked sequence exhausted itself — or after
     // the doctor replied on WhatsApp and the notes stopped — should re-open
     // booked_no_signup rather than stay stopped forever. A real unsubscribe or
@@ -61062,6 +61158,8 @@ async function handleApi(req, res, pathname) {
       if (metadata.consult.stopped === 'exhausted' || metadata.consult.stopped === 'replied') delete metadata.consult.stopped;
       rowPatch.metadata = metadata;
     }
+    // Same as /booked: record the ad click a recognised lead came back through.
+    if (applyLeadAdTouch(metadata, body)) rowPatch.metadata = metadata;
     if (fresh.status === 'new') rowPatch.status = 'contacted';
     if (question && !fresh.message) rowPatch.message = question;
     if (Object.keys(rowPatch).length) await updateSiteEnquiryRow(row.id, rowPatch);
@@ -96512,6 +96610,9 @@ module.exports.__testUtils = {
   __resetSiteEnquiryRateLimitForTest,
   __resetSiteEnquiriesForTest,
   __seedSiteEnquiriesForTest,
+  _capAttribution,
+  mergeLeadAttribution,
+  applyLeadAdTouch,
   insertSiteEnquiryRow,
   listSiteEnquiryRows,
   updateSiteEnquiryRow,

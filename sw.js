@@ -85,7 +85,10 @@
   // (hidden-attribute guard on every page, AHPRA gateway re-draw, practice-document
   // downloads). All GP pages changed and are served stale-while-revalidate from
   // PAGE_CACHE, so without this bump doctors keep the broken Download buttons.
-  var VERSION = "20261212a";
+  // 20261212b: js/site-attribution.js added to every site-*.html (remembers the
+  // ad click so the /start enquiry carries it). Marketing pages are served
+  // stale-while-revalidate to app users, so the bump lands it on the next visit.
+  var VERSION = "20261212b";
   var STATIC_CACHE = "gp-link-static-" + VERSION;
   var PAGE_CACHE = "gp-link-pages-" + VERSION;
   var RUNTIME_CACHE = "gp-link-runtime-" + VERSION;

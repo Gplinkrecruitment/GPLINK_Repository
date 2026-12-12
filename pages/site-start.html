@@ -530,6 +530,7 @@ document.head.appendChild(g);})();
   </div>
   <div class="foot-base container"><span>© GP Link</span><span><a href="/pages/privacy">Privacy</a> · <a href="/pages/terms">Terms</a></span></div>
 </footer>
+<script src="/js/site-attribution.js?v=20261212a"></script>
 <script src="/js/site.js?v=20260729b"></script>
 <script>
 (function () {
@@ -540,6 +541,19 @@ document.head.appendChild(g);})();
 
   var utm = {};
   params.forEach(function (v, k) { if (/^utm_/.test(k)) utm[k] = v; });
+
+  // The ad click that brought this visitor, remembered by js/site-attribution.js
+  // even when they landed on another page first. The tags on this address win;
+  // otherwise the stored ones are sent. Read at send time, never throws.
+  function adTouch() {
+    try {
+      var t = window.GPLinkAttribution && window.GPLinkAttribution.get();
+      if (t && typeof t === 'object') return { utm: t.utm || {}, attribution: t.attribution || {} };
+    } catch (e) {}
+    return { utm: {}, attribution: {} };
+  }
+  function leadUtm() { return Object.keys(utm).length ? utm : adTouch().utm; }
+  function leadAttribution() { return adTouch().attribution; }
 
   var FETCH_ERR_MSG = 'Something went wrong sending that. Please check your connection and try again.';
 
@@ -754,7 +768,7 @@ document.head.appendChild(g);})();
     pk.slotBook.textContent = 'Booking…';
     pk.slotWait.hidden = false;
     pk.slotErr.hidden = true;
-    post('/api/public/consult-lead/book', { token: lead.token, start_time: picker.chosen, tz: picker.tz, question: question })
+    post('/api/public/consult-lead/book', { token: lead.token, start_time: picker.chosen, tz: picker.tz, question: question, utm: leadUtm(), attribution: leadAttribution() })
       .then(function (r) {
         if (r.json && r.json.ok) { onSlotBooked(r.json.start_time || picker.chosen); return; }
         var reason = r.json && r.json.reason;
@@ -802,7 +816,7 @@ document.head.appendChild(g);})();
     // Guarded because the pixel only initialises on the real domain.
     if (typeof fbq === 'function') { fbq('track', 'Schedule'); }
     reportGoogleBooking();
-    if (lead.token) { post('/api/public/consult-lead/booked', { token: lead.token, question: lead.question || '' }).catch(function () {}); }
+    if (lead.token) { post('/api/public/consult-lead/booked', { token: lead.token, question: lead.question || '', utm: leadUtm(), attribution: leadAttribution() }).catch(function () {}); }
     var su = document.getElementById('confirmedSignup');
     if (lead.email) su.href = '/pages/signin?signup=1&email=' + encodeURIComponent(lead.email);
     show('bookConfirmed');
@@ -952,7 +966,8 @@ document.head.appendChild(g);})();
       country: country,
       question: document.getElementById('cfQuestion').value.trim(),
       website: document.getElementById('cfWebsite').value,
-      utm: utm
+      utm: leadUtm(),
+      attribution: leadAttribution()
     };
     if (!payload.name || !payload.email || !payload.phone || !country) {
       err.textContent = 'Please fill in your name, email, phone and where you trained.'; err.hidden = false; return;
@@ -995,7 +1010,8 @@ document.head.appendChild(g);})();
         // waitlist:true is what lets this row through without a phone — it is an
         // email capture, not a booking. See validateConsultLeadPayload.
         name: 'Future-country lead', email: em, isGp: false, country: 'other', waitlist: true,
-        question: 'Keep me posted when GP Link supports my country.', utm: utm
+        question: 'Keep me posted when GP Link supports my country.', utm: leadUtm(),
+        attribution: leadAttribution()
       }).catch(function () {});
     }
     document.getElementById('tdThanks').hidden = false;
