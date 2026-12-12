@@ -12548,6 +12548,10 @@ async function runCeoPipelineLiveRefresh(opts) {
     // for, when Xero names nobody on it (lib/invoice-doctor-resolver.js).
     readInvoiceDoctor: String(process.env.INVOICE_DOCTOR_RESOLVER_DISABLED || '').trim().toLowerCase() === 'true' ? null
       : lrLib.createAnthropicReader({ apiKey: ANTHROPIC_API_KEY, model: lrModel, url: ANTHROPIC_MESSAGES_URL, checkBudget: checkAnthropicBudget, recordSpend: recordAnthropicSpend, system: require('./lib/invoice-doctor-resolver.js').SYSTEM_PROMPT }),
+    // And a third question: who is a doctor the board knows only by a surname
+    // (lib/doctor-identity.js). Kill switch: DOCTOR_IDENTITY_DISABLED=true.
+    readIdentity: String(process.env.DOCTOR_IDENTITY_DISABLED || '').trim().toLowerCase() === 'true' ? null
+      : lrLib.createAnthropicReader({ apiKey: ANTHROPIC_API_KEY, model: lrModel, url: ANTHROPIC_MESSAGES_URL, checkBudget: checkAnthropicBudget, recordSpend: recordAnthropicSpend, maxTokens: 300, system: require('./lib/doctor-identity.js').SYSTEM_PROMPT }),
     tz: lrTz,
     timeBudgetMs: lrOpts.timeBudgetMs,
     force: lrOpts.force === true,
