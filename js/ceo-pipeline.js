@@ -552,7 +552,7 @@
     if (s) {
       out += 'At: <b>' + esc(s.label) + '</b>' + (s.since ? ', since ' + esc(dayMonth(s.since)) : (s.seen ? ' (noted ' + esc(dayMonth(s.seen)) + ')' : '')) +
         (s.set_by === 'live-refresh' ? ' · <span class="pl-ambertxt"' + (s.quote ? ' title="' + escAttr(s.quote) + '"' : '') + '>read from messages, check it</span>'
-          : s.set_by === 'app' ? ' · <span class="pl-dim">from the app</span>' : ' · <span class="pl-dim">set by you</span>');
+          : s.set_by === 'app' ? ' · <span class="pl-dim">from the app</span>' : s.set_by === 'board' ? ' · <span class="pl-dim">from the board column</span>' : ' · <span class="pl-dim">set by you</span>');
       if (d.start_estimate) {
         out += '<br>Estimate from the steps: about ' + esc(dateWords(d.start_estimate.date)) + (d.start_range && d.start_range.words ? ', ' + esc(d.start_range.words) : '') +
           (d.start_estimate.overrun ? ' · <span class="pl-ambertxt">this step is taking longer than usual</span>' : '');
@@ -563,7 +563,7 @@
     out += ' <span class="pl-step-acts">' +
       (s && s.set_by === 'live-refresh' ? btn('Confirm', 'step-confirm', 'pl-sm pl-good', 'data-id="' + id + '" title="Yes, this is the right step. Keeps it as set by you."') : '') +
       btn(s ? 'Change step' : 'Set step', 'step-open', 'pl-sm pl-ghost', 'data-id="' + id + '"') +
-      (s && s.set_by !== 'app' ? btn('Remove', 'step-clear', 'pl-sm pl-ghost', 'data-id="' + id + '"') : '') + '</span></div>';
+      (s && s.set_by !== 'app' && s.set_by !== 'board' ? btn('Remove', 'step-clear', 'pl-sm pl-ghost', 'data-id="' + id + '"') : '') + '</span></div>';
     return out;
   }
   function stepFormHtml(d, steps) {

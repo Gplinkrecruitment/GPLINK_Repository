@@ -103,7 +103,7 @@ describe('lib/income-forecast — real Xero rows (26 Nov 2026)', () => {
 
   it('INV-8515 follows its pipeline_person_id to Dr Avais Hussain; INV-852 names nobody, so Date unknown', () => {
     const avais = f.buckets.flatMap((b) => b.items).find((i) => i.invoice_number === 'INV-8515');
-    expect(avais).toMatchObject({ kind: 'second_half', doctor: 'Dr Mohammed Avais Hussain', person_id: P.avais, amount_inc_gst: 11000, date: '2027-02-01', bucket: '2027-02' }); // visa → today + 60 days, + 7
+    expect(avais).toMatchObject({ kind: 'second_half', doctor: 'Dr Mohammed Avais Hussain', person_id: P.avais, amount_inc_gst: 11000, date: '2027-02-22', bucket: '2027-02' }); // Visa column → at the visa step: 60 days visa + 21 days move, + 7
     expect(items('unknown')).toEqual([['second_half', '', 12375, 'INV-852']]);
     expect(bucket('unknown').items[0]).toMatchObject({ confidence: 'unknown', from: 'Fady Tadros' });
   });

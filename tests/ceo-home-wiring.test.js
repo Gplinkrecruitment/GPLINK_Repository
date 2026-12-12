@@ -26,7 +26,7 @@ describe('CEO Overview home section wiring', () => {
     expect(i('/js/ceo-pipeline.js?v=')).toBeLessThan(i('/js/ceo-home.js?v='));
     // The modules it depends on were re-served under a new version with it.
     expect(html).toContain('/js/ceo-overview.js?v=20261210a');
-    expect(html).toContain('/js/ceo-pipeline.js?v=20261212a');
+    expect(html).toContain('/js/ceo-pipeline.js?v=20261212b');
   });
 
   it('mounts first in the Overview panel, above the pipeline folds and the folded Overview', () => {

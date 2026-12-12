@@ -542,7 +542,7 @@ describe('wiring: page, module, stylesheet and server', () => {
   const server = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
 
   it('the changed files carry the new cache buster', () => {
-    expect(html).toContain('/js/ceo-pipeline.js?v=20261212a');
+    expect(html).toContain('/js/ceo-pipeline.js?v=20261212b');
     expect(html).toContain('/css/ceo-pipeline.css?v=20261212a');
   });
 
@@ -587,5 +587,18 @@ describe('wiring: page, module, stylesheet and server', () => {
     expect(block).toContain("await plEvent(psRow.id, 'note', psOut.event);");
     // The allow-list entry sits before the session check that guards the whole block.
     expect(server.indexOf('\\/process-step$/.test(pathname) ||')).toBeLessThan(server.indexOf('var plCtx = requireCeoSession(req, res);'));
+  });
+});
+
+describe('the board column is evidence of the step', () => {
+  it('a card in the Visa column is at least at the visa step, even when the app lags', () => {
+    expect(est.resolveStep({ stored: null, case_stage: 'myintealth', board_stage: 'visa' })).toMatchObject({ step: 'visa', set_by: 'board' });
+    expect(est.resolveStep({ stored: null, case_stage: '', board_stage: 'visa' })).toMatchObject({ step: 'visa', set_by: 'board' });
+    expect(est.resolveStep({ stored: null, case_stage: 'pbs', board_stage: 'visa' })).toMatchObject({ step: 'medicare_pbs', set_by: 'app' });
+    expect(est.resolveStep({ stored: null, case_stage: 'myintealth', board_stage: 'signed' })).toMatchObject({ step: 'identity_verification', set_by: 'app' });
+  });
+  it('never overrides a step the owner set', () => {
+    const stored = { step: 'ahpra_registration', since: null, set_by: 'owner', set_at: '2026-12-01T00:00:00Z' };
+    expect(est.resolveStep({ stored, case_stage: '', board_stage: 'visa' })).toMatchObject({ step: 'ahpra_registration', set_by: 'owner' });
   });
 });

@@ -1720,7 +1720,7 @@ describe('wiring on the dashboard', () => {
     expect(html).toContain('<script src="/js/ceo-assist.js?v=20261212b"></script>');
     expect(html).toContain('<link rel="stylesheet" href="/css/ceo-assist.css?v=20261210a" />');
     expect(html.indexOf('/js/ceo-home.js?v=')).toBeLessThan(html.indexOf('/js/ceo-assist.js?v='));
-    ['/js/ceo-overview.js?v=20261210a', '/js/ceo-pipeline.js?v=20261212a', '/js/ceo-home.js?v=20261210a', '/css/ceo-pipeline.css?v=20261212a'].forEach((t) => expect(html).toContain(t));
+    ['/js/ceo-overview.js?v=20261210a', '/js/ceo-pipeline.js?v=20261212b', '/js/ceo-home.js?v=20261210a', '/css/ceo-pipeline.css?v=20261212a'].forEach((t) => expect(html).toContain(t));
   });
 
   it('the panel talks only to the assistant routes and the contact route, which the server serves', () => {
