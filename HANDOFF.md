@@ -1,7 +1,8 @@
 # HANDOFF: onboarding drop-out fix
 
-Last updated: 2026-12-12. Branch: `worktree-onboarding-dropout-fix` (based on `a1bae542`).
-**Not live.** The owner asked to see it on localhost first. Do not push to `main` until they say so.
+Last updated: 2026-12-12.
+**Live** on `main` since 12 Dec 2026 (`0edd838d` + `3effd39e`), after the owner reviewed it on localhost.
+Confirmed on app.mygplink.com.au: `/api/health` reports commit `3effd39e` and `sw.js` VERSION `20261212a`.
 
 ## Why
 
@@ -74,9 +75,9 @@ screen, the profile row, `?id=1` re-upload page, and the CEO candidate card.
 
 ## Next steps
 
-1. Owner reviews on `http://localhost.:3100/pages/signin` and says go or asks for changes.
-2. On go: `git fetch origin main`, rebase if needed, run the tests, `git push origin HEAD:main`.
-3. After go-live: upload one real PDF passport, and watch the drop-off numbers for two weeks.
+1. Upload one real PDF passport on the live site: the PDF scan has never run against the real model.
+2. Watch the drop-off numbers for two weeks, the ID step in particular.
+3. Owner to decide on server-side enforcement of the ID rule (known issue 1).
 
 ## Local preview
 
