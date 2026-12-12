@@ -10,8 +10,10 @@
  *      instruction.
  *   3. "Approve and do it" runs the stored plan (POST /api/ceo/assist/execute)
  *      with only the edited fields; the server works out the recipient itself.
- *      A message from the owner's own WhatsApp cannot be sent by the server: it
- *      opens in WhatsApp with the words typed in, and the owner presses send.
+ *      A WhatsApp step goes out automatically from the GP Link business number.
+ *      Only when that number cannot carry the message (the step says why) is it
+ *      a message from the owner's own WhatsApp, which the server cannot send:
+ *      it opens in WhatsApp with the words typed in, and the owner presses send.
  *
  * The panel lives in its own root on <body>, outside the board and the
  * Overview, so their 60 second redraws never close it or lose what was typed.
@@ -82,6 +84,7 @@
       '<div class="ta-step-h">' + (total > 1 ? '<span class="ta-num">' + (step.i + 1) + '</span>' : '') + '<span class="ta-kind">' + esc(step.label) + '</span></div>' +
       (to ? '<div class="ta-to">To <b>' + esc(to.name || 'them') + '</b>' + (to.address ? ' · ' + esc(to.address) : '') + '</div>' : '') +
       (step.when ? '<div class="ta-when">' + esc(step.when) + '</div>' : '') +
+      (step.time_from ? '<div class="ta-note">Time from: ' + esc(step.time_from) + '</div>' : '') +
       fixedHtml(step) +
       '<div class="ta-fields">' + fields.map(function (n) { return fieldHtml(step, n); }).join('') + '</div>' +
       (step.preview ? '<div class="ta-lbl">How it will read</div><div class="ta-preview">' + esc(step.preview) + '</div>' : '') +
@@ -111,7 +114,7 @@
       var r = state.result || {};
       var rows = (r.results || []).map(function (x) {
         return '<li class="ta-res ' + (x.ok ? 'ta-ok' : x.skipped ? 'ta-skip' : 'ta-bad') + '"><span class="ta-mark" aria-hidden="true">' + (x.ok ? '✓' : x.skipped ? '·' : '✕') + '</span><div>' + esc(x.message || '') +
-          (x.open_url ? ' <a class="ta-a" href="' + escAttr(x.open_url) + '" target="_blank" rel="noopener">Open WhatsApp again</a>' : '') +
+          (x.open_url ? ' <a class="ta-a" href="' + escAttr(x.open_url) + '" target="_blank" rel="noopener">' + (x.fallback ? 'Open WhatsApp' : 'Open WhatsApp again') + '</a>' : '') +
           (x.zoom_link ? '<div class="ta-link">' + esc(x.zoom_link) + '</div>' : '') + '</div></li>';
       }).join('');
       return '<div class="ta-summary ' + (r.ok ? 'ta-ok' : 'ta-bad') + '">' + esc(r.message || (r.ok ? 'Done.' : 'It did not work.')) + '</div>' +

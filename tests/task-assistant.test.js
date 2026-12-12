@@ -104,6 +104,11 @@ const PLAN_ZOOM = {
   needs_from_owner: null, next_step_after: 'Have the call on Saturday', confidence: 0.9
 };
 const PLAN_WA = { summary: 'Reply to Kana on WhatsApp.', steps: [{ kind: 'whatsapp_personal', text: 'Hi Kana, all good for Saturday. Speak then!' }], needs_from_owner: null, next_step_after: 'Wait for her reply', confidence: 0.8 };
+// The business number not connected: a message for her stays on the owner's own
+// WhatsApp (wa.me link). Used by the tests of the Zoom and own-WhatsApp mechanics;
+// with it connected, a call reminder outside the window goes as the approved
+// reminder template instead (see 'business WhatsApp sends on approval' below).
+const NO_BIZ = ['whatsappText', 'whatsappTemplate'];
 
 // One world of stand-ins. o: { rows, invoices, practices, enquiries, mail, reply, deps, send, dtChat, emails, state }
 function world(o) {
@@ -375,7 +380,7 @@ describe('times', () => {
 // ── PLAN ────────────────────────────────────────────────────────────────────
 describe('planTask: gathers, asks once, validates, stores, sends nothing', () => {
   it('drafts the Zoom reminder for the doctor the owner pressed (the 9 Dec case)', async () => {
-    const w = world({ reply: PLAN_ZOOM });
+    const w = world({ without: NO_BIZ,  reply: PLAN_ZOOM });
     const out = await w.plan(KANA_T);
     expect(out.status).toBe(200);
     const p = out.json.plan;
@@ -458,7 +463,7 @@ describe('planTask: gathers, asks once, validates, stores, sends nothing', () =>
   });
 
   it('planOnly gathers, asks and validates but stores and saves nothing', async () => {
-    const w = world({ reply: PLAN_ZOOM });
+    const w = world({ without: NO_BIZ,  reply: PLAN_ZOOM });
     const out = await w.plan({ kind: 'person', id: KANA, planOnly: true });
     expect(out.status).toBe(200);
     expect(out.json.stored).toBe(false);
@@ -515,7 +520,7 @@ describe('planTask: gathers, asks once, validates, stores, sends nothing', () =>
 // ── EXECUTE ─────────────────────────────────────────────────────────────────
 describe('executePlan: the stored plan, re-checked, in order, once', () => {
   it('creates the Zoom meeting, fills the link into the message and hands back a WhatsApp link (never sends it)', async () => {
-    const w = world({ reply: PLAN_ZOOM });
+    const w = world({ without: NO_BIZ,  reply: PLAN_ZOOM });
     const p = (await w.plan(KANA_T)).json.plan;
     const out = await w.execute({ plan_id: p.id, steps: [] });
     expect(out.status).toBe(200);
@@ -523,7 +528,10 @@ describe('executePlan: the stored plan, re-checked, in order, once', () => {
     expect(w.sent.zoom).toEqual([{ topic: 'GP Link chat with Kana', startIso: '2026-12-12T09:00:00.000Z', durationMin: 30, timezone: 'Europe/London' }]);
     const r = out.json.results;
     expect(r[0]).toMatchObject({ kind: 'zoom_meeting', ok: true, zoom_link: ZOOM_NEW });
-    expect(r[1].message).toBe('Opened in WhatsApp, press send there.');
+    // The business number is not connected in this world, so the message stays
+    // on his own WhatsApp, and the result says so first.
+    expect(r[1].message).toBe('Not sent automatically: Business WhatsApp is not connected. It is typed in for you in WhatsApp, press send there.');
+    expect(r[1].fallback).toBe(true);
     const url = new URL(r[1].open_url);
     expect(url.origin + url.pathname).toBe('https://wa.me/447700900123');
     expect(url.searchParams.get('text')).toBe('Hi Kana, here is the link for Saturday 12 Dec at 9am UK time: ' + ZOOM_NEW + '\n\nSpeak then!');
@@ -534,7 +542,7 @@ describe('executePlan: the stored plan, re-checked, in order, once', () => {
   });
 
   it('writes a note on the card for each step, honest that the message was only opened', async () => {
-    const w = world({ reply: PLAN_ZOOM });
+    const w = world({ without: NO_BIZ,  reply: PLAN_ZOOM });
     const p = (await w.plan(KANA_T)).json.plan;
     await w.execute({ plan_id: p.id });
     const notes = w.events().filter((e) => e.created_by === OWNER);
@@ -546,7 +554,7 @@ describe('executePlan: the stored plan, re-checked, in order, once', () => {
   });
 
   it('updates the card the way Done does', async () => {
-    const w = world({ reply: PLAN_ZOOM });
+    const w = world({ without: NO_BIZ,  reply: PLAN_ZOOM });
     const p = (await w.plan(KANA_T)).json.plan;
     const out = await w.execute({ plan_id: p.id });
     const row = w.rowOf(KANA);
@@ -562,7 +570,7 @@ describe('executePlan: the stored plan, re-checked, in order, once', () => {
   });
 
   it('applies only the fields the owner may edit', async () => {
-    const w = world({ reply: PLAN_ZOOM });
+    const w = world({ without: NO_BIZ,  reply: PLAN_ZOOM });
     const p = (await w.plan(KANA_T)).json.plan;
     const out = await w.execute({ plan_id: p.id, next_step_after: 'Ring her Monday', steps: [
       { i: 1, text: 'Kana, link for Sat: {{zoom_link}}', kind: 'email', phone: '+10000000000', to: 'someone@else.example' },
@@ -662,7 +670,7 @@ describe('executePlan: the stored plan, re-checked, in order, once', () => {
       { t: iso(NOW - 2 * DAY), from: 'me', text: 'Saturday 12 Dec at 9am your time. Link: ' + ZOOM_OLD },
       { t: iso(NOW - 20 * HOUR), from: 'them', text: 'Could you send the Zoom link again please?' }
     ] } })];
-    const w = world({ rows, reply: { summary: 'Send the same link again.', steps: [{ kind: 'zoom_meeting', existing_link: ZOOM_OLD, topic: 'Chat' }, { kind: 'whatsapp_personal', text: 'Here it is again: {{zoom_link}}' }], confidence: 0.9 } });
+    const w = world({ without: NO_BIZ,  rows, reply: { summary: 'Send the same link again.', steps: [{ kind: 'zoom_meeting', existing_link: ZOOM_OLD, topic: 'Chat' }, { kind: 'whatsapp_personal', text: 'Here it is again: {{zoom_link}}' }], confidence: 0.9 } });
     const planned = await w.plan(KANA_T);
     expect(w.prompts[0]).toContain('Zoom links on file: ' + ZOOM_OLD);
     expect(planned.json.plan.steps[0].editable).toEqual([]);
@@ -673,7 +681,7 @@ describe('executePlan: the stored plan, re-checked, in order, once', () => {
   });
 
   it('stops at the first failure and does not touch the card', async () => {
-    const w = world({ reply: PLAN_ZOOM, send: { zoom: { ok: false, error: 'Zoom is down' } } });
+    const w = world({ without: NO_BIZ,  reply: PLAN_ZOOM, send: { zoom: { ok: false, error: 'Zoom is down' } } });
     const p = (await w.plan(KANA_T)).json.plan;
     const out = await w.execute({ plan_id: p.id });
     expect(out.status).toBe(502);
@@ -695,7 +703,7 @@ describe('executePlan: the stored plan, re-checked, in order, once', () => {
   });
 
   it('runs a plan once: a second approve gets the first answer and does nothing again', async () => {
-    const w = world({ reply: PLAN_ZOOM });
+    const w = world({ without: NO_BIZ,  reply: PLAN_ZOOM });
     const p = (await w.plan(KANA_T)).json.plan;
     const first = await w.execute({ plan_id: p.id });
     const eventsAfter = w.events().length;
@@ -708,7 +716,7 @@ describe('executePlan: the stored plan, re-checked, in order, once', () => {
   });
 
   it('a failed run is also final: the plan is not retried by pressing again', async () => {
-    const w = world({ reply: PLAN_ZOOM, send: { zoom: { ok: false, error: 'down' } } });
+    const w = world({ without: NO_BIZ,  reply: PLAN_ZOOM, send: { zoom: { ok: false, error: 'down' } } });
     const p = (await w.plan(KANA_T)).json.plan;
     await w.execute({ plan_id: p.id });
     const again = await w.execute({ plan_id: p.id });
@@ -819,6 +827,389 @@ describe('executePlan: the stored plan, re-checked, in order, once', () => {
     const out = await w.execute({ plan_id: planned.json.plan.id });
     expect(out.json.ok).toBe(true);
     expect(w.outside()).toBe(0);
+    expect(w.rowOf(KANA).waiting_on_owner).toBe(true);
+  });
+});
+
+// ── approve = sent (owner 12 Dec 2026) ──────────────────────────────────────
+// "it should automatically send via whatsapp without needing further inputs
+// after the dashboard". The business number sends on approval; the owner's own
+// WhatsApp is only the fallback, and says why.
+describe('business WhatsApp sends on approval; his own WhatsApp only when it cannot', () => {
+  const inWindow = [{ id: 'm1', messageOriginType: 'CUSTOMER', messageTime: NOW - 3 * HOUR, message: { text: 'Hi, is Saturday still on?' } }];
+  // Kana's chat with the Zoom link already in it, and the time she agreed.
+  const linkRows = (over, text) => [waRow(Object.assign({ metadata: { wa_recent: [
+    { t: iso(NOW - 2 * DAY), from: 'me', text: text || ('Saturday 12 Dec at 9am your time. Link: ' + ZOOM_OLD) },
+    { t: iso(NOW - 20 * HOUR), from: 'them', text: 'Could you send the Zoom link again please?' }
+  ] } }, over || {})), dealRow()];
+  const reminderPlan = (date, time, tz) => ({
+    summary: 'Remind Kana about Saturday\'s call on the business WhatsApp, with the link.',
+    steps: [{ kind: 'zoom_meeting', existing_link: ZOOM_OLD, topic: 'GP Link chat' }, { kind: 'whatsapp_business', mode: 'reminder', date, time, timezone: tz || 'Europe/London' }],
+    needs_from_owner: null, next_step_after: 'Have the call on Saturday', confidence: 0.9
+  });
+  const booked = (email, at) => ({ id: crypto.randomUUID(), user_id: null, invitee_email: email, meeting_kind: 'consult', status: 'booked', scheduled_at: at, zoom_join_url: ZOOM_OLD });
+
+  it('words the call time the way the reminder says it, on the doctor\'s clock', () => {
+    expect(ta.callWords(ta.zonedToMs('2026-12-12', '23:00', 'Europe/London'), 'Europe/London')).toBe('Saturday 12 Dec at 11pm UK time');
+    expect(ta.callWords(ta.zonedToMs('2026-12-12', '09:30', 'Europe/London'), 'Europe/London')).toBe('Saturday 12 Dec at 9:30am UK time');
+    expect(ta.callWords(ta.zonedToMs('2026-12-12', '23:00', 'Europe/London'), 'Asia/Dubai')).toBe('Sunday 13 Dec at 3am Dubai time');
+    expect(ta.callWords(ta.zonedToMs('2026-12-12', '23:00', 'Europe/London'), 'Australia/Sydney')).toBe('Sunday 13 Dec at 10am Sydney time');
+  });
+
+  it('recognises a time of day the way people write it, and nothing looser', () => {
+    ['11pm', '11 pm', '11:00pm', '11.00 p.m.', '23:00', 'at 23.00 UK', 'Sat 11 PM'].forEach((t) => expect(ta.mentionsTime(t, 23, 0)).toBe(true));
+    ['11:30pm', '111pm', '12/12', '11am', '1pm', '2026-12-12'].forEach((t) => expect(ta.mentionsTime(t, 23, 0)).toBe(false));
+    ['9:30am', '09:30', '9.30', '9:30 AM'].forEach((t) => expect(ta.mentionsTime(t, 9, 30)).toBe(true));
+    ['21:30', '9:30pm'].forEach((t) => expect(ta.mentionsTime(t, 9, 30)).toBe(false));
+    // A bare "9:30" is 24-hour time: it never stands for half past nine at night.
+    expect(ta.mentionsTime('9:30', 21, 30)).toBe(false);
+  });
+
+  it('checkStep: the reminder for a warm doctor or a lead, after a Zoom step, in the next 14 days', () => {
+    const z = { kind: 'zoom_meeting', existing_link: ZOOM_OLD };
+    const r = { kind: 'whatsapp_business', mode: 'reminder', date: '2026-12-12', time: '09:00', timezone: 'Europe/London' };
+    const out = ctx({ window: { open: false }, person: { id: KANA, name: 'Dr Kana Bellweather', stage: 'warm' } });
+    const check = (step, c, steps) => ta.checkStep(step, c || out, steps || [z, step], (steps || [z, step]).indexOf(step));
+    expect(check(r).ok).toBe(true);
+    expect(check(r, Object.assign({}, out, { person: { id: KANA, name: 'Dr Kana Bellweather', stage: 'consult' } })).ok).toBe(true);
+    expect(check(r, Object.assign({}, out, { kind: 'lead', person: { id: 'lead-x', name: 'Orla Fenwick', stage: 'lead' } })).ok).toBe(true);
+    // Its wording says "free 30-minute consultation": nobody past that stage.
+    for (const stage of ['matched', 'signed', 'visa', 'started']) {
+      const res = check(r, Object.assign({}, out, { person: { id: TOMAS, name: 'Dr Tomas Venn', stage } }));
+      expect(res.ok).toBe(false);
+      expect(res.message).toMatch(/^The call reminder says "free 30-minute consultation", and Dr Tomas Venn is past that \(stage: .+\)\. Use the two-paragraph message instead\.$/);
+    }
+    expect(check(r, ctx({ window: { open: false }, person: { id: KANA, name: 'Dr Rowan Gilmore', stage: 'warm' } })).message).toBe('Templates are never sent to Dr Rowan Gilmore.');
+    expect(check(r, Object.assign({}, out, { stopped: true })).message).toMatch(/asked not to be contacted/);
+    expect(check(r, Object.assign({}, out, { stop_unknown: true })).message).toMatch(/could not be read/);
+    expect(check(r, Object.assign({}, out, { can: { whatsapp_business: false } })).message).toBe('Business WhatsApp is not connected.');
+    expect(check(r, Object.assign({}, out, { phone: '' })).ok).toBe(false);
+    expect(check(r, out, [r]).message).toBe('The reminder needs the Zoom link, so a Zoom step must come before it.');
+    expect(check(Object.assign({}, r, { date: '2026-12-08' })).message).toBe('The call time has already passed, so no reminder is sent.');
+    expect(check(Object.assign({}, r, { date: '2026-12-24' })).message).toBe('The call is more than 14 days away, check the date.');
+    expect(check(Object.assign({}, r, { time: '' })).message).toBe('The reminder needs the call\'s date, time and timezone.');
+    // A new meeting must be the same call.
+    const newZ = { kind: 'zoom_meeting', existing_link: null, date: '2026-12-12', time: '10:00', timezone: 'Europe/London', duration_min: 30, topic: 'Chat' };
+    expect(check(r, out, [newZ, r]).message).toBe('The reminder\'s call time is not the time of the new Zoom meeting.');
+    expect(check(r, out, [Object.assign({}, newZ, { time: '09:00' }), r]).ok).toBe(true);
+  });
+
+  it('a message planned for his own WhatsApp goes from the business number when the window is open, and is sent on approval', async () => {
+    const w = world({ dtChat: inWindow, reply: PLAN_WA });
+    const planned = await w.plan(KANA_T);
+    const step = planned.json.plan.steps[0];
+    expect(step.kind).toBe('whatsapp_business');
+    expect(step.fields).toMatchObject({ mode: 'text', text: 'Hi Kana, all good for Saturday. Speak then!' });
+    expect(step.note).toBe('Sends automatically from the GP Link business WhatsApp when you approve.');
+    expect(step.editable).toEqual(['text']);
+    expect(w.outside()).toBe(0);
+    const out = await w.execute({ plan_id: planned.json.plan.id });
+    expect(out.json.ok).toBe(true);
+    expect(w.sent.whatsappText).toEqual([{ phone: '+447700900123', text: 'Hi Kana, all good for Saturday. Speak then!' }]);
+    expect(out.json.results[0].open_url).toBeUndefined();
+    expect(out.json.results[0].fallback).toBeUndefined();
+    expect(out.json.results[0].message).toBe('Sent from the business WhatsApp to Dr Kana Bellweather.');
+    expect(w.events().some((e) => /Business WhatsApp sent to Dr Kana Bellweather/.test(e.text))).toBe(true);
+  });
+
+  it('stays on his own WhatsApp when he asks for that in the box, and nothing goes from the business number', async () => {
+    const w = world({ dtChat: inWindow, reply: PLAN_WA });
+    const planned = await w.plan(Object.assign({}, KANA_T, { instruction: 'send it from my own WhatsApp' }));
+    const step = planned.json.plan.steps[0];
+    expect(step.kind).toBe('whatsapp_personal');
+    const out = await w.execute({ plan_id: planned.json.plan.id });
+    expect(w.sent.whatsappText || []).toEqual([]);
+    expect(out.json.results[0].open_url).toMatch(/^https:\/\/wa\.me\//);
+    expect(out.json.results[0].message).toMatch(/^Not sent automatically: you asked for it to come from your own WhatsApp\./);
+  });
+
+  it('the Zoom reminder (the 12 Dec case) inside the window: the new link is filled in and it is sent, nothing to press', async () => {
+    const w = world({ dtChat: inWindow, reply: PLAN_ZOOM });
+    const p = (await w.plan(KANA_T)).json.plan;
+    expect(p.steps.map((s) => s.kind)).toEqual(['zoom_meeting', 'whatsapp_business']);
+    const out = await w.execute({ plan_id: p.id });
+    expect(out.json.ok).toBe(true);
+    expect(w.sent.whatsappText).toEqual([{ phone: '+447700900123', text: 'Hi Kana, here is the link for Saturday 12 Dec at 9am UK time: ' + ZOOM_NEW + '\n\nSpeak then!' }]);
+    expect(out.json.results.some((x) => x.open_url)).toBe(false);
+  });
+
+  it('the model is told the business number sends automatically and his own WhatsApp is not to be used then', async () => {
+    const open = world({ dtChat: inWindow, reply: PLAN_WA });
+    await open.plan(KANA_T);
+    expect(open.prompts[0]).toContain('Personal WhatsApp (whatsapp_personal): available, but do NOT use it: the business number can send this automatically');
+    expect(open.prompts[0]).toContain('Business WhatsApp (whatsapp_business): open for free text (they wrote there in the last 24 hours), sent automatically when Khaleed approves');
+    const closed = world({ reply: PLAN_WA });
+    await closed.plan(KANA_T);
+    expect(closed.prompts[0]).toContain('Business WhatsApp (whatsapp_business): template only, sent automatically when Khaleed approves: the two-paragraph form, or the reminder form for the doctor\'s consultation call with Khaleed (the first one, or one rebooked after a missed or moved call)');
+    expect(closed.prompts[0]).toContain('Personal WhatsApp (whatsapp_personal): available, but only if no business template form below fits this message');
+  });
+
+  it('outside the window a typed message stays on his WhatsApp, and the panel says why it cannot go automatically', async () => {
+    const w = world({ reply: PLAN_WA });
+    const p = (await w.plan(KANA_T)).json.plan;
+    expect(p.steps[0].kind).toBe('whatsapp_personal');
+    expect(p.steps[0].note).toBe('Can\'t send automatically: Dr Kana Bellweather has not written to the business number in the last 24 hours, and no approved template fits this message. Opens WhatsApp with this typed in; you press send.');
+    expect(w.rowOf(KANA).metadata.assist_plan.steps[0].manual_reason).toMatch(/^Dr Kana Bellweather has not written to the business number in the last 24 hours/);
+    // The reason survives the owner editing the words.
+    const out = await w.execute({ plan_id: p.id, steps: [{ i: 0, text: 'Hi Kana, see you Saturday!' }] });
+    expect(out.json.results[0].message).toMatch(/^Not sent automatically: Dr Kana Bellweather has not written to the business number in the last 24 hours/);
+    expect(w.rowOf(KANA).metadata.assist_plan.steps[0].manual_reason).toMatch(/^Dr Kana Bellweather has not written to the business number in the last 24 hours/);
+    expect(w.sent.whatsappText).toEqual([]);
+  });
+
+  it('a doctor no template is ever sent to: outside the window it stays on his WhatsApp, and says why', async () => {
+    const w = world({ rows: [waRow({ name: 'Dr Rowan Gilmore' })], reply: { summary: 'Reply to Rowan.', steps: [{ kind: 'whatsapp_personal', text: 'Hi Rowan, all good for Saturday.' }], confidence: 0.8 } });
+    const p = (await w.plan(KANA_T)).json.plan;
+    expect(p.steps[0].kind).toBe('whatsapp_personal');
+    expect(p.steps[0].note).toMatch(/^Can't send automatically: Dr Rowan Gilmore has not written to the business number in the last 24 hours, and templates are never sent to Dr Rowan Gilmore\./);
+    expect(w.prompts[0]).toContain('Personal WhatsApp (whatsapp_personal): available, and the WhatsApp to use, because the business number cannot be used for this message');
+    const out = await w.execute({ plan_id: p.id });
+    expect(out.json.results[0]).toMatchObject({ ok: true, fallback: true });
+    expect(out.json.results[0].message).toBe('Not sent automatically: Dr Rowan Gilmore has not written to the business number in the last 24 hours, and templates are never sent to Dr Rowan Gilmore. It is typed in for you in WhatsApp, press send there.');
+    expect(new URL(out.json.results[0].open_url).pathname).toBe('/447700900123');
+    expect(w.sent.whatsappText.length + w.sent.whatsappTemplate.length).toBe(0);
+  });
+
+  it('someone who asked the business number to stop: even inside the window it stays on his WhatsApp, and says why', async () => {
+    const w = world({ dtChat: inWindow, enquiries: [{ id: LEAD, name: 'Kana B', phone: '07700 900123', email: null, metadata: { consult: { stopped: 'unsubscribed' } } }], reply: PLAN_WA });
+    const p = (await w.plan(KANA_T)).json.plan;
+    expect(p.steps[0].kind).toBe('whatsapp_personal');
+    expect(p.steps[0].note).toBe('Can\'t send automatically: Dr Kana Bellweather asked not to be contacted on the business number. Opens WhatsApp with this typed in; you press send.');
+    const out = await w.execute({ plan_id: p.id });
+    expect(out.json.results[0].message).toMatch(/^Not sent automatically: Dr Kana Bellweather asked not to be contacted on the business number\./);
+    expect(w.sent.whatsappText).toEqual([]);
+  });
+
+  it('outside the window, a warm doctor\'s call reminder goes in the approved reminder template with the link on file', async () => {
+    const w = world({ rows: linkRows(), reply: reminderPlan('2026-12-12', '09:00') });
+    const planned = await w.plan(KANA_T);
+    const p = planned.json.plan;
+    expect(p.steps.map((s) => s.kind)).toEqual(['zoom_meeting', 'whatsapp_business']);
+    const r = p.steps[1];
+    expect(r.label).toBe('Call reminder from the business WhatsApp');
+    expect(r.fields.mode).toBe('reminder');
+    expect(r.editable).toEqual(['date', 'time', 'timezone']);
+    expect(r.time_from).toBe('the conversation');
+    expect(r.when).toBe('Call: Saturday 12 Dec at 9am UK time, which is Saturday 12 Dec, 8:00 pm Sydney time');
+    expect(r.note).toMatch(/^Sends automatically from the GP Link business WhatsApp when you approve\./);
+    expect(r.preview).toBe(ta.REMINDER_BODY.replace('{{1}}', 'Kana').replace('{{2}}', 'Saturday 12 Dec at 9am UK time').replace('{{3}}', ZOOM_OLD));
+    expect(r.preview).toContain('Hi Kana, just a quick reminder that your free 30-minute consultation with GP Link is coming up on Saturday 12 Dec at 9am UK time.');
+    expect(w.rowOf(KANA).metadata.assist_plan.steps[1].time_from).toBe('conversation');
+    expect(w.outside()).toBe(0);
+    const out = await w.execute({ plan_id: p.id });
+    expect(out.json.ok).toBe(true);
+    expect(w.sent.whatsappTemplate).toEqual([{ phone: '+447700900123', template: 'gp_link_consult_call_reminder', placeholders: ['Kana', 'Saturday 12 Dec at 9am UK time', ZOOM_OLD] }]);
+    expect(w.sent.whatsappText).toEqual([]);
+    expect(w.sent.zoom).toEqual([]);
+    expect(out.json.results[1]).toMatchObject({ ok: true, message: 'Call reminder sent from the business WhatsApp to Dr Kana Bellweather.' });
+    expect(out.json.results.some((x) => x.open_url)).toBe(false);
+    expect(w.events().some((e) => e.text.includes('Business WhatsApp call reminder sent to Dr Kana Bellweather (+447700900123): call on Saturday 12 Dec at 9am UK time, ' + ZOOM_OLD))).toBe(true);
+    expect(w.rowOf(KANA).next_step).toBe('Have the call on Saturday');
+  });
+
+  it('a time the owner typed counts, is shown as his, and his instruction is kept on the plan', async () => {
+    const w = world({ rows: linkRows({}, 'Here is the link for the 12th: ' + ZOOM_OLD), reply: reminderPlan('2026-12-12', '23:00') });
+    const p = (await w.plan({ kind: 'person', id: KANA, instruction: 'Remind her, the call is 11pm UK time on the 12th' })).json.plan;
+    expect(p.steps[1].time_from).toBe('your instruction');
+    const stored = w.rowOf(KANA).metadata.assist_plan;
+    expect(stored.instruction).toBe('Remind her, the call is 11pm UK time on the 12th');
+    expect(stored.steps[1].time_from).toBe('your_instruction');
+    const out = await w.execute({ plan_id: p.id });
+    expect(out.json.ok).toBe(true);
+    expect(w.sent.whatsappTemplate[0].placeholders).toEqual(['Kana', 'Saturday 12 Dec at 11pm UK time', ZOOM_OLD]);
+    // No instruction: the plan record says so too.
+    const w2 = world({ reply: PLAN_WA });
+    await w2.plan(KANA_T);
+    expect(w2.rowOf(KANA).metadata.assist_plan.instruction).toBe('');
+  });
+
+  // 12 Dec 2026 rehearsal on real data: an old booking's automatic reminder
+  // ("Monday 1 December, 2:30 pm") vouched for a new call at 2:30 pm. The day of
+  // the call must be in the SAME message as the time, from the doctor or from us.
+  describe('timeEvidence: the time and the call\'s day, in one message from the doctor or from us', () => {
+    const msg = (from, text, when) => ({ ch: 'personal_whatsapp', from, text, at: Date.parse(when) });
+    const rem = (date, time) => ({ kind: 'whatsapp_business', mode: 'reminder', date, time, timezone: 'Europe/London' });
+    const ev = (step, items, instruction, over) => ta.timeEvidence(step, Object.assign({ calls: [], items, doctor_tz: { tz: 'Europe/London' }, tz: TZ }, over || {}), instruction);
+    const OLD_REMINDER = 'Hi Kanza, just a quick reminder that your free 30-minute consultation with GP Link is coming up on Monday 1 December, 2:30 pm (UK time).';
+
+    it('the Kanza case: an old booking\'s time plus "12/12" in another message is not evidence', () => {
+      const items = [msg('me', OLD_REMINDER, '2026-11-30T14:30:00Z'), msg('them', 'Hi no issues Can do on 12/12', '2026-12-08T10:00:00Z')];
+      expect(ev(rem('2026-12-12', '14:30'), items, 'Send Kanza a reminder for tonight\'s call with the Zoom link')).toBe('');
+      // The old reminder still vouches for its own call.
+      expect(ev(rem('2026-12-01', '14:30'), items, '')).toBe('conversation');
+    });
+
+    it('a day with a month name, or day/month in numbers, in the same message as the time', () => {
+      const at = '2026-12-08T10:00:00Z';
+      ['Saturday 12 Dec at 9am your time', 'Dec 12th, 9am', '12th December 9.00am', '12/12 at 9am', '12.12 09:00', 'Can do 12/12/2026 at 9am'].forEach((t) => expect(ev(rem('2026-12-12', '09:00'), [msg('them', t, at)], '')).toBe('conversation'));
+      ['12/12/2025 at 9am', '1 December, 9am', 'See you at 9am', '2 Dec at 9am', '12 Nov at 9am'].forEach((t) => expect(ev(rem('2026-12-12', '09:00'), [msg('them', t, at)], '')).toBe(''));
+    });
+
+    it('a weekday counts only when written within the week before the call', () => {
+      const r = rem('2026-12-12', '09:00'); // Saturday
+      expect(ev(r, [msg('them', 'see you Saturday at 9am', '2026-12-10T10:00:00Z')], '')).toBe('conversation'); // 2 days before
+      expect(ev(r, [msg('me', 'Sat at 9am works', '2026-12-10T10:00:00Z')], '')).toBe('conversation');
+      expect(ev(r, [msg('them', 'see you Saturday at 9am', '2026-12-02T10:00:00Z')], '')).toBe(''); // 10 days before
+      expect(ev(r, [msg('them', 'see you Friday at 9am', '2026-12-10T10:00:00Z')], '')).toBe('');
+    });
+
+    it('"tonight" and "today" only on the day, "tomorrow" only the day before', () => {
+      const r = rem('2026-12-12', '23:00');
+      expect(ev(r, [msg('them', 'tonight at 11pm is fine', '2026-12-12T10:00:00Z')], '')).toBe('conversation');
+      expect(ev(r, [msg('them', 'tonight at 11pm is fine', '2026-12-11T10:00:00Z')], '')).toBe('');
+      expect(ev(r, [msg('me', 'Speak tomorrow at 11pm UK time', '2026-12-11T10:00:00Z')], '')).toBe('conversation');
+      expect(ev(r, [msg('me', 'Speak tomorrow at 11pm UK time', '2026-12-12T10:00:00Z')], '')).toBe('');
+    });
+
+    it('only the doctor\'s or our own messages count, never a practice, an agent or a notice', () => {
+      expect(ev(rem('2026-12-12', '09:00'), [msg('other', 'Your call is on 12 Dec at 9am', '2026-12-08T10:00:00Z')], '')).toBe('');
+    });
+
+    it('a booked call at that minute and the owner\'s instruction count as before', () => {
+      const r = rem('2026-12-12', '14:30');
+      expect(ev(r, [], '', { calls: [{ at: ta.zonedToMs('2026-12-12', '14:30', 'Europe/London') }] })).toBe('booked_call');
+      expect(ev(r, [], 'The call is at 2:30pm UK time')).toBe('your_instruction');
+      expect(ev(r, [], 'Remind her about the call on the 12th')).toBe('your_instruction');
+      expect(ev(r, [], 'Send her a reminder for tonight')).toBe('');
+    });
+  });
+
+  it('the Kanza case end to end: not evidenced, taken out with the reason, and the time is asked for', async () => {
+    const rows = [waRow({ metadata: { wa_recent: [
+      { t: '2026-11-30T14:30:00.000Z', from: 'me', text: 'Hi Kana, just a quick reminder that your free 30-minute consultation with GP Link is coming up on Monday 1 December, 2:30 pm (UK time). Here is your link: ' + ZOOM_OLD },
+      { t: iso(NOW - DAY), from: 'them', text: 'Hi no issues Can do on 12/12' }
+    ] } }), dealRow()];
+    const w = world({ rows, reply: reminderPlan('2026-12-12', '14:30') });
+    const p = (await w.plan({ kind: 'person', id: KANA, instruction: 'Send Kana a reminder for tonight\'s call with the Zoom link' })).json.plan;
+    expect(p.steps.map((s) => s.kind)).toEqual(['note_only']);
+    expect(p.dropped.map((d) => d.why)).toContain(ta.NO_TIME_EVIDENCE);
+    expect(p.needs_from_owner).toBe('What day and time is the call, and in which timezone?');
+    expect((await w.execute({ plan_id: p.id })).status).toBe(400);
+    expect(w.outside()).toBe(0);
+  });
+
+  // 12 Dec 2026 rehearsal: for Kanza's rebooked consultation the model put the
+  // reminder on the owner's own WhatsApp ("not a first consultation"). A call
+  // reminder that the approved template could carry is never left as a manual send.
+  describe('a call reminder planned for his own WhatsApp when the reminder template could carry it', () => {
+    const personalReminder = (text) => ({ summary: 'Remind Kana about tonight with the link.', steps: [{ kind: 'zoom_meeting', existing_link: ZOOM_OLD, topic: 'GP Link chat' }, { kind: 'whatsapp_personal', text: text || 'Hi Kana, here is the link for tonight at 11pm UK time: {{zoom_link}}' }], needs_from_owner: null, next_step_after: 'Have the call tonight', confidence: 0.8 });
+    const ASK = 'What day and time is the call, and in which timezone? (Then it goes automatically as the approved call reminder.)';
+    const INSTR = 'Send Kana a reminder for tonight\'s call at 11pm UK time with the Zoom link';
+
+    it('is taken out, nothing is left to send by hand, and the owner is asked for the time', async () => {
+      const w = world({ rows: linkRows(), reply: personalReminder() });
+      const p = (await w.plan({ kind: 'person', id: KANA, instruction: INSTR })).json.plan;
+      expect(p.steps.some((s) => s.kind === 'whatsapp_personal')).toBe(false);
+      expect(p.steps.map((s) => s.kind)).toEqual(['note_only']);
+      expect(p.steps[0].fields.draft).toBeNull();
+      expect(p.needs_from_owner).toBe(ASK);
+      expect(p.dropped.map((d) => d.why)).toEqual(expect.arrayContaining(['A call reminder goes automatically from the business WhatsApp as the approved call reminder, not from your own phone.', 'the reminder it was for was left out']));
+      expect((await w.execute({ plan_id: p.id })).status).toBe(400);
+      expect(w.outside()).toBe(0);
+      // A Zoom link typed straight into the message is a call reminder too.
+      const lit = await world({ rows: linkRows(), reply: personalReminder('Hi Kana, tonight at 11pm UK time: ' + ZOOM_OLD) }).plan({ kind: 'person', id: KANA, instruction: INSTR });
+      expect(lit.json.plan.needs_from_owner).toBe(ASK);
+      // A question the model already asked is kept, with this one after it.
+      const asked = Object.assign(personalReminder(), { needs_from_owner: 'Is it still on?' });
+      const both = await world({ rows: linkRows(), reply: asked }).plan({ kind: 'person', id: KANA, instruction: INSTR });
+      expect(both.json.plan.needs_from_owner).toBe('Is it still on? ' + ASK);
+    });
+
+    it('when the plan already has the reminder, the duplicate manual message is taken out and nothing is asked', async () => {
+      const r = reminderPlan('2026-12-12', '09:00');
+      r.steps.push({ kind: 'whatsapp_personal', text: 'Here is the link again: {{zoom_link}}' });
+      const w = world({ rows: linkRows(), reply: r });
+      const p = (await w.plan(KANA_T)).json.plan;
+      expect(p.steps.map((s) => s.kind)).toEqual(['zoom_meeting', 'whatsapp_business']);
+      expect(p.needs_from_owner).toBeNull();
+      await w.execute({ plan_id: p.id });
+      expect(w.sent.whatsappTemplate).toHaveLength(1);
+    });
+
+    it('is left alone when he asked for his own phone, when the window is open, or when the reminder does not fit', async () => {
+      const own = world({ rows: linkRows(), reply: personalReminder() });
+      const po = (await own.plan({ kind: 'person', id: KANA, instruction: 'Send it from my own WhatsApp, 11pm UK time tonight' })).json.plan;
+      expect(po.steps.map((s) => s.kind)).toEqual(['zoom_meeting', 'whatsapp_personal']);
+      expect(po.needs_from_owner).toBeNull();
+      // Window open: typed free text from the business number, sent on approval.
+      const open = world({ rows: linkRows(), dtChat: inWindow, reply: personalReminder() });
+      const pw = (await open.plan({ kind: 'person', id: KANA, instruction: INSTR })).json.plan;
+      expect(pw.steps.map((s) => s.kind)).toEqual(['zoom_meeting', 'whatsapp_business']);
+      expect(pw.steps[1].fields.mode).toBe('text');
+      // Signed: the consultation reminder does not fit, so his own WhatsApp is the fallback.
+      const signed = world({ calls: [booked('tomas@example.org', '2026-12-12T23:00:00.000Z')], reply: personalReminder('Hi Tomas, here is the link for tonight: {{zoom_link}}') });
+      const ps = (await signed.plan({ kind: 'person', id: TOMAS, instruction: INSTR })).json.plan;
+      expect(ps.steps.map((s) => s.kind)).toEqual(['zoom_meeting', 'whatsapp_personal']);
+      expect(ps.needs_from_owner).toBeNull();
+    });
+  });
+
+  it('a call time that is nowhere on record is not sent: the step is taken out and the owner is asked', async () => {
+    // She only ever said "12/12"; 11pm appears nowhere.
+    const w = world({ rows: linkRows({}, 'Lovely, 12/12 it is. Link: ' + ZOOM_OLD), reply: reminderPlan('2026-12-12', '23:00') });
+    const p = (await w.plan(KANA_T)).json.plan;
+    expect(p.steps.map((s) => s.kind)).toEqual(['note_only']);
+    expect(p.dropped.map((d) => d.why)).toContain('The call time is not on file or in the conversation. Tell the assistant the time in the box.');
+    expect(p.dropped.map((d) => d.why)).toContain('the reminder it was for was left out');
+    expect(p.needs_from_owner).toBe('What day and time is the call, and in which timezone?');
+    expect((await w.execute({ plan_id: p.id })).status).toBe(400);
+    expect(w.outside()).toBe(0);
+    // An instruction with no time in it is not evidence either.
+    const w2 = world({ rows: linkRows({}, 'Lovely, 12/12 it is. Link: ' + ZOOM_OLD), reply: reminderPlan('2026-12-12', '23:00') });
+    const p2 = (await w2.plan({ kind: 'person', id: KANA, instruction: 'Send her the reminder please' })).json.plan;
+    expect(p2.dropped.map((d) => d.why)).toContain(ta.NO_TIME_EVIDENCE);
+  });
+
+  it('a booked call on file at that minute counts', async () => {
+    const w = world({ rows: [waRow({ email: 'kana@example.org' }), dealRow()], calls: [booked('kana@example.org', '2026-12-12T15:00:00.000Z')], reply: reminderPlan('2026-12-12', '15:00') });
+    const p = (await w.plan(KANA_T)).json.plan;
+    expect(w.prompts[0]).toContain('Booked call on file: consult on Saturday 12 Dec, 3:00 pm London time');
+    expect(p.steps.map((s) => s.kind)).toEqual(['zoom_meeting', 'whatsapp_business']);
+    expect(p.steps[1].time_from).toBe('a booked call on file');
+    // A minute off is not the booked call (and 3:01pm is said nowhere).
+    const off = await world({ rows: [waRow({ email: 'kana@example.org' }), dealRow()], calls: [booked('kana@example.org', '2026-12-12T15:00:00.000Z')], reply: reminderPlan('2026-12-12', '15:01') }).plan(KANA_T);
+    expect(off.json.plan.dropped.map((d) => d.why)).toContain(ta.NO_TIME_EVIDENCE);
+  });
+
+  it('a signed doctor gets no consultation reminder: it is refused with a plain reason', async () => {
+    const w = world({ calls: [booked('tomas@example.org', '2026-12-12T15:00:00.000Z')], reply: reminderPlan('2026-12-12', '15:00') });
+    const p = (await w.plan({ kind: 'person', id: TOMAS })).json.plan;
+    expect(p.steps.map((s) => s.kind)).toEqual(['note_only']);
+    expect(p.dropped[0].why).toBe('The call reminder says "free 30-minute consultation", and Dr Tomas Venn is past that (stage: Signed). Use the two-paragraph message instead.');
+    expect(w.prompts[0]).toContain('The reminder form is NOT available: The call reminder says "free 30-minute consultation", and Dr Tomas Venn is past that (stage: Signed).');
+    await w.execute({ plan_id: p.id });
+    expect(w.outside()).toBe(0);
+  });
+
+  it('a website lead outside the window gets the reminder for their booked call', async () => {
+    const lead = { id: LEAD, kind: 'gp', name: 'Orla Fenwick', email: 'orla@example.org', phone: '+447700900888', status: 'new', message: 'I am a GP in Leeds', metadata: {}, created_at: iso(NOW - 3 * DAY) };
+    const w = world({ enquiries: [lead], calls: [booked('orla@example.org', '2026-12-10T19:30:00.000Z')], reply: reminderPlan('2026-12-10', '19:30') });
+    const p = (await w.plan({ kind: 'lead', id: LEAD })).json.plan;
+    expect(p.steps.map((s) => s.kind)).toEqual(['zoom_meeting', 'whatsapp_business']);
+    const out = await w.execute({ plan_id: p.id });
+    expect(out.json.ok).toBe(true);
+    expect(w.sent.whatsappTemplate).toEqual([{ phone: '+447700900888', template: 'gp_link_consult_call_reminder', placeholders: ['Orla', 'Thursday 10 Dec at 7:30pm UK time', ZOOM_OLD] }]);
+  });
+
+  it('the owner may change the reminder\'s date and time; it is checked again and the time is then his', async () => {
+    const w = world({ rows: linkRows(), reply: reminderPlan('2026-12-12', '09:00') });
+    const p = (await w.plan(KANA_T)).json.plan;
+    const past = await w.execute({ plan_id: p.id, steps: [{ i: 1, date: '2026-12-01' }] });
+    expect(past.status).toBe(409);
+    expect(past.json.message).toBe('Nothing was done. Step 2 cannot run: The call time has already passed, so no reminder is sent.');
+    expect(w.outside()).toBe(0);
+    const out = await w.execute({ plan_id: p.id, steps: [{ i: 1, time: '10:00', mode: 'template', first: 'x', phone: '+10000000000' }] });
+    expect(out.json.ok).toBe(true);
+    expect(w.sent.whatsappTemplate).toEqual([{ phone: '+447700900123', template: 'gp_link_consult_call_reminder', placeholders: ['Kana', 'Saturday 12 Dec at 10am UK time', ZOOM_OLD] }]);
+    expect(w.rowOf(KANA).metadata.assist_plan.steps[1]).toMatchObject({ mode: 'reminder', time: '10:00', time_from: 'your_edit' });
+  });
+
+  it('a reminder that Business WhatsApp refuses is a failed step, and the card is left alone', async () => {
+    const w = world({ rows: linkRows(), reply: reminderPlan('2026-12-12', '09:00'), send: { whatsappTemplate: { ok: false, error: 'template paused' } } });
+    const p = (await w.plan(KANA_T)).json.plan;
+    const out = await w.execute({ plan_id: p.id });
+    expect(out.status).toBe(502);
+    expect(out.json.results[1]).toMatchObject({ ok: false, message: 'Business WhatsApp did not accept the reminder: template paused.' });
     expect(w.rowOf(KANA).waiting_on_owner).toBe(true);
   });
 });
@@ -954,6 +1345,26 @@ describe('the instructions the model gets', () => {
     expect(s).toContain('DOCTOR\'S timezone');
     ta.KINDS.forEach((k) => expect(s).toContain('"kind":"' + k + '"'));
     expect(s).not.toMatch(/[—–]/);
+  });
+
+  it('send WhatsApp from the business number (automatically), and keep his own WhatsApp for when it cannot', () => {
+    const s = ta.SYSTEM_PROMPT;
+    expect(s).toContain('WhatsApp messages go from the GP Link business WhatsApp number and are sent automatically the moment Khaleed approves');
+    expect(s).toContain('a doctor Khaleed talks to on his own phone still gets WhatsApp, just from the business number');
+    expect(s).toContain('Use whatsapp_personal only when Business WhatsApp is NOT available for this message.');
+    expect(s).toContain('Use it ONLY when Business WhatsApp is NOT available for this message');
+    expect(s).not.toContain('Personal WhatsApp for doctors Khaleed talks to on his own phone.');
+    // The reminder form: no text of its own, and a time that is on record.
+    expect(s).toContain('{"kind":"whatsapp_business","mode":"reminder","date":"YYYY-MM-DD","time":"HH:MM" (24 hour),"timezone":IANA name}');
+    expect(s).toContain('must come from a booked call on file, the conversation or Khaleed\'s instruction');
+  });
+
+  it('the reminder form covers a rebooked consultation too, and must be used for a call reminder when it is available', () => {
+    const s = ta.SYSTEM_PROMPT;
+    expect(s).toContain('a reminder of the doctor\'s consultation call with Khaleed: the first one, or one rebooked after a missed or moved call.');
+    expect(s).toContain('When the reminder form is listed as available and the message is a reminder of a call, you MUST use it; never use whatsapp_personal for a call reminder in that case.');
+    expect(s).not.toContain('For any call that is not the first consultation');
+    expect(s).not.toContain('a reminder for a first consultation call');
   });
 });
 
@@ -1169,7 +1580,7 @@ describe('wiring on the dashboard', () => {
   const serverSrc = read('server.js');
 
   it('loads the panel after the modules whose buttons open it, with today\'s cache busters', () => {
-    expect(html).toContain('<script src="/js/ceo-assist.js?v=20261210a"></script>');
+    expect(html).toContain('<script src="/js/ceo-assist.js?v=20261212a"></script>');
     expect(html).toContain('<link rel="stylesheet" href="/css/ceo-assist.css?v=20261210a" />');
     expect(html.indexOf('/js/ceo-home.js?v=')).toBeLessThan(html.indexOf('/js/ceo-assist.js?v='));
     ['/js/ceo-overview.js?v=20261210a', '/js/ceo-pipeline.js?v=20261210a', '/js/ceo-home.js?v=20261210a', '/css/ceo-pipeline.css?v=20261210a'].forEach((t) => expect(html).toContain(t));
@@ -1201,6 +1612,12 @@ describe('wiring on the dashboard', () => {
     expect(assist).toContain("tab = window.open('', '_blank')");
     expect(assist).toContain('tab.opener = null');
     expect(assist).toContain('/^https:\\/\\/wa\\.me\\//.test(x.open_url)');
+  });
+
+  it('shows where a reminder\'s time came from, and offers "Open WhatsApp" for a message that was not sent automatically', () => {
+    expect(assist).toContain("(step.time_from ? '<div class=\"ta-note\">Time from: ' + esc(step.time_from) + '</div>' : '')");
+    expect(assist).toContain("(x.fallback ? 'Open WhatsApp' : 'Open WhatsApp again')");
+    expect(assist).toContain("(step.preview ? '<div class=\"ta-lbl\">How it will read</div>");
   });
 
   it('lives outside the board and the Overview, so their 60 second redraws cannot close it', () => {
