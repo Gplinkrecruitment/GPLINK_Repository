@@ -1,6 +1,6 @@
 # HANDOFF: onboarding drop-out fix
 
-Last updated: 2026-12-09. Branch: `worktree-onboarding-dropout-fix` (based on `a1bae542`).
+Last updated: 2026-12-12. Branch: `worktree-onboarding-dropout-fix` (based on `a1bae542`).
 **Not live.** The owner asked to see it on localhost first. Do not push to `main` until they say so.
 
 ## Why
@@ -15,9 +15,9 @@ Dr Martins Iwuze went to another agency and said onboarding was hard. Production
 | Country + register number | 6 | 3 India (waitlist, by design), 2 UK with no GMC number, 1 no country |
 | Identity | 4 | all GMC-verified, none even tried an upload |
 
-## Done (on the branch, tests green: 449 files / 8138 tests)
+## Done (on the branch, tests green: 449 files / 8137 tests)
 
-Doctor wizard (`pages/onboarding.html`, `js/onboarding.js`, script version `20261209a`):
+Doctor wizard (`pages/onboarding.html`, `js/onboarding.js`, script version `20261212a`):
 - "Step 1 of 3" header with a bar, time left, "Saved. You can come back any time." and a
   "Stuck? Message us" link (WhatsApp, with the step named; falls back to email).
 - Review screen is skipped (`REVIEW_STEP = 3`). The slide and `buildReview` are still in the
@@ -26,11 +26,9 @@ Doctor wizard (`pages/onboarding.html`, `js/onboarding.js`, script version `2026
   "Not sure yet / open to anywhere" in the city list (stored as `Open to anywhere`).
 - Country: plainer heading, and the "hold more than one qualification" hint now sits above the list.
 - Register number: the error says how many digits are needed and how many were typed.
-- Identity: plain "what to upload" list, PDFs accepted, and "I'll add my ID later".
+- Identity: plain "what to upload" list and PDFs accepted. **The ID cannot be skipped** (owner, 12 Dec 2026: it stops other recruiters opening accounts to see the practices). An "add my ID later" option was built and removed; tests keep it out.
 
 Server (`server.js`):
-- `/api/onboarding/complete` opens the existing "upload your ID" to-do (`openIdRequestTask`,
-  actor `system:onboarding`) whenever a doctor finishes without a settled ID. One per doctor.
 - `/api/onboarding/complete` writes `target_arrival_date = ''` for "not sure yet". **Never null**:
   the column is NOT NULL and a null rejects the whole profile save (the doctor then never
   reaches the Candidates board). The in-memory test database does not enforce NOT NULL, so
@@ -38,33 +36,33 @@ Server (`server.js`):
 - `/api/ai/verify-identity` accepts a PDF (sent to the model as a document).
 - `/api/support/whatsapp-handoff` accepts `{source:'onboarding', step}` and titles the staff task
   "GP stuck in sign-up".
-- Staff candidate card: date reads "Not sure yet", and an ID the doctor still owes reads
-  "Pending" instead of a red "Needs review".
+- Staff candidate card: an unsure date reads "Not sure yet".
 
 Other: `pages/account.html` city list gained "Open to anywhere" (it blanks any city it does
-not list). `sw.js` VERSION `20261209a`.
+not list). `sw.js` VERSION `20261212a`.
 
 ## Checked by hand on the local stack (real Postgres)
 
 Two new test doctors went through the wizard in Chrome: empty-field messages, "not sure" date
-and city, the 6-digit GMC message, Back/Next skipping Review, "add my ID later", the success
-screen, the profile row, the ID to-do, `?id=1` re-upload page, and the CEO candidate card.
+and city, the 6-digit GMC message, Back/Next skipping Review, Submit refused without an ID, the success
+screen, the profile row, `?id=1` re-upload page, and the CEO candidate card.
 
 ## Not checked
 
 - **A real ID or PDF scan.** The model call is blocked on the local stack. The PDF path is
   covered by source-level tests only. Upload a real PDF passport once after go-live.
-- The home-screen card for the owed ID was confirmed through `/api/gp/outstanding`, not by eye
-  (the welcome tour covers the home screen for a brand-new doctor).
 
 ## Known issues / decisions for the owner
 
-1. **Nothing stops staff sending a doctor to a practice without an ID.** The wizard tells the
-   doctor "we'll need it before we introduce you to a practice", and staff see "Pending" plus a
-   to-do, but there is no hard block. A block would also catch doctors staff have already
-   released with "ID to follow". Owner to decide.
-2. A deferred ID loses the relaxed register check for NHS "GP Registrar" entries
-   (`hasVerifiedIdentityDocument`), so a few more GMC checks will land in "needs checking".
+1. **The ID rule is only enforced on the screen, not on the server.** `/api/onboarding/complete`
+   trusts whatever it is sent (including `idVerification.status`), and nothing on the server
+   checks for a verified ID before roles and practices are shown. A doctor using the app cannot
+   skip the ID, but someone technical could call the endpoint directly. This was true before
+   this work. Fixing it needs the server to know about the three legitimate no-ID cases: the
+   listed tester accounts, local testing, and staff "Release · ID to follow". Not built; owner
+   to say whether to build it next.
+2. The four doctors who stopped at the ID step are now helped only by clearer guidance, PDF
+   upload and the help link. Watch whether that step still loses people.
 3. Nudge messages still count five steps ("step 2 of 5", "N steps left"), one more than the
    doctor now sees. Tests pin the five labels.
 4. `/api/onboarding/complete` does no checks of its own; it trusts the wizard.

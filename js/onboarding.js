@@ -1974,14 +1974,6 @@
     const idState = state.idVerification || {};
     const status = idState.status || "pending";
 
-    // "I'll add my ID later" is offered whenever the ID is still owed in the
-    // normal wizard. Not in the ID-only mode (the ID is the whole point of
-    // that screen), not mid-scan, and not once it is settled.
-    const laterWrap = document.getElementById("idLaterWrap");
-    if (laterWrap) {
-      laterWrap.hidden = ID_ONLY_MODE || DOCS_ONLY_MODE || status === "scanning" || status === "verified" || status === "support_requested";
-    }
-
     if (status === "scanning") {
       statusEl.innerHTML = '<div class="qual-doc-slot-info"><span class="qual-doc-spinner"></span> Confirming your identity...</div>';
       actionsEl.style.display = "none";
@@ -2172,22 +2164,6 @@
         }
         if (blob) handleIdVerification(blob, "ID_capture.jpg", "camera");
       });
-    });
-  }
-
-  // "I'll add my ID later" (Dec 2026): four doctors with an already-verified
-  // GMC number stopped at this step without ever trying an upload. The doctor
-  // can now finish; the server opens the same "upload your ID" dashboard to-do
-  // staff use for "Release · ID to follow", and the ID is still required
-  // before they are introduced to a practice. One tap: mark it and finish.
-  const idLaterBtn = document.getElementById("idLaterBtn");
-  if (idLaterBtn) {
-    idLaterBtn.addEventListener("click", () => {
-      if (idVerifyInProgress || isSubmitting) return;
-      state.idVerification = { status: "requested", deferred: true, requestedBy: "doctor", requestedAt: new Date().toISOString() };
-      hideError("docsError");
-      renderIdVerifyStatus();
-      finishOnboarding();
     });
   }
 
@@ -2470,19 +2446,13 @@
           hideError("docsError");
           return true;
         }
-        // The doctor chose "I'll add my ID later": the step is answered. The
-        // server opens the dashboard to-do when onboarding completes.
-        if (state.idVerification && state.idVerification.deferred === true) {
-          hideError("docsError");
-          return true;
-        }
         // Listed tester (js/bypass-config.js TEMPORARY_IDENTITY_OPTIONAL_DIGESTS):
         // this one step may be submitted without an ID. Nothing else is skipped.
         if (identityStepOptionalForTester()) {
           hideError("docsError");
           return true;
         }
-        showError("docsError", "Please upload your passport or driver's licence, or choose \"I'll add my ID later\" below.");
+        showError("docsError", "Please upload your passport or driver's licence to continue. If the upload is not working, tap \"Stuck? Message us\" at the top.");
         return false;
       default: return true;
     }
@@ -2775,9 +2745,8 @@
     else saveState();
   }
 
-  // The last checks before onboarding is submitted. Shared by the Submit
-  // button and "I'll add my ID later", so neither can finish with an earlier
-  // step unanswered.
+  // The last checks before onboarding is submitted, so nobody can finish with
+  // an earlier step unanswered.
   function finishOnboarding() {
     // Final gate: a GP resumed past the register step (saved currentStep or
     // ?step deep link) may never have entered their number — validateStep
@@ -2937,11 +2906,6 @@
         body: JSON.stringify({ state: { gp_onboarding_complete: true, gp_selected_country: selectedCountryName } }),
       });
     } catch (e) { /* ignore: /complete already stored the flag */ }
-
-    // Finished without an ID: say plainly what is still owed, so the
-    // dashboard to-do is expected rather than a surprise.
-    const idLaterLine = document.getElementById("successIdLaterLine");
-    if (idLaterLine) idLaterLine.hidden = !(state.idVerification && state.idVerification.deferred === true);
 
     loadingOverlay.classList.remove("show");
     successScreen.classList.add("show");
