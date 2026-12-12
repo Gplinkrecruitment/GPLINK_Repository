@@ -380,6 +380,11 @@ const DOUBLETICK_API_KEY = String(process.env.DOUBLETICK_API_KEY || '').trim();
 // forms here means the variable can be set, unset, or set with /whatsapp and every call site still works.
 const DOUBLETICK_BASE_URL = (String(process.env.DOUBLETICK_BASE_URL || 'https://public.doubletick.io').trim() || 'https://public.doubletick.io').replace(/\/+$/, '').replace(/\/whatsapp$/i, '');
 const DOUBLETICK_WEBHOOK_SECRET = String(process.env.DOUBLETICK_WEBHOOK_SECRET || '').trim();
+// The owner's own WhatsApp number (digits only), set once he connects it to
+// DoubleTick through Meta "coexistence" (it becomes a second DoubleTick
+// channel). Unset: the CEO task assistant sends nothing from his number and
+// opens WhatsApp for him instead. Read once.
+const OWNER_WHATSAPP_NUMBER = String(process.env.OWNER_WHATSAPP_NUMBER || '').replace(/[^\d]/g, '');
 const DOUBLETICK_WEBHOOK_RATE_MAX = 60; // max 60 deliveries per minute per source IP
 const DOUBLETICK_WEBHOOK_RATE_WINDOW_MS = 60 * 1000;
 const DOUBLETICK_CONVERSATION_URL_PREFIX = 'https://app.doubletick.io/';
@@ -12577,6 +12582,20 @@ async function buildTaskAssistantDeps(by, rowForKey) {
       return { ok: !!(r && r.ok), error: (r && (r.error || r.reason)) || '' };
     };
   }
+  // The owner's own WhatsApp, once connected to DoubleTick (OWNER_WHATSAPP_NUMBER).
+  // Same API and key, sent FROM his number. Until it is set the assistant opens
+  // WhatsApp for him to press send, as before.
+  var taOwn = DOUBLETICK_API_KEY && OWNER_WHATSAPP_NUMBER ? OWNER_WHATSAPP_NUMBER : '';
+  if (taOwn) {
+    taSend.ownWhatsappText = async function (m) {
+      var r = await sendWhatsappText(normalizePhone(m.phone), m.text, taOwn);
+      return { ok: !!(r && r.ok), id: (r && r.messageId) || null, error: (r && r.error) || '' };
+    };
+    taSend.ownWhatsappTemplate = async function (m) {
+      var r = await sendConsultWhatsAppTemplate(m.phone, { templateName: m.template, language: 'en', placeholders: m.placeholders, from: taOwn });
+      return { ok: !!(r && r.ok), error: (r && (r.error || r.reason)) || '' };
+    };
+  }
   if (isGmailConfigured()) {
     taSend.email = async function (m) {
       var html = '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#111">' + taEsc(m.body).replace(/\n/g, '<br>') + '</div>';
@@ -12600,6 +12619,7 @@ async function buildTaskAssistantDeps(by, rowForKey) {
     gmail: taGmail,
     extractEmailMeta: extractEmailMeta,
     doubletick: DOUBLETICK_API_KEY ? { fetch: fetch, baseUrl: DOUBLETICK_BASE_URL, apiKey: DOUBLETICK_API_KEY, wabaNumber: HAZEL_WHATSAPP_NUMBER } : null,
+    ownWhatsapp: taOwn ? { number: taOwn, doubletick: { fetch: fetch, baseUrl: DOUBLETICK_BASE_URL, apiKey: DOUBLETICK_API_KEY, wabaNumber: taOwn } } : null,
     send: taSend,
     targets: {
       // An urgent email on the Overview: the triage row, plus the stored copy
@@ -18283,7 +18303,7 @@ async function classifyDoubleTickMessage(messageBody, fromPhone) {
  * Returns a sanitized object or null if required fields are missing/invalid.
  *
  * DoubleTick payload format (MESSAGE_RECEIVED):
- *   { from: "61400000001", message: { type: "TEXT", text: "..." }, messageId: "...", dtMessageId: "...", contact: { name: "..." } }
+ *   { to: "<the receiving business number>", from: "61400000001", message: { type: "TEXT", text: "..." }, messageId: "...", dtMessageId: "...", contact: { name: "..." } }
  *
  * Security controls applied here:
  *   - messageBody capped at DOUBLETICK_MESSAGE_BODY_MAX_LEN (4096)
@@ -18331,6 +18351,36 @@ function sanitizeDoubleTickPayload(body) {
 
   if (!fromPhone || !messageBody) return null;
   return { messageBody, fromPhone, contactName, conversationUrl, messageId };
+}
+
+// The number that RECEIVED an inbound DoubleTick message, digits only, or ''
+// when the payload does not say. DoubleTick's MESSAGE_RECEIVED payload names it
+// in `to` ("WhatsApp Business number that received the message", no '+';
+// https://docs.doubletick.io/reference/messaging-webhooks-1). Its status events
+// name the account in `wabaNumber` instead (their `to` is the customer), so
+// `wabaNumber` wins when present.
+function doubleTickReceivingNumber(body) {
+  if (!body || typeof body !== 'object') return '';
+  const pick = (v) => ((typeof v === 'string' || typeof v === 'number') ? String(v).replace(/[^\d]/g, '').slice(0, 20) : '');
+  const n = pick(body.wabaNumber) || pick(body.to);
+  return n.length >= 8 ? n : '';
+}
+// Is this (digits) the GP Link business number? Compared on the last 9 digits,
+// so a stray trunk 0 or a missing country code never turns business traffic
+// into "another number".
+function isBusinessWhatsappNumber(digits) {
+  const biz = String(HAZEL_WHATSAPP_NUMBER || '').replace(/[^\d]/g, '');
+  const d = String(digits || '').replace(/[^\d]/g, '');
+  return !!d && !!biz && d.slice(-9) === biz.slice(-9);
+}
+// Is this (digits) the owner's OWN WhatsApp, as configured in OWNER_WHATSAPP_NUMBER?
+// A POSITIVE match on purpose: a payload whose `to` is read wrongly, or names some
+// number we do not expect, must never make a doctor's message to the business
+// number disappear. With the env var unset nothing is ever treated as his.
+function isOwnerWhatsappNumber(digits) {
+  const own = String(OWNER_WHATSAPP_NUMBER || '').replace(/[^\d]/g, '');
+  const d = String(digits || '').replace(/[^\d]/g, '');
+  return !!d && own.length >= 8 && d.slice(-9) === own.slice(-9) && !isBusinessWhatsappNumber(d);
 }
 
 /**
@@ -18387,6 +18437,28 @@ async function handleDoubleTickWebhook(req, res) {
     body = await readJsonBody(req);
   } catch {
     sendJson(res, 400, { ok: false, message: 'Invalid JSON' });
+    return;
+  }
+
+  // A message received by ANOTHER number is not business-number traffic. Once
+  // the owner connects his own WhatsApp to DoubleTick (Meta "coexistence"),
+  // messages from all his personal chats (friends and family too) can arrive
+  // here, and everything below treats a message as written to the business
+  // number: consult-reminder paging, the stranger classifier, RSO tasks, and the
+  // doubletick_messages copy that the CEO task assistant reads as "wrote to the
+  // business number in the last 24 hours". So such a message only stops an
+  // automated consult chase (a lead who replies anywhere has replied) and is
+  // otherwise left alone. Checked before the text is required: a photo from a
+  // friend must not be answered 400 and retried.
+  const dtReceiving = doubleTickReceivingNumber(body);
+  if (dtReceiving && isOwnerWhatsappNumber(dtReceiving)) {
+    const otherFrom = typeof body.from === 'string' ? body.from.replace(/[^\d+]/g, '').slice(0, 30) : '';
+    const otherLead = otherFrom.replace(/\D/g, '').length >= 8
+      ? await stopConsultChaseOnReply(otherFrom).catch((e) => { console.warn('[doubletick-webhook] consult reply-stop (other number) failed:', e && e.message); return null; })
+      : null;
+    console.log('[doubletick-webhook] message to his own WhatsApp', maskPhone(dtReceiving), 'from', otherFrom ? maskPhone(otherFrom) : 'unknown',
+      '- his own WhatsApp, left alone' + (otherLead ? ' (consult lead ' + otherLead.id + ')' : ''));
+    sendJson(res, 200, { ok: true, action: 'other_number' });
     return;
   }
 
@@ -25538,7 +25610,9 @@ async function sendConsultWhatsAppTemplate(toPhone, message) {
   if (!DOUBLETICK_API_KEY) return { ok: false, skipped: true, reason: 'no_api_key' };
   const phone = normalizePhone(toPhone);
   if (!phone || !message || !message.templateName) return { ok: false, skipped: true, reason: 'bad_input' };
-  const fromNumber = String(HAZEL_WHATSAPP_NUMBER || '').replace(/[^\d]/g, '');
+  // message.from (optional): another number on the same DoubleTick account (the
+  // owner's own WhatsApp, for the CEO task assistant); the business number otherwise.
+  const fromNumber = String(message.from || HAZEL_WHATSAPP_NUMBER || '').replace(/[^\d]/g, '');
   // Optional dynamic-button parameters (e.g. the practice-submission
   // template's decision-link token) and optional media header (the _cv
   // variant's DOCUMENT header carrying the candidate's CV). Both omitted
@@ -31812,11 +31886,14 @@ async function captureCalendlyDirectBookerLead(d) {
 }
 
 // Generic WhatsApp text via DoubleTick (best-effort; mirrors the existing /message/text usage).
-async function sendWhatsappText(toPhone, body) {
+// fromNumber (optional): see doubleTickTextRequest. A refusal carries DoubleTick's
+// own words in `error` (e.g. 422 "Chat window is closed").
+async function sendWhatsappText(toPhone, body, fromNumber) {
   if (!process.env.DOUBLETICK_API_KEY || !toPhone || !body) return { ok: false, error: 'not configured' };
   try {
-    const resp = await guardedNotifyFetch('whatsapp', DOUBLETICK_BASE_URL + '/whatsapp/message/text', doubleTickTextRequest(toPhone, body, AbortSignal.timeout(10000)));
+    const resp = await guardedNotifyFetch('whatsapp', DOUBLETICK_BASE_URL + '/whatsapp/message/text', doubleTickTextRequest(toPhone, body, AbortSignal.timeout(10000), fromNumber));
     const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) return { ok: false, messageId: null, error: String((data && (data.message || data.error)) || ('HTTP ' + resp.status)).slice(0, 200) };
     return { ok: resp.ok, messageId: data.messageId || data.id || null };
   } catch (e) { return { ok: false, error: e.message }; }
 }
@@ -46590,14 +46667,16 @@ var MATCH_ACCEPTED_WA_TEMPLATE = { templateName: 'gp_link_app_match_accepted', l
 // customer window the API answers 422 "Chat window is closed" — only an
 // approved template can open a conversation, so callers must treat a text
 // send as best-effort. Auth is the raw key, never "Bearer".
-function doubleTickTextRequest(toPhone, text, signal) {
+// fromNumber (optional): another number on the same DoubleTick account (the
+// owner's own WhatsApp); every other caller sends from the business number.
+function doubleTickTextRequest(toPhone, text, signal, fromNumber) {
   return {
     method: 'POST',
     signal: signal,
     headers: { 'Authorization': DOUBLETICK_API_KEY, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       to: String(toPhone || ''),
-      from: '+' + String(HAZEL_WHATSAPP_NUMBER || '').replace(/[^\d]/g, ''),
+      from: '+' + String(fromNumber || HAZEL_WHATSAPP_NUMBER || '').replace(/[^\d]/g, ''),
       content: { text: String(text || '') }
     })
   };

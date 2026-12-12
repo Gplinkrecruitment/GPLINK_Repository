@@ -74,7 +74,7 @@ describe('careers page: an accepted match reads as an application', () => {
 describe('DoubleTick plain-text requests use the one shape the API accepts', () => {
   const server = read('server.js');
   it('doubleTickTextRequest builds the flat body with the raw key', () => {
-    const start = server.indexOf('function doubleTickTextRequest(toPhone, text, signal) {');
+    const start = server.indexOf('function doubleTickTextRequest(toPhone, text, signal, fromNumber) {');
     expect(start).toBeGreaterThan(0);
     const body = server.slice(start, server.indexOf('\n}\n', start) + 3);
     const fn = new Function('DOUBLETICK_API_KEY', 'HAZEL_WHATSAPP_NUMBER', body + '; return doubleTickTextRequest;')('rawkey', '+61 494 391 968');
@@ -83,6 +83,8 @@ describe('DoubleTick plain-text requests use the one shape the API accepts', () 
     expect(req.signal).toBe('sig');
     expect(req.headers.Authorization).toBe('rawkey');
     expect(JSON.parse(req.body)).toEqual({ to: '+61400000000', from: '+61494391968', content: { text: 'hello' } });
+    // The CEO task assistant may send from the owner's own number (same account, same key).
+    expect(JSON.parse(fn('+61400000000', 'hello', 'sig', '61 400 111 222').body).from).toBe('+61400111222');
   });
   it('every plain-text send site goes through it — no { to, body } or batch-shaped text bodies remain', () => {
     // 6 since 2026-10-27: + sendInterviewWhatsappNoteAndTemplate (the

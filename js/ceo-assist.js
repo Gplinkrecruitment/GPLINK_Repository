@@ -10,10 +10,11 @@
  *      instruction.
  *   3. "Approve and do it" runs the stored plan (POST /api/ceo/assist/execute)
  *      with only the edited fields; the server works out the recipient itself.
- *      A WhatsApp step goes out automatically from the GP Link business number.
- *      Only when that number cannot carry the message (the step says why) is it
- *      a message from the owner's own WhatsApp, which the server cannot send:
- *      it opens in WhatsApp with the words typed in, and the owner presses send.
+ *      A WhatsApp step goes from the number the conversation is on. The GP
+ *      Link business number always sends automatically. The owner's own
+ *      WhatsApp sends automatically once it is connected to the API (the step
+ *      says so); otherwise (the step says why) it opens in WhatsApp with the
+ *      words typed in, and the owner presses send.
  *
  * The panel lives in its own root on <body>, outside the board and the
  * Overview, so their 60 second redraws never close it or lose what was typed.
@@ -188,10 +189,11 @@
     var body = { plan_id: state.plan.id, steps: collectEdits() };
     var after = el.querySelector('[data-ta-after]');
     if (after && String(after.value) !== after.getAttribute('data-ta-orig')) body.next_step_after = String(after.value).trim();
-    // A message from the owner's own WhatsApp opens in a new tab. The tab must
-    // be opened now, inside the click, or the browser blocks it as a pop-up.
+    // A message from the owner's own WhatsApp that does not go automatically
+    // opens in a new tab. The tab must be opened now, inside the click, or the
+    // browser blocks it as a pop-up.
     var tab = null;
-    if (state.plan.steps.some(function (s) { return s.kind === 'whatsapp_personal'; })) {
+    if (state.plan.steps.some(function (s) { return s.kind === 'whatsapp_personal' && !s.auto; })) {
       try { tab = window.open('', '_blank'); if (tab) { tab.opener = null; tab.document.title = 'Opening WhatsApp…'; } } catch (e) { tab = null; }
     }
     var mine = ++state.seq;
