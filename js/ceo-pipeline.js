@@ -20,6 +20,9 @@
  *         /person/:id/payment-hold ("Payments on hold" under the forecast:
  *         put on hold until something happens, change, remove, confirm one the
  *         12-hourly reader found; lib/payment-hold.js),
+ *         /person/:id/process-step ("Change step" under a doctor's start date:
+ *         where they are between signing and the first day, which the start
+ *         estimate is worked out from; lib/start-estimator.js),
  *         /api/ceo/xero/invoice/:id/doctor ("Name the doctor" on an invoice
  *         Xero names nobody on; Confirm or Change one the 12-hourly reader
  *         named; lib/invoice-doctor-resolver.js).
@@ -43,6 +46,7 @@
   var OWNER_STATUS = '/api/ceo/xero/invoice/';
   var EXPECTED_START = '/expected-start';
   var PAYMENT_HOLD = '/payment-hold';
+  var PROCESS_STEP = '/process-step';
   var INVOICE_DOCTOR = '/doctor';
   var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   var INCOME_EXPECTATION = '/api/ceo/income-expectation';
@@ -526,9 +530,71 @@
           '<td><div class="pl-fc-start"><input type="date" class="pl-input pl-fc-date" name="fc_date" value="' + escAttr(d.expected_start || '') + '" aria-label="Expected start for ' + escAttr(d.name) + '">' +
           '<select class="pl-input pl-fc-basis" name="fc_basis" aria-label="How sure"><option value="agreed"' + (basis === 'agreed' ? ' selected' : '') + '>agreed</option><option value="estimated"' + (basis === 'estimated' ? ' selected' : '') + '>estimated</option></select>' +
           btn('Save', 'fc-start-save', 'pl-sm', 'data-id="' + id + '"') + (d.owner_basis ? btn('Clear', 'fc-start-clear', 'pl-sm pl-ghost', 'data-id="' + id + '"') : '') + '</div>' +
-          '<div class="pl-fc-from">' + pill(d.confidence || 'unknown', CONF_TONE[d.confidence] || 'grey') + ' ' + esc(d.start_label || '') + '</div></td>' +
+          '<div class="pl-fc-from">' + pill(d.confidence || 'unknown', CONF_TONE[d.confidence] || 'grey') + ' ' + esc(d.start_label || '') + '</div>' +
+          stepLine(d) + '</td>' +
           '<td class="pl-fc-num pl-mono">' + esc(money(d.amount_inc_gst)) + '</td></tr>';
-      }).join('') + '</tbody></table></div>';
+      }).join('') + '</tbody></table></div>' + stepNote(f);
+  }
+  /* ---------- where each doctor is in the process (lib/start-estimator.js) ----------
+   * Under the start date: the step the doctor is at ("At: AHPRA application,
+   * since 3 Nov"), the estimate that step gives with its range, and a Change
+   * step control (a select of the steps and an optional date) that opens
+   * inline. A step the 12-hourly reader found says so, with Confirm. */
+  function dayMonth(iso) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || ''));
+    return m ? Number(m[3]) + ' ' + MONTHS[Number(m[2]) - 1] : '';
+  }
+  function stepLine(d) {
+    if (d.stage !== 'signed' && d.stage !== 'visa') return '';
+    var s = d.start_step || null;
+    var id = escAttr(d.id);
+    var out = '<div class="pl-fc-step" data-step-row="' + id + '">';
+    if (s) {
+      out += 'At: <b>' + esc(s.label) + '</b>' + (s.since ? ', since ' + esc(dayMonth(s.since)) : (s.seen ? ' (noted ' + esc(dayMonth(s.seen)) + ')' : '')) +
+        (s.set_by === 'live-refresh' ? ' · <span class="pl-ambertxt"' + (s.quote ? ' title="' + escAttr(s.quote) + '"' : '') + '>read from messages, check it</span>'
+          : s.set_by === 'app' ? ' · <span class="pl-dim">from the app</span>' : ' · <span class="pl-dim">set by you</span>');
+      if (d.start_estimate) {
+        out += '<br>Estimate from the steps: about ' + esc(dateWords(d.start_estimate.date)) + (d.start_range && d.start_range.words ? ', ' + esc(d.start_range.words) : '') +
+          (d.start_estimate.overrun ? ' · <span class="pl-ambertxt">this step is taking longer than usual</span>' : '');
+      }
+    } else {
+      out += '<span class="pl-dim">' + (d.start_basis === 'stage' ? 'Step not known yet, so this date is a rough guess.' : 'Step not known yet.') + '</span>';
+    }
+    out += ' <span class="pl-step-acts">' +
+      (s && s.set_by === 'live-refresh' ? btn('Confirm', 'step-confirm', 'pl-sm pl-good', 'data-id="' + id + '" title="Yes, this is the right step. Keeps it as set by you."') : '') +
+      btn(s ? 'Change step' : 'Set step', 'step-open', 'pl-sm pl-ghost', 'data-id="' + id + '"') +
+      (s && s.set_by !== 'app' ? btn('Remove', 'step-clear', 'pl-sm pl-ghost', 'data-id="' + id + '"') : '') + '</span></div>';
+    return out;
+  }
+  function stepFormHtml(d, steps) {
+    var s = d.start_step || null;
+    var id = escAttr(d.id);
+    return '<form class="pl-form pl-step-form" data-pl-form="step" data-id="' + id + '">' +
+      '<label>Where are they now?<select class="pl-input" name="step">' +
+      steps.map(function (x) { return '<option value="' + escAttr(x.key) + '"' + (s && s.key === x.key ? ' selected' : '') + '>' + esc(x.label) + '</option>'; }).join('') + '</select></label>' +
+      '<label>Since when? (optional)<input class="pl-input" type="date" name="since" value="' + escAttr(s && s.since ? s.since : '') + '"></label>' +
+      '<div class="pl-btn-row">' + btn('Save', 'step-save', 'pl-sm pl-primary', 'data-id="' + id + '"') + btn('Cancel', 'form-cancel', 'pl-sm pl-ghost') + '<span class="pl-form-err"></span></div></form>';
+  }
+  function weeksWords(days) {
+    var n = Number(days) || 0;
+    if (n <= 0) return 'no wait';
+    if (n < 14) return plural(n, 'day');
+    return 'about ' + plural(Math.round(n / 7), 'week');
+  }
+  function stepNote(f) {
+    var steps = (f.process_steps || []).filter(function (x) { return x && Number(x.typical_days) > 0; });
+    if (!steps.length) return '';
+    var name = {};
+    steps.forEach(function (x) { name[x.key] = x.label; });
+    return '<div class="pl-small pl-muted pl-step-note">Estimates use typical times for each step: ' +
+      steps.map(function (x) {
+        var notes = [];
+        if (x.optional) notes.push('only for a doctor who is at this step');
+        if (x.alongside && name[x.alongside]) notes.push('runs alongside ' + String(name[x.alongside]).toLowerCase());
+        if (x.source === 'owner') notes.push('changed by you');
+        return esc(x.label) + ' ' + esc(weeksWords(x.typical_days)) + (notes.length ? ' (' + esc(notes.join(', ')) + ')' : '');
+      }).join(', ') +
+      '. The other steps run one after another. If a time looks wrong, ask for it to be changed.</div>';
   }
   /* ---------- payments on hold (lib/payment-hold.js) ----------
    * One line per doctor with money expected: the hold, if any, in plain
@@ -796,7 +862,7 @@
     state.form = null;
     var el = root();
     if (el) Array.prototype.forEach.call(el.querySelectorAll('.pl-form'), function (f) { f.parentNode.removeChild(f); });
-    if (el) Array.prototype.forEach.call(el.querySelectorAll('.pl-acts[hidden],.pl-row-acts[hidden]'), function (a) { a.hidden = false; });
+    if (el) Array.prototype.forEach.call(el.querySelectorAll('.pl-acts[hidden],.pl-row-acts[hidden],.pl-step-acts[hidden]'), function (a) { a.hidden = false; });
     if (state.pendingRender) render();
     else publish('release'); // lets the home section catch up on anything it held back
   }
@@ -1050,6 +1116,39 @@
       });
       return;
     }
+    // Where the doctor is in the process: the form opens under their step line.
+    if (act === 'step-open') {
+      closeForms();
+      var stid = b.getAttribute('data-id');
+      var stdoc = fcDoctor(stid);
+      var strow = findIn('data-step-row', stid);
+      var ststeps = (state.data && state.data.forecast && state.data.forecast.process_steps) || [];
+      if (!stdoc || !strow || !ststeps.length) return;
+      var stacts = strow.querySelector('.pl-step-acts');
+      if (stacts) stacts.hidden = true;
+      strow.insertAdjacentHTML('afterend', stepFormHtml(stdoc, ststeps));
+      var stfirst = strow.nextElementSibling && strow.nextElementSibling.querySelector('select[name="step"]');
+      if (stfirst) stfirst.focus();
+      return;
+    }
+    if (act === 'step-save' || act === 'step-clear' || act === 'step-confirm') {
+      var spid = b.getAttribute('data-id');
+      var spf = act === 'step-save' ? b.closest('form') : null;
+      var spdoc = fcDoctor(spid);
+      var spcur = spdoc && spdoc.start_step;
+      var spbody;
+      if (act === 'step-clear') spbody = { clear: true };
+      // Confirm = save the step the message check found again, as your own.
+      else if (act === 'step-confirm') { if (!spcur) return; spbody = { step: spcur.key, since: spcur.since || null }; }
+      else spbody = { step: String((spf.elements.step && spf.elements.step.value) || ''), since: String((spf.elements.since && spf.elements.since.value) || '').trim() || null };
+      post(b, '/api/ceo/pipeline/person/' + encodeURIComponent(spid) + PROCESS_STEP, spbody).then(function (d) {
+        if (!d.ok) { if (spf) formErr(spf, d.message || 'Could not save.'); else ATS.toast('Failed: ' + (d.message || 'could not save'), 'error'); return; }
+        ATS.toast(act === 'step-confirm' ? 'Confirmed. ' + (d.message || '') : (d.message || 'Saved.'));
+        if (spf) closeForms();
+        load(true);
+      });
+      return;
+    }
     // Payments on hold: the inline form opens under the doctor's line.
     if (act === 'hold-open') {
       closeForms();
@@ -1185,7 +1284,7 @@
     var f = e.target.closest && e.target.closest('.pl-form');
     if (!f || !root() || !root().contains(f)) return;
     e.preventDefault();
-    var save = f.querySelector('[data-pl-act="add-save"],[data-pl-act="done-save"],[data-pl-act="find-confirm-yes"],[data-pl-act="owner-save"],[data-pl-act="fc-income-save"],[data-pl-act="hold-save"],[data-pl-act="doc-save"],[data-pl-act="contact-save"]');
+    var save = f.querySelector('[data-pl-act="add-save"],[data-pl-act="done-save"],[data-pl-act="find-confirm-yes"],[data-pl-act="owner-save"],[data-pl-act="fc-income-save"],[data-pl-act="hold-save"],[data-pl-act="doc-save"],[data-pl-act="contact-save"],[data-pl-act="step-save"]');
     if (save) save.click();
   }
   function onKey(e) {

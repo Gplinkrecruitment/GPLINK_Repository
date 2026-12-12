@@ -1146,3 +1146,94 @@ describe('POST /api/ceo/pipeline/person/:id/payment-hold (route)', () => {
     expect(made[0].metadata.payment_hold).toMatchObject({ until: 'the practice signs the contract', date: null, set_by: 'owner' });
   });
 });
+
+// Where a doctor is between signing and the first day (lib/start-estimator.js,
+// owner 12 Dec 2026). The start estimate on the forecast is worked out from it.
+describe('POST /api/ceo/pipeline/person/:id/process-step (route)', () => {
+  const url = (id) => '/api/ceo/pipeline/person/' + id + '/process-step';
+  const stepOf = (id) => (db.pipeline_people.find((r) => r.id === id).metadata || {}).process_step;
+
+  it('is gated behind the super-admin session', async () => {
+    db.pipeline_people.find((r) => r.id === R.sanaApp).metadata = { fee_total_ex_gst: 19000 };
+    const res = await callNoAuth('POST', url(R.sanaApp), { step: 'visa' });
+    expect([401, 403]).toContain(res.status);
+    expect(stepOf(R.sanaApp)).toBeUndefined();
+  });
+
+  it('validates the step, the date and the id before saving anything', async () => {
+    const events = db.pipeline_events.length;
+    expect((await call('POST', url(R.sanaApp), {})).status).toBe(400);
+    expect((await call('POST', url(R.sanaApp), { step: 'nearly there' })).status).toBe(400);
+    expect((await call('POST', url(R.sanaApp), { step: 'visa', since: '2026-02-30' })).status).toBe(400);
+    expect((await call('POST', url(R.sanaApp), { step: 'visa', since: 'last month' })).status).toBe(400);
+    const future = await call('POST', url(R.sanaApp), { step: 'visa', since: '2099-01-01' });
+    expect(future.status).toBe(400);
+    expect(future.body.message).toBe('The "since" date cannot be in the future.');
+    expect((await call('POST', url('find-gm-yan'), { step: 'visa' })).status).toBe(400);
+    expect((await call('POST', url('33333333-3333-4333-8333-333333333333'), { step: 'visa' })).status).toBe(404);
+    expect(db.pipeline_events.length).toBe(events);
+    expect(stepOf(R.sanaApp)).toBeUndefined();
+  });
+
+  it('sets the step as the owner, keeps the other metadata, logs it, and the board and forecast use it', async () => {
+    const row = db.pipeline_people.find((r) => r.id === R.sanaApp);
+    row.metadata = { fee_total_ex_gst: 19000, process_step: { step: 'amc_portfolio', since: null, quote: 'an older reading', set_at: ago(D), set_by: 'live-refresh' } };
+    // Before: the app's own record (her case is at AHPRA) outranks the reader's older step.
+    const before = (await call('GET', '/api/ceo/pipeline')).body;
+    expect(before.people.find((p) => p.name === 'Dr Sana Ahsan').process_step).toMatchObject({ step: 'ahpra_registration', set_by: 'app' });
+    const res = await call('POST', url(R.sanaApp), { step: 'visa', since: '2026-11-03', quote: 'ignored', set_by: 'live-refresh' });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, id: R.sanaApp, process_step: { step: 'visa', since: '2026-11-03', quote: null, set_by: 'owner' }, message: 'Dr Sana Ahsan is now at: Visa (nomination and 482).' });
+    expect(row.metadata.fee_total_ex_gst).toBe(19000);
+    expect(row.metadata.process_step).toMatchObject({ step: 'visa', since: '2026-11-03', set_by: 'owner' });
+    expect(typeof row.metadata.process_step.set_at).toBe('string');
+    expect(typeof row.metadata.owner_edit_at).toBe('string');
+    const ev = db.pipeline_events.filter((e) => e.person_id === R.sanaApp).pop();
+    expect(ev).toMatchObject({ kind: 'note', text: 'Now at: Visa (nomination and 482) (since 3 Nov 2026)', created_by: 'super@gplink-test.local' });
+    const b = (await call('GET', '/api/ceo/pipeline')).body;
+    expect(b.people.find((p) => p.name === 'Dr Sana Ahsan').process_step).toMatchObject({ step: 'visa', label: 'Visa (nomination and 482)', since: '2026-11-03', set_by: 'owner' });
+    const sana = b.forecast.doctors.find((d) => d.name === 'Dr Sana Ahsan');
+    expect(sana).toMatchObject({ start_basis: 'process', confidence: 'estimated', start_step: { key: 'visa', since: '2026-11-03', set_by: 'owner' } });
+    expect(sana.start_label).toMatch(/^Estimate: at visa \(/);
+    expect(sana.start_range.earliest <= sana.expected_start && sana.expected_start <= sana.start_range.latest).toBe(true);
+    expect(b.forecast.process_steps.map((s) => s.key)).toContain('visa');
+  });
+
+  it('clear removes the step only, logs it, and the board falls back to the app\'s record', async () => {
+    const row = db.pipeline_people.find((r) => r.id === R.sanaApp);
+    const res = await call('POST', url(R.sanaApp), { clear: true });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, process_step: null, message: 'Step removed for Dr Sana Ahsan.' });
+    expect(row.metadata.process_step).toBeUndefined();
+    expect(row.metadata.fee_total_ex_gst).toBe(19000);
+    expect(db.pipeline_events.filter((e) => e.person_id === R.sanaApp).pop().text).toBe('Process step removed');
+    const b = (await call('GET', '/api/ceo/pipeline')).body;
+    expect(b.people.find((p) => p.name === 'Dr Sana Ahsan').process_step).toMatchObject({ step: 'ahpra_registration', set_by: 'app' });
+  });
+
+  it('the board reads when a case entered its stage from the app\'s timeline (one read, by case id)', async () => {
+    const CASE_ID = '88888888-8888-4888-8888-000000000001';
+    const cs = db.registration_cases.find((c) => c.user_id === U.sana);
+    const oldId = cs.id;
+    cs.id = CASE_ID;
+    db.task_timeline = [
+      { id: 't1', case_id: CASE_ID, event_type: 'stage_change', title: 'Stage advanced to ahpra', metadata: { from_stage: 'career', to_stage: 'ahpra' }, created_at: '2026-10-05T03:00:00.000Z' },
+      { id: 't2', case_id: CASE_ID, event_type: 'note', title: 'A note', metadata: { to_stage: 'ahpra' }, created_at: '2026-11-20T03:00:00.000Z' },
+      { id: 't3', case_id: '88888888-8888-4888-8888-000000000002', event_type: 'stage_change', title: 'Someone else', metadata: { to_stage: 'ahpra' }, created_at: '2026-11-25T03:00:00.000Z' }
+    ];
+    try {
+      const b = (await call('GET', '/api/ceo/pipeline')).body;
+      expect(b.people.find((p) => p.name === 'Dr Sana Ahsan').process_step).toMatchObject({ step: 'ahpra_registration', since: '2026-10-05', set_by: 'app' });
+      expect(b.forecast.doctors.find((d) => d.name === 'Dr Sana Ahsan').start_step).toMatchObject({ key: 'ahpra_registration', since: '2026-10-05', set_by: 'app' });
+    } finally { cs.id = oldId; db.task_timeline = []; }
+  });
+
+  it('on an app doctor with no row yet: makes the row and saves the step', async () => {
+    const before = db.pipeline_people.filter((r) => r.user_id === U.mercy).length;
+    const res = await call('POST', url('app-' + U.mercy), { step: 'medicare_pbs' });
+    expect(res.status).toBe(200);
+    const made = db.pipeline_people.filter((r) => r.user_id === U.mercy);
+    expect(made.length).toBe(Math.max(1, before));
+    expect(made[0].metadata.process_step).toMatchObject({ step: 'medicare_pbs', since: null, set_by: 'owner' });
+  });
+});

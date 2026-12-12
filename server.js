@@ -12494,8 +12494,22 @@ async function loadCeoPipelineBoard(nowMs, tz) {
     // The forecast's hand-added money (20261126140000); [] before the migration.
     plRows(supabaseDbRequest('income_expectations', 'select=*&archived_at=is.null&order=created_at.asc&limit=500'))
   ]);
+  // When the cases past "secure placement" entered their stage (the start
+  // estimate counts time already spent in a step from it; lib/start-estimator.js).
+  // One small read by case id (indexed), only for those cases (at most 200, so
+  // one request); [] on any error, and no request at all when there are none.
+  var plStageCaseIds = plCases.filter(function (c) {
+    return c && ['ahpra', 'visa', 'pbs', 'commencement'].indexOf(String(c.stage)) !== -1 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(c.id));
+  }).map(function (c) { return String(c.id); }).slice(0, SUPABASE_IN_CHUNK_SIZE);
+  var plStageChanges = [];
+  try {
+    plStageChanges = await supabaseDbRequestByIds('task_timeline', plStageCaseIds, function (inList) {
+      return 'select=case_id,metadata,created_at&event_type=eq.stage_change&case_id=in.(' + inList + ')&order=created_at.desc&limit=2000';
+    });
+  } catch (e) { plStageChanges = []; }
   var plBoard = plLib.buildPipelineBoard({
     pipeline_people: plPeople, pipeline_events: plEvents, gp_applications: plApps, placements: plPlacements,
+    registration_stage_changes: plStageChanges,
     registration_cases: plCases, user_profiles: plProfiles, career_contracts: plContracts, career_roles: plRoles,
     scheduled_calls: plSched, doubletick_messages: plDt, xero_invoices: plInvoices, email_contract_finds: plFinds,
     pipeline_sync_state: plSync, income_expectations: plExpect, nowMs: nowMs, tz: tz
@@ -87199,6 +87213,7 @@ Return ONLY valid JSON with no markdown formatting:
         /^\/api\/ceo\/pipeline\/person\/[^/]+\/done$/.test(pathname) || /^\/api\/ceo\/pipeline\/email-find\/[^/]+\/dismiss$/.test(pathname) ||
         /^\/api\/ceo\/pipeline\/person\/[^/]+\/expected-start$/.test(pathname) || pathname === '/api/ceo/income-expectation' ||
         /^\/api\/ceo\/pipeline\/person\/[^/]+\/payment-hold$/.test(pathname) ||
+        /^\/api\/ceo\/pipeline\/person\/[^/]+\/process-step$/.test(pathname) ||
         /^\/api\/ceo\/pipeline\/person\/[^/]+\/contact$/.test(pathname) ||
         pathname === '/api/ceo/assist/plan' || pathname === '/api/ceo/assist/execute' ||
         /^\/api\/ceo\/xero\/invoice\/[^/]+\/owner-status$/.test(pathname) ||
@@ -87478,6 +87493,38 @@ Return ONLY valid JSON with no markdown formatting:
       await plEvent(phRow.id, 'note', phOut.event);
       sendJson(res, 200, { ok: true, id: phRow.id, payment_hold: phOut.hold,
         message: phOut.cleared ? 'Payment hold removed for ' + (phRow.name || 'this doctor') + '.' : 'Payment for ' + (phRow.name || 'this doctor') + ' is on hold until ' + phOut.hold.until + '.' });
+      return;
+    }
+
+    // POST /api/ceo/pipeline/person/:id/process-step {step, since: 'YYYY-MM-DD'|null} or {clear: true}
+    // Where this doctor is between signing and the first day of work (owner
+    // 12 Dec 2026: the start estimate should follow the process). Stored as
+    // pipeline_people.metadata.process_step, set_by 'owner'; every other
+    // metadata key is kept. lib/start-estimator.js validates and builds the
+    // patch; the forecast works the start estimate out from it, and the
+    // 12-hourly reader never overwrites a step set here.
+    var plStepM = pathname.match(/^\/api\/ceo\/pipeline\/person\/([^/]+)\/process-step$/);
+    if (plStepM) {
+      var psBody = await plReadBody();
+      if (!psBody) return;
+      var psLib = require('./lib/start-estimator.js');
+      // The latest "today" anywhere (UTC+14), so a "since" of today in the
+      // owner's zone is never refused as the future.
+      var psToday = new Date(Date.now() + 14 * 3600000).toISOString().slice(0, 10);
+      // Validate before touching the database (an app doctor with no row gets one made).
+      var psDry = psLib.buildProcessStepPatch({}, psBody, { by: 'owner', today: psToday });
+      if (!psDry.ok) { sendJson(res, 400, { ok: false, message: psDry.message }); return; }
+      var psFound = await plRowForKey(decodeURIComponent(plStepM[1]), 'id,name,metadata');
+      if (!psFound.row) { sendJson(res, psFound.status, { ok: false, message: psFound.message }); return; }
+      var psRow = psFound.row;
+      var psOut = psLib.buildProcessStepPatch(psRow.metadata, { step: psBody.step, since: psBody.since, clear: psBody.clear }, { by: 'owner', nowMs: Date.now(), today: psToday });
+      // A hand edit: stamped like the notes, so the 12-hourly reader knows the owner was here.
+      psOut.metadata.owner_edit_at = new Date().toISOString();
+      var psUpd = await plPatchPerson(psRow.id, { metadata: psOut.metadata });
+      if (!psUpd || !psUpd.ok) { sendJson(res, 500, { ok: false, message: 'Could not save.' }); return; }
+      await plEvent(psRow.id, 'note', psOut.event);
+      sendJson(res, 200, { ok: true, id: psRow.id, process_step: psOut.process_step,
+        message: psOut.cleared ? 'Step removed for ' + (psRow.name || 'this doctor') + '.' : (psRow.name || 'This doctor') + ' is now at: ' + psLib.stepLabel(psOut.process_step.step) + '.' });
       return;
     }
 
@@ -88754,7 +88801,7 @@ Return ONLY valid JSON with no markdown formatting:
       return;
     }
 
-    var escTaskRes = await supabaseDbRequest('registration_tasks', 'select=id,case_id,escalated_to,status,title&id=eq.' + encodeURIComponent(escTaskId) + '&limit=1');
+    var escTaskRes = await supabaseDbRequest('registration_tasks', 'select=id,case_id,escalated_to,status,title,task_type,due_date&id=eq.' + encodeURIComponent(escTaskId) + '&limit=1');
     var escTask = (escTaskRes.ok && Array.isArray(escTaskRes.data) && escTaskRes.data[0]) ? escTaskRes.data[0] : null;
     if (!escTask) { sendJson(res, 404, { ok: false, message: 'Task not found.' }); return; }
     if (escTask.status !== 'escalated') { sendJson(res, 400, { ok: false, message: 'Task is not escalated.' }); return; }
@@ -88771,6 +88818,22 @@ Return ONLY valid JSON with no markdown formatting:
 
     // Clear escalated_reason on BOTH respond and resolve so a returned task carries no stale reason (#55).
     var escPatch = { status: 'open', escalated_to: null, escalated_at: null, escalated_by: null, escalated_reason: null };
+    // A resolved escalation must stay resolved (owner, 9 Dec 2026: "items do not
+    // go away when clicked marked resolved"). Handing an overdue task back as
+    // 'open' let the weekly sweep (due_date more than 3 days past) escalate it
+    // straight back. So on RESOLVE: a notification-type task (a GP tapped
+    // WhatsApp help, a new-model notice) is completed, since there is nothing
+    // left for the RSO to do; any other overdue task goes back to the RSO with a
+    // fresh week to finish it.
+    if (escAction === 'resolve') {
+      var escNowIso = new Date().toISOString();
+      var escTodayIso = escNowIso.slice(0, 10);
+      if (['whatsapp_help', 'model_update_available'].indexOf(String(escTask.task_type || '')) !== -1) {
+        escPatch.status = 'completed'; escPatch.completed_at = escNowIso; escPatch.completed_by = ceoCtx.email || 'ceo';
+      } else if (escTask.due_date && String(escTask.due_date).slice(0, 10) < escTodayIso) {
+        escPatch.due_date = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+      }
+    }
 
     await supabaseDbRequest('registration_tasks', 'id=eq.' + encodeURIComponent(escTaskId), { method: 'PATCH', body: escPatch });
 
