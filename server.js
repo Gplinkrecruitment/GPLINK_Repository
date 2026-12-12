@@ -44292,9 +44292,6 @@ async function sendAccountReleasedWhatsApp(userId) {
 // whole idVerification object on every upload, so a marker there would vanish.
 const ID_REQUEST_TASK_KIND = 'id_request';
 const ID_REQUEST_UPLOAD_PATH = '/pages/onboarding.html?id=1';
-// Actor recorded when the DOCTOR deferred the ID in the wizard ("I'll add my
-// ID later", Dec 2026) rather than staff releasing a held account.
-const ID_REQUEST_ACTOR_ONBOARDING = 'system:onboarding';
 
 async function findOpenIdRequestTasks(caseId) {
   if (!caseId) return [];
@@ -44314,9 +44311,7 @@ async function openIdRequestTask(userId, actor, reason) {
   return _createRegTask(regCase.id, {
     task_type: 'chase',
     title: 'Upload a copy of your passport or driver\'s licence',
-    description: (actor === ID_REQUEST_ACTOR_ONBOARDING
-      ? 'The doctor finished onboarding and chose to add their ID later. They still need to upload a clear copy of their passport or driver\'s licence before they are introduced to a practice.'
-      : 'Account released before the ID check was complete. The doctor still needs to upload a clear copy of their passport or driver\'s licence.' + (reason ? ' Reason: ' + reason : '')),
+    description: 'Account released before the ID check was complete. The doctor still needs to upload a clear copy of their passport or driver\'s licence.' + (reason ? ' Reason: ' + reason : ''),
     priority: 'high',
     status: 'waiting_on_gp',
     related_stage: 'onboarding',
@@ -50846,14 +50841,11 @@ async function atsProdCandidateFacts(regCase) {
       })(),
       idNeedsReview: (function () {
         var idSt = String((ob.idVerification && ob.idVerification.status) || '');
-        // 'requested' = the ID is owed by the doctor ("I'll add my ID later",
-        // or staff "Release · ID to follow"). Nothing for staff to review
-        // yet, so it reads "Pending", not a red "Needs review".
-        return !!idSt && idSt !== 'verified' && idSt !== 'approved' && idSt !== 'scanning' && idSt !== 'requested';
+        return !!idSt && idSt !== 'verified' && idSt !== 'approved' && idSt !== 'scanning';
       })(),
       idExpired: !!(ob.idVerification && ob.idVerification.expired),
       idStatus: String((ob.idVerification && ob.idVerification.status) || ''),
-      idRequestedAt: (ob.idVerification && (ob.idVerification.rejectedAt || ob.idVerification.requestedAt)) || '',
+      idRequestedAt: (ob.idVerification && ob.idVerification.rejectedAt) || '',
       idRejectReason: (ob.idVerification && ob.idVerification.rejectReason) || '',
       idStaffUploadedAt: (ob.idVerification && ob.idVerification.staffUploadedAt) || '',
       accountReviewReason: ceoReviewQueue.accountReviewReason(ob),
@@ -69545,24 +69537,6 @@ async function handleApi(req, res, pathname) {
           headers: { Prefer: 'return=minimal' },
           body: profileUpdate
         });
-        // "I'll add my ID later" (Dec 2026): a doctor may finish onboarding
-        // with the ID still owed. Open the same dashboard to-do staff use for
-        // "Release · ID to follow" (one open task per doctor; a passing scan
-        // or a staff-filed ID closes it). Decided HERE from the stored status,
-        // not from a client flag, so any completion without a settled ID gets
-        // the to-do. A doctor who asked support to check a failed scan is
-        // already in the account-review queue and is left to that flow.
-        // Best-effort: a task failure must never fail the completion.
-        try {
-          const obIdv = (body.idVerification && typeof body.idVerification === 'object') ? body.idVerification : null;
-          const obIdStatus = obIdv ? String(obIdv.status || '') : '';
-          if (obIdStatus !== 'verified' && obIdStatus !== 'approved' && obIdStatus !== 'support_requested' && obIdStatus !== 'manual_review') {
-            await openIdRequestTask(userId, ID_REQUEST_ACTOR_ONBOARDING, '');
-          }
-        } catch (obIdTaskErr) {
-          console.error('[Onboarding] ID to-do not opened (tolerated):', obIdTaskErr && obIdTaskErr.message);
-        }
-
         // Optional "How did you hear about us?" (Phase 6 H2) — whitelisted keys
         // only; skipping the question never blocks onboarding (no value = no
         // write). Sent as a SEPARATE best-effort PATCH so a DB that doesn't

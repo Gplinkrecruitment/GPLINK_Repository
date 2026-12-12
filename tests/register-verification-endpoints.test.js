@@ -544,51 +544,13 @@ describe('POST /api/ats/candidate/account-review action=release_id_later', () =>
   });
 });
 
-// "I'll add my ID later" (Dec 2026): four doctors with a verified GMC number
-// stopped at the ID step without ever trying an upload. A doctor may now finish
-// onboarding with the ID still owed; completion opens the SAME dashboard to-do
-// staff use for "Release · ID to follow". Kept last in this file on purpose:
-// the describes above look id_request tasks up without a user filter.
-describe('POST /api/onboarding/complete with the ID still owed ("I\'ll add my ID later")', () => {
+// Onboarding drop-out fix (Dec 2026). The ID step is NOT skippable: the owner
+// ruled (12 Dec 2026) that a doctor must show ID before finishing, so another
+// recruiter cannot open an account to see the practices. An "I'll add my ID
+// later" option was built and removed; the pins below keep it out.
+describe('onboarding drop-out fix: "not sure yet" answers, three steps, ID still required', () => {
   const caseIdOf = (userId) => (db.registration_cases.find((c) => c.user_id === userId) || {}).id;
   const idTasksOf = (userId) => db.registration_tasks.filter((t) => t.metadata && t.metadata.kind === 'id_request' && t.case_id === caseIdOf(userId));
-
-  it('finishes onboarding, keeps the account active, and opens ONE to-do waiting on the doctor', async () => {
-    db.user_profiles.push({ user_id: 'u-later-7', email: 'later-gp@example.com', first_name: 'Lena', last_name: 'Later', registration_country: 'uk', account_status: 'active' });
-    const body = {
-      country: 'GB', registerNumber: '7654399', targetDate: '', targetDateUnsure: true, preferredCity: 'Open to anywhere', whoMoving: 'just_me',
-      idVerification: { status: 'requested', deferred: true, requestedBy: 'doctor', requestedAt: '2026-12-09T10:00:00.000Z' }
-    };
-    const res = await httpReq('POST', '/api/onboarding/complete', { cookie: userCookie('later-gp@example.com', 'u-later-7'), body });
-    expect(res.status).toBe(200);
-    expect(res.body.ok).not.toBe(false);
-
-    const prof = db.user_profiles.find((p) => p.user_id === 'u-later-7');
-    expect(prof.onboarding_completed_at).toBeTruthy();
-    expect(prof.account_status).toBe('active'); // never held for a deferred ID
-    const st = db.user_state.find((r) => r.user_id === 'u-later-7').state;
-    expect(st.gp_onboarding_complete).toBe(true);
-    expect(st.account_status).not.toBe('under_review');
-
-    const tasks = idTasksOf('u-later-7');
-    expect(tasks).toHaveLength(1);
-    expect(tasks[0].status).toBe('waiting_on_gp');
-    expect(tasks[0].related_document_key).toBe('identity');
-    expect(tasks[0].description).toMatch(/chose to add their ID later/);
-
-    // Completing again (the wizard allows re-entry) must not stack a second to-do.
-    const again = await httpReq('POST', '/api/onboarding/complete', { cookie: userCookie('later-gp@example.com', 'u-later-7'), body });
-    expect(again.status).toBe(200);
-    expect(idTasksOf('u-later-7')).toHaveLength(1);
-  });
-
-  it('the doctor sees it on the dashboard, linking to the ID-only upload screen', async () => {
-    const res = await httpReq('GET', '/api/gp/outstanding', { cookie: userCookie('later-gp@example.com', 'u-later-7') });
-    expect(res.status).toBe(200);
-    const item = (res.body.items || []).find((i) => i.kind === 'id_request');
-    expect(item).toBeTruthy();
-    expect(item.deepLink).toBe('/pages/onboarding.html?id=1');
-  });
 
   it('"I\'m not sure yet" stores no arrival date, and clears one left from an earlier pass', async () => {
     db.user_profiles.push({ user_id: 'u-unsure-8', email: 'unsure-gp@example.com', first_name: 'Una', last_name: 'Unsure', registration_country: 'uk', account_status: 'active', target_arrival_date: '2027-01-15' });
@@ -600,19 +562,21 @@ describe('POST /api/onboarding/complete with the ID still owed ("I\'ll add my ID
     const prof = db.user_profiles.find((p) => p.user_id === 'u-unsure-8');
     expect(prof.target_arrival_date).toBe(''); // never null: the column is NOT NULL in prod
     expect(prof.preferred_city).toBe('Perth');
-    // A verified ID opens no to-do.
+    // Finishing onboarding never opens an "upload your ID" to-do by itself.
     expect(idTasksOf('u-unsure-8')).toHaveLength(0);
   });
 
-  it('the wizard offers it, skips the Review slide, and accepts a PDF passport', () => {
+  it('the wizard skips the Review slide, accepts a PDF passport, and has no way to skip the ID', () => {
     const fs = requireCjs('node:fs');
     const onb = fs.readFileSync(new URL('../js/onboarding.js', import.meta.url), 'utf8');
-    expect(onb).toContain('deferred: true, requestedBy: "doctor"');
-    expect(onb).toContain('state.idVerification.deferred === true');
+    expect(onb).not.toContain('idLaterBtn');
+    expect(onb).not.toContain('deferred: true');
+    expect(onb).not.toMatch(/add my ID later/i);
     expect(onb).toContain('if (step === REVIEW_STEP) step = (currentStep > REVIEW_STEP) ? REVIEW_STEP - 1 : REVIEW_STEP + 1;');
     expect(onb).toContain('state.targetDateUnsure ? "" : targetDateProblem(state.targetDate)');
     const html = fs.readFileSync(new URL('../pages/onboarding.html', import.meta.url), 'utf8');
-    expect(html).toContain('id="idLaterBtn"');
+    expect(html).not.toContain('idLaterBtn');
+    expect(html).not.toMatch(/add my ID later/i);
     expect(html).toContain('id="targetDateUnsure"');
     expect(html).toContain('id="wizardProgress"');
     expect(html).toContain('accept="image/*,application/pdf,.pdf"');
@@ -630,8 +594,6 @@ describe('POST /api/onboarding/complete with the ID still owed ("I\'ll add my ID
     // enforce NOT NULL), so the doctor never reached the Candidates board.
     expect(src).not.toContain('profileUpdate.target_arrival_date = null');
     expect(src).toContain("(ob.targetDateUnsure === true ? 'Not sure yet' : 'Not set')");
-    // An ID the doctor still owes is "Pending" for staff, not "Needs review".
-    expect(src).toContain("idSt !== 'scanning' && idSt !== 'requested';");
     const html = fs.readFileSync(new URL('../pages/onboarding.html', import.meta.url), 'utf8');
     const account = fs.readFileSync(new URL('../pages/account.html', import.meta.url), 'utf8');
     // The account page blanks (and then wipes) any city it does not list.

@@ -1287,42 +1287,6 @@
     .id-guide .yes .id-guide-mark { color: var(--green); }
     .id-guide .no .id-guide-mark { color: var(--red); }
 
-    /* Finish now, add the ID from the dashboard later. */
-    .id-later {
-      margin-top: 18px;
-      padding-top: 16px;
-      border-top: 1px solid var(--gp-border);
-      text-align: center;
-    }
-    .id-later p { font-size: 13.5px; margin-bottom: 8px; }
-    .id-later-btn {
-      appearance: none;
-      border: 1px solid var(--gp-border-strong);
-      background: var(--gp-surface);
-      color: var(--gp-ink);
-      font: inherit;
-      font-size: 15px;
-      font-weight: 600;
-      min-height: 48px;
-      width: 100%;
-      padding: 12px 16px;
-      border-radius: var(--gp-r-md);
-      cursor: pointer;
-    }
-    .id-later-btn:hover { border-color: var(--gp-blue-border); }
-    .id-later-btn:focus-visible { outline: none; border-color: var(--gp-blue); box-shadow: var(--gp-focus-ring); }
-    .id-later-btn:disabled { opacity: 0.6; cursor: default; }
-
-    .success-todo {
-      font-size: 14px;
-      margin-top: -6px;
-      padding: 10px 14px;
-      border: 1px solid var(--gp-blue-border);
-      background: var(--gp-blue-soft);
-      border-radius: var(--gp-r-md);
-      color: var(--gp-text);
-    }
-
     /* ── DESKTOP POLISH ───────────────────────── */
     @media (min-width: 520px) {
       .onboarding-shell {
@@ -1362,7 +1326,6 @@ if (window.parent && window.parent !== window) {
     <!-- Filled by submitOnboarding when the register check has already come
          back verified (instant verification, owner 2026-09-01). -->
     <p id="successRegisterLine" hidden style="color:#16a34a;font-weight:650;font-size:14.5px;margin-top:-6px;">&#10003; Your medical registration has been confirmed on the official register.</p>
-    <p class="success-todo" id="successIdLaterLine" hidden>One thing left: add your passport or driver's licence from your dashboard when you have it to hand.</p>
     <button class="btn-next" id="successContinueBtn">Go to Dashboard</button>
     <!-- Optional for every GP, gated behind nothing: a doctor who wants to
          talk to us before browsing can, and the rest simply carry on
@@ -1691,13 +1654,6 @@ if (window.parent && window.parent !== window) {
 
             <div class="field-error" id="docsError" role="alert">Please upload your passport or driver's licence.</div>
 
-            <!-- No ID to hand? Finish now; it becomes a to-do on the dashboard
-                 and is needed before we introduce the doctor to a practice.
-                 Hidden in the ID-only mode, where the ID is the whole point. -->
-            <div class="id-later" id="idLaterWrap">
-              <p>Don't have it to hand? Finish setting up now and add it from your dashboard. We'll need it before we introduce you to a practice.</p>
-              <button class="id-later-btn" id="idLaterBtn" type="button">I'll add my ID later</button>
-            </div>
           </div>
         </div>
       </div>
@@ -1724,7 +1680,7 @@ if (window.parent && window.parent !== window) {
   <script src="/js/bypass-config.js?v=20260906a"></script>
   <script src="../js/qualification-camera.js?v=20260801d"></script>
   <script src="../js/doc-crop.js?v=20260813a"></script>
-  <script src="../js/onboarding.js?v=20261209a"></script>
+  <script src="../js/onboarding.js?v=20261212a"></script>
   <script>
   // ── Verify-email banner ──────────────────────────────────────────────
   // Self-contained on purpose: it only reads /api/auth/email-verification and
