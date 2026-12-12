@@ -107,11 +107,11 @@ const PLAN_WA = { summary: 'Reply to Kana on WhatsApp.', steps: [{ kind: 'whatsa
 // The business number not connected. Used by the tests of the Zoom and
 // own-WhatsApp mechanics (a personal step stays personal either way).
 const NO_BIZ = ['whatsappText', 'whatsappTemplate'];
-// The owner's own WhatsApp, once connected to DoubleTick (invented number).
+// The owner's own WhatsApp, once connected to Meta's Cloud API (invented number).
 const OWN_NUMBER = '61400111222';
 
 // One world of stand-ins. o: { rows, invoices, practices, enquiries, mail, reply, deps, send, dtChat, emails, state,
-//   own: { chat: [DoubleTick messages on HIS number] } (connects his own WhatsApp) }
+//   own: { last: ms | null (when the doctor last wrote to HIS number), fail } (connects his own WhatsApp) }
 function world(o) {
   const opt = o || {};
   const store = makeStore({
@@ -142,14 +142,15 @@ function world(o) {
   const extractEmailMeta = (m) => ({ messageId: m.id, sender: m._e.sender, senderName: m._e.senderName || '', to: m._e.to || 'hello@mygplink.com.au', cc: '', subject: m._e.subject || '', bodyText: m._e.body || '' });
   const dtFetches = [];
   const doubletick = opt.dtChat ? { apiKey: 'k', baseUrl: 'http://dt.test', wabaNumber: '+61400000000', fetch: async (url) => { dtFetches.push(String(url)); return { ok: true, status: 200, json: async () => ({ messages: opt.dtChat }) }; } } : null;
-  // His own number's chats, read through the same DoubleTick API (opt.own.chat
-  // is read at each fetch, so a test can change it between plan and approve).
-  const ownFetches = [];
-  const ownWhatsapp = opt.own ? { number: OWN_NUMBER, doubletick: { apiKey: 'k', baseUrl: 'http://dt.test', wabaNumber: OWN_NUMBER, fetch: async (url) => {
-    ownFetches.push(String(url));
-    if (opt.own.fail) return { ok: false, status: 500, json: async () => ({}) };
-    return { ok: true, status: 200, json: async () => ({ messages: opt.own.chat || [] }) };
-  } } } : null;
+  // When the doctor last wrote to HIS number, as the Cloud API webhook recorded
+  // it (opt.own.last is read at each call, so a test can change it between plan
+  // and approve).
+  const ownReads = [];
+  const ownWhatsapp = opt.own ? { number: OWN_NUMBER, lastInboundAt: async (phoneDigits) => {
+    ownReads.push(phoneDigits);
+    if (opt.own.fail) throw new Error('boom');
+    return Number.isFinite(opt.own.last) ? new Date(opt.own.last).toISOString() : null;
+  } } : null;
   const people = () => store.db.pipeline_people.filter((r) => !r.archived_at);
   const loadBoard = async () => ({
     board: pipeline.buildPipelineBoard({ pipeline_people: people(), pipeline_events: store.db.pipeline_events, xero_invoices: store.db.xero_invoices, pipeline_sync_state: store.db.pipeline_sync_state, nowMs: opt.nowMs || NOW, tz: TZ }),
@@ -167,7 +168,7 @@ function world(o) {
   const rowOf = (id) => store.db.pipeline_people.find((r) => r.id === id);
   const events = () => store.db.pipeline_events;
   const outside = () => sent.whatsappText.length + sent.whatsappTemplate.length + sent.ownWhatsappText.length + sent.ownWhatsappTemplate.length + sent.email.length + sent.zoom.length;
-  return { store, deps, sent, prompts, gmailCalls, dtFetches, ownFetches, plan, execute, rowOf, events, outside };
+  return { store, deps, sent, prompts, gmailCalls, dtFetches, ownReads, plan, execute, rowOf, events, outside };
 }
 const KANA_T = { kind: 'person', id: KANA };
 
@@ -927,6 +928,9 @@ describe('WhatsApp follows the conversation: the business number, or his own onc
     expect(step.kind).toBe('whatsapp_personal');
     expect(step.auto).toBe(false);
     expect(step.note).toBe('Can\'t send automatically: your own WhatsApp is not connected to the API yet. Opens WhatsApp with this typed in; you press send.');
+    // The panel offers "Connect my WhatsApp" on the step and on the plan.
+    expect(step.connect).toBe(true);
+    expect(planned.json.plan.own_connect).toBe(true);
     const stored = w.rowOf(KANA).metadata.assist_plan.steps[0];
     expect(stored).toMatchObject({ kind: 'whatsapp_personal', text: 'Hi Kana, all good for Saturday. Speak then!' });
     expect(stored).not.toHaveProperty('manual_reason');
@@ -934,6 +938,7 @@ describe('WhatsApp follows the conversation: the business number, or his own onc
     const out = await w.execute({ plan_id: planned.json.plan.id });
     expect(out.json.results[0]).toMatchObject({ ok: true, fallback: true });
     expect(out.json.results[0].message).toBe('Not sent automatically: your own WhatsApp is not connected to the API yet. It is typed in for you in WhatsApp, press send there.');
+    expect(out.json.results[0].connect).toBe(true);
     expect(new URL(out.json.results[0].open_url).pathname).toBe('/447700900123');
     expect(w.outside()).toBe(0);
   });
@@ -946,7 +951,7 @@ describe('WhatsApp follows the conversation: the business number, or his own onc
     expect(w.prompts[0]).toMatch(/Business WhatsApp \| them \| [^\n]*\nHi, is Saturday still on\?/);
     expect(ta.SYSTEM_PROMPT).toContain('whatsapp_personal for doctors Khaleed talks to on his own WhatsApp, whatsapp_business for doctors who talk to the business number.');
     // A business step stays a business step too (no switch either way).
-    const biz = world({ dtChat: inWindow, own: { chat: [{ id: 'o1', messageOriginType: 'CUSTOMER', messageTime: NOW - 2 * HOUR, message: { text: 'See you Saturday!' } }] }, reply: { summary: 'Answer on the business number.', steps: [{ kind: 'whatsapp_business', text: 'Hi Kana, yes it is.' }], confidence: 0.8 } });
+    const biz = world({ dtChat: inWindow, own: { last: NOW - 2 * HOUR }, reply: { summary: 'Answer on the business number.', steps: [{ kind: 'whatsapp_business', text: 'Hi Kana, yes it is.' }], confidence: 0.8 } });
     const p = (await biz.plan(KANA_T)).json.plan;
     expect(p.steps.map((s) => s.kind)).toEqual(['whatsapp_business']);
     await biz.execute({ plan_id: p.id });
@@ -974,17 +979,17 @@ describe('WhatsApp follows the conversation: the business number, or his own onc
     await off.plan(KANA_T);
     expect(off.prompts[0]).toContain('Personal WhatsApp (whatsapp_personal): available, not automatic: his own WhatsApp is not connected to the API yet, so it opens in WhatsApp already typed and Khaleed presses send himself. No reminder form');
     expect(off.prompts[0]).toContain('Business WhatsApp (whatsapp_business): template only, sent automatically when Khaleed approves: the two-paragraph form, or the reminder form for any call with Khaleed');
-    const open = world({ dtChat: inWindow, own: { chat: [{ id: 'o1', messageOriginType: 'CUSTOMER', messageTime: NOW - 2 * HOUR, message: { text: 'See you Saturday!' } }] }, reply: PLAN_WA });
+    const open = world({ dtChat: inWindow, own: { last: NOW - 2 * HOUR }, reply: PLAN_WA });
     await open.plan(KANA_T);
     expect(open.prompts[0]).toContain('Personal WhatsApp (whatsapp_personal): open for free text (they wrote to Khaleed\'s own WhatsApp in the last 24 hours), sent automatically from his number when he approves');
     expect(open.prompts[0]).toContain('Business WhatsApp (whatsapp_business): open for free text (they wrote there in the last 24 hours), sent automatically when Khaleed approves');
-    const closed = world({ own: { chat: [] }, reply: PLAN_WA });
+    const closed = world({ own: { last: null }, reply: PLAN_WA });
     await closed.plan(KANA_T);
     expect(closed.prompts[0]).toContain('Personal WhatsApp (whatsapp_personal): outside the 24-hour window (they have not written to Khaleed\'s own WhatsApp in the last 24 hours): the reminder form for any call with Khaleed is available and goes automatically from his number; any other message opens in WhatsApp already typed and Khaleed presses send himself');
   });
 
   it('a doctor no template is ever sent to: neither number sends a template, so outside both windows it opens for him to send', async () => {
-    const w = world({ rows: [waRow({ name: 'Dr Rowan Gilmore' })], own: { chat: [] }, reply: { summary: 'Reply to Rowan.', steps: [{ kind: 'whatsapp_personal', text: 'Hi Rowan, all good for Saturday.' }], confidence: 0.8 } });
+    const w = world({ rows: [waRow({ name: 'Dr Rowan Gilmore' })], own: { last: null }, reply: { summary: 'Reply to Rowan.', steps: [{ kind: 'whatsapp_personal', text: 'Hi Rowan, all good for Saturday.' }], confidence: 0.8 } });
     const p = (await w.plan(KANA_T)).json.plan;
     expect(w.prompts[0]).toContain('Business WhatsApp (whatsapp_business): NOT available (outside the 24-hour window and no template is ever sent to this doctor)');
     expect(w.prompts[0]).toContain('Personal WhatsApp (whatsapp_personal): outside the 24-hour window on his own WhatsApp and no template is ever sent to this doctor, so it opens in WhatsApp already typed and Khaleed presses send himself. No reminder form');
@@ -997,8 +1002,9 @@ describe('WhatsApp follows the conversation: the business number, or his own onc
   });
 
   describe('his own WhatsApp through the API, once it is connected', () => {
-    const ownInWindow = [{ id: 'o1', messageOriginType: 'CUSTOMER', messageTime: NOW - 2 * HOUR, message: { text: 'See you Saturday!' } }];
-    const ownStale = [{ id: 'o0', messageOriginType: 'CUSTOMER', messageTime: NOW - 30 * HOUR, message: { text: 'Thanks!' } }, { id: 'o2', messageOriginType: 'USER', messageTime: NOW - 3 * HOUR, message: { text: 'Speak soon' } }];
+    // When she last wrote to HIS number (his own replies never count).
+    const ownInWindow = NOW - 2 * HOUR;
+    const ownStale = NOW - 30 * HOUR;
     const STALE = 'it is more than 24 hours since Kana last wrote to your WhatsApp, so only an approved message can go automatically, and none fits this note';
     const ownReminder = (date, time) => ({
       summary: 'Remind Kana about Saturday\'s call on your WhatsApp, with the link.',
@@ -1007,14 +1013,16 @@ describe('WhatsApp follows the conversation: the business number, or his own onc
     });
 
     it('she wrote to his number in the last 24 hours: the message goes from his number when he approves', async () => {
-      const w = world({ own: { chat: ownInWindow }, reply: PLAN_WA });
+      const w = world({ own: { last: ownInWindow }, reply: PLAN_WA });
       const planned = await w.plan(KANA_T);
       const step = planned.json.plan.steps[0];
       expect(step.kind).toBe('whatsapp_personal');
       expect(step.auto).toBe(true);
       expect(step.note).toBe('Sends automatically from your own WhatsApp when you approve.');
-      // His chat with her, read on HIS number.
-      expect(w.ownFetches[0]).toBe('http://dt.test/chat-messages?wabaNumber=' + OWN_NUMBER + '&customerNumber=447700900123');
+      expect(step.connect).toBeUndefined();          // connected: no "Connect my WhatsApp"
+      expect(planned.json.plan.own_connect).toBe(false);
+      // When she last wrote to HIS number, asked with her number's digits.
+      expect(w.ownReads).toEqual(['447700900123']);
       expect(w.outside()).toBe(0);
       const out = await w.execute({ plan_id: planned.json.plan.id });
       expect(out.json.ok).toBe(true);
@@ -1028,7 +1036,7 @@ describe('WhatsApp follows the conversation: the business number, or his own onc
     });
 
     it('more than 24 hours since she wrote to his number: a call reminder goes from his number as the approved reminder', async () => {
-      const w = world({ rows: linkRows(), own: { chat: ownStale }, reply: ownReminder('2026-12-12', '09:00') });
+      const w = world({ rows: linkRows(), own: { last: ownStale }, reply: ownReminder('2026-12-12', '09:00') });
       const p = (await w.plan(KANA_T)).json.plan;
       expect(p.steps.map((s) => s.kind)).toEqual(['zoom_meeting', 'whatsapp_personal']);
       const r = p.steps[1];
@@ -1048,14 +1056,14 @@ describe('WhatsApp follows the conversation: the business number, or his own onc
       expect(out.json.results[1]).toMatchObject({ ok: true, message: 'Call reminder sent from your own WhatsApp to Dr Kana Bellweather.' });
       expect(w.events().some((e) => e.text.includes('Own WhatsApp call reminder sent to Dr Kana Bellweather (+447700900123): call on Saturday 12 Dec at 9am UK time, ' + ZOOM_OLD))).toBe(true);
       // Its call time needs the same evidence as the business one.
-      const bare = world({ rows: linkRows({}, 'Lovely, 12/12 it is. Link: ' + ZOOM_OLD), own: { chat: ownStale }, reply: ownReminder('2026-12-12', '23:00') });
+      const bare = world({ rows: linkRows({}, 'Lovely, 12/12 it is. Link: ' + ZOOM_OLD), own: { last: ownStale }, reply: ownReminder('2026-12-12', '23:00') });
       const pb = (await bare.plan(KANA_T)).json.plan;
       expect(pb.dropped.map((d) => d.why)).toContain(ta.NO_TIME_EVIDENCE);
       expect(bare.outside()).toBe(0);
     });
 
     it('more than 24 hours since she wrote to his number and not a call reminder: it opens for him to send, and says why', async () => {
-      const w = world({ own: { chat: ownStale }, reply: PLAN_WA });
+      const w = world({ own: { last: ownStale }, reply: PLAN_WA });
       const p = (await w.plan(KANA_T)).json.plan;
       expect(p.steps[0].auto).toBe(false);
       expect(p.steps[0].note).toBe('Can\'t send automatically: ' + STALE + '. Opens WhatsApp with this typed in; you press send.');
@@ -1070,16 +1078,17 @@ describe('WhatsApp follows the conversation: the business number, or his own onc
       const p = (await w.plan(KANA_T)).json.plan;
       expect(p.steps.map((s) => s.kind)).toEqual(['note_only']);
       expect(p.dropped.map((d) => d.why)).toEqual(expect.arrayContaining(['Your own WhatsApp is not connected to the API yet, so the call reminder cannot go from it.', 'the reminder it was for was left out']));
+      expect(p.own_connect).toBe(true);   // the panel offers "Connect my WhatsApp"
       expect(w.outside()).toBe(0);
       // Half connected (one sender missing) is not connected.
-      const half = world({ own: { chat: ownInWindow }, without: ['ownWhatsappTemplate'], reply: PLAN_WA });
+      const half = world({ own: { last: ownInWindow }, without: ['ownWhatsappTemplate'], reply: PLAN_WA });
       const ph = (await half.plan(KANA_T)).json.plan;
       expect(ph.steps[0].note).toMatch(/^Can't send automatically: your own WhatsApp is not connected to the API yet\./);
-      expect(half.ownFetches).toEqual([]);
+      expect(half.ownReads).toEqual([]);
     });
 
     it('only messages to HIS number count: the business chat and doubletick_messages rows never open his window', async () => {
-      const w = world({ dtChat: inWindow, dtMessages: [{ id: 'd1', from_phone: '447700900123', direction: 'inbound', created_at: iso(NOW - HOUR), message_body: 'hi' }], own: { chat: [] }, reply: PLAN_WA });
+      const w = world({ dtChat: inWindow, dtMessages: [{ id: 'd1', from_phone: '447700900123', direction: 'inbound', created_at: iso(NOW - HOUR), message_body: 'hi' }], own: { last: null }, reply: PLAN_WA });
       const p = (await w.plan(KANA_T)).json.plan;
       expect(w.prompts[0]).toContain('Business WhatsApp (whatsapp_business): open for free text');
       expect(p.steps[0].note).toBe('Can\'t send automatically: ' + STALE + '. Opens WhatsApp with this typed in; you press send.');
@@ -1089,18 +1098,18 @@ describe('WhatsApp follows the conversation: the business number, or his own onc
     });
 
     it('his window is read again at approval: a plan made inside it opens for him to send once it has closed', async () => {
-      const own = { chat: ownInWindow };
+      const own = { last: ownInWindow };
       const w = world({ own, reply: PLAN_WA });
       const p = (await w.plan(KANA_T)).json.plan;
       expect(p.steps[0].auto).toBe(true);
-      own.chat = ownStale;
+      own.last = ownStale;
       const out = await w.execute({ plan_id: p.id });
       expect(out.json.results[0]).toMatchObject({ ok: true, fallback: true, message: 'Not sent automatically: ' + STALE + '. It is typed in for you in WhatsApp, press send there.' });
       expect(w.sent.ownWhatsappText).toEqual([]);
     });
 
     it('someone on the do-not-contact list never gets an automatic message from his number, even inside his window', async () => {
-      const w = world({ own: { chat: ownInWindow }, enquiries: [{ id: LEAD, name: 'Kana B', phone: '07700 900123', email: null, metadata: { consult: { stopped: 'unsubscribed' } } }], reply: PLAN_WA });
+      const w = world({ own: { last: ownInWindow }, enquiries: [{ id: LEAD, name: 'Kana B', phone: '07700 900123', email: null, metadata: { consult: { stopped: 'unsubscribed' } } }], reply: PLAN_WA });
       const p = (await w.plan(KANA_T)).json.plan;
       expect(p.steps[0].note).toBe('Can\'t send automatically: Dr Kana Bellweather is on the do-not-contact list, so nothing is sent automatically. Opens WhatsApp with this typed in; you press send.');
       expect(w.prompts[0]).toContain('Personal WhatsApp (whatsapp_personal): available, not automatic: they are on the do-not-contact list (or it could not be read)');
@@ -1109,22 +1118,22 @@ describe('WhatsApp follows the conversation: the business number, or his own onc
       expect(w.outside()).toBe(0);
     });
 
-    it('a read error on his chat counts as outside the window, and is shown as a warning', async () => {
-      const w = world({ own: { chat: ownInWindow, fail: true }, reply: PLAN_WA });
+    it('a read error on when she last wrote counts as outside the window, and is shown as a warning', async () => {
+      const w = world({ own: { last: ownInWindow, fail: true }, reply: PLAN_WA });
       const out = await w.plan(KANA_T);
       expect(out.json.plan.steps[0].auto).toBe(false);
-      expect(out.json.warnings).toContain('Your own WhatsApp: DoubleTick HTTP 500');
+      expect(out.json.warnings).toContain('Your own WhatsApp: could not read when they last wrote (boom)');
     });
 
     it('a refusal from his number is reported as it is: a failed reminder, or a failed message with the words ready to send by hand', async () => {
-      const w = world({ rows: linkRows(), own: { chat: ownStale }, reply: ownReminder('2026-12-12', '09:00'), send: { ownWhatsappTemplate: { ok: false, error: 'Template with given name and language not found' } } });
+      const w = world({ rows: linkRows(), own: { last: ownStale }, reply: ownReminder('2026-12-12', '09:00'), send: { ownWhatsappTemplate: { ok: false, error: 'Template with given name and language not found' } } });
       const p = (await w.plan(KANA_T)).json.plan;
       const out = await w.execute({ plan_id: p.id });
       expect(out.status).toBe(502);
       expect(out.json.results[1]).toMatchObject({ ok: false, message: 'Your own WhatsApp did not accept the reminder: Template with given name and language not found.' });
       expect(out.json.results[1].open_url).toBeUndefined();
       expect(w.rowOf(KANA).waiting_on_owner).toBe(true);
-      const t = world({ own: { chat: ownInWindow }, reply: PLAN_WA, send: { ownWhatsappText: { ok: false, error: 'Chat window is closed' } } });
+      const t = world({ own: { last: ownInWindow }, reply: PLAN_WA, send: { ownWhatsappText: { ok: false, error: 'Chat window is closed' } } });
       const pt = (await t.plan(KANA_T)).json.plan;
       const ot = await t.execute({ plan_id: pt.id });
       expect(ot.status).toBe(502);
@@ -1717,7 +1726,7 @@ describe('wiring on the dashboard', () => {
   const serverSrc = read('server.js');
 
   it('loads the panel after the modules whose buttons open it, with today\'s cache busters', () => {
-    expect(html).toContain('<script src="/js/ceo-assist.js?v=20261212b"></script>');
+    expect(html).toContain('<script src="/js/ceo-assist.js?v=20261212c"></script>');
     expect(html).toContain('<link rel="stylesheet" href="/css/ceo-assist.css?v=20261210a" />');
     expect(html.indexOf('/js/ceo-home.js?v=')).toBeLessThan(html.indexOf('/js/ceo-assist.js?v='));
     ['/js/ceo-overview.js?v=20261210a', '/js/ceo-pipeline.js?v=20261212b', '/js/ceo-home.js?v=20261210a', '/css/ceo-pipeline.css?v=20261212a'].forEach((t) => expect(html).toContain(t));

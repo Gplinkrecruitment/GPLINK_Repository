@@ -12,9 +12,11 @@
  *      with only the edited fields; the server works out the recipient itself.
  *      A WhatsApp step goes from the number the conversation is on. The GP
  *      Link business number always sends automatically. The owner's own
- *      WhatsApp sends automatically once it is connected to the API (the step
- *      says so); otherwise (the step says why) it opens in WhatsApp with the
- *      words typed in, and the owner presses send.
+ *      WhatsApp sends automatically once it is connected to Meta's Cloud API
+ *      (the step says so); otherwise (the step says why) it opens in WhatsApp
+ *      with the words typed in, and the owner presses send. While it is not
+ *      connected, the step offers "Connect my WhatsApp", which opens
+ *      js/ceo-owner-whatsapp.js (any [data-ow-open] does).
  *
  * The panel lives in its own root on <body>, outside the board and the
  * Overview, so their 60 second redraws never close it or lose what was typed.
@@ -50,6 +52,9 @@
   }
   function post(path, body) { return ATS.api(path, { method: 'POST', body: body || {} }).then(function (d) { return d || { ok: false, message: 'Network error' }; }); }
   function btn(label, act, cls, attrs) { return '<button type="button" class="ta-btn ' + (cls || '') + '" data-ta-act="' + act + '"' + (attrs ? ' ' + attrs : '') + '>' + label + '</button>'; }
+  // "Connect my WhatsApp": opens the connect panel (js/ceo-owner-whatsapp.js,
+  // through its [data-ow-open] listener). Nothing when that file is not loaded.
+  function connectBtn() { return window.CeoOwnerWhatsapp ? ' <button type="button" class="ta-btn" data-ow-open>Connect my WhatsApp</button>' : ''; }
 
   /* ---------- what is shown ---------- */
   function fieldHtml(step, name) {
@@ -89,7 +94,7 @@
       fixedHtml(step) +
       '<div class="ta-fields">' + fields.map(function (n) { return fieldHtml(step, n); }).join('') + '</div>' +
       (step.preview ? '<div class="ta-lbl">How it will read</div><div class="ta-preview">' + esc(step.preview) + '</div>' : '') +
-      (step.note ? '<div class="ta-note">' + esc(step.note) + '</div>' : '') +
+      (step.note ? '<div class="ta-note">' + esc(step.note) + (step.connect ? connectBtn() : '') + '</div>' : '') +
       '</section>';
   }
   function contactHtml(c) {
@@ -116,6 +121,7 @@
       var rows = (r.results || []).map(function (x) {
         return '<li class="ta-res ' + (x.ok ? 'ta-ok' : x.skipped ? 'ta-skip' : 'ta-bad') + '"><span class="ta-mark" aria-hidden="true">' + (x.ok ? '✓' : x.skipped ? '·' : '✕') + '</span><div>' + esc(x.message || '') +
           (x.open_url ? ' <a class="ta-a" href="' + escAttr(x.open_url) + '" target="_blank" rel="noopener">' + (x.fallback ? 'Open WhatsApp' : 'Open WhatsApp again') + '</a>' : '') +
+          (x.connect ? connectBtn() : '') +
           (x.zoom_link ? '<div class="ta-link">' + esc(x.zoom_link) + '</div>' : '') + '</div></li>';
       }).join('');
       return '<div class="ta-summary ' + (r.ok ? 'ta-ok' : 'ta-bad') + '">' + esc(r.message || (r.ok ? 'Done.' : 'It did not work.')) + '</div>' +
@@ -132,6 +138,8 @@
       contactHtml(state.contact) +
       p.steps.map(function (s) { return stepHtml(s, p.steps.length); }).join('') +
       (dropped.length ? '<div class="ta-note ta-dropped">Left out: ' + dropped.map(function (d) { return esc(d.why); }).filter(function (w, i, a) { return a.indexOf(w) === i; }).join(' ') + '</div>' : '') +
+      // A step for his own WhatsApp was left out while it is not connected.
+      (p.own_connect && !p.steps.some(function (s) { return s.connect; }) && connectBtn() ? '<div class="ta-note">Your own WhatsApp is not connected to the API yet.' + connectBtn() + '</div>' : '') +
       (t.kind === 'person' && p.steps.length && !p.needs_from_owner ? '<label class="ta-field ta-after"><span class="ta-lbl">Afterwards the card&rsquo;s next step will say</span><input class="ta-input" data-ta-after maxlength="60" data-ta-orig="' + escAttr(p.next_step_after || '') + '" value="' + escAttr(p.next_step_after || '') + '" placeholder="Leave blank for none"></label>' : '') +
       (state.warnings.length ? '<div class="ta-note">Could not read everything: ' + esc(state.warnings.join('; ')) + '</div>' : '') +
       againHtml(p.needs_from_owner || '') +

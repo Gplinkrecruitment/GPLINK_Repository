@@ -380,11 +380,6 @@ const DOUBLETICK_API_KEY = String(process.env.DOUBLETICK_API_KEY || '').trim();
 // forms here means the variable can be set, unset, or set with /whatsapp and every call site still works.
 const DOUBLETICK_BASE_URL = (String(process.env.DOUBLETICK_BASE_URL || 'https://public.doubletick.io').trim() || 'https://public.doubletick.io').replace(/\/+$/, '').replace(/\/whatsapp$/i, '');
 const DOUBLETICK_WEBHOOK_SECRET = String(process.env.DOUBLETICK_WEBHOOK_SECRET || '').trim();
-// The owner's own WhatsApp number (digits only), set once he connects it to
-// DoubleTick through Meta "coexistence" (it becomes a second DoubleTick
-// channel). Unset: the CEO task assistant sends nothing from his number and
-// opens WhatsApp for him instead. Read once.
-const OWNER_WHATSAPP_NUMBER = String(process.env.OWNER_WHATSAPP_NUMBER || '').replace(/[^\d]/g, '');
 const DOUBLETICK_WEBHOOK_RATE_MAX = 60; // max 60 deliveries per minute per source IP
 const DOUBLETICK_WEBHOOK_RATE_WINDOW_MS = 60 * 1000;
 const DOUBLETICK_CONVERSATION_URL_PREFIX = 'https://app.doubletick.io/';
@@ -12495,7 +12490,9 @@ async function loadCeoPipelineBoard(nowMs, tz) {
     plRows(supabaseDbRequest('doubletick_messages', 'select=id,user_id,from_phone,contact_name,message_body,direction,created_at&direction=eq.inbound&created_at=gte.' + encodeURIComponent(plDtSince) + '&order=created_at.desc&limit=1000')),
     plRows(supabaseDbRequest('xero_invoices', 'select=invoice_id,invoice_number,type,status,contact_name,reference,line_text,invoice_date,due_date,total,amount_due,amount_paid,fully_paid_on,doctor_name,pipeline_person_id,user_id,owner_status,owner_note,owner_set_at,owner_set_by&type=eq.ACCREC&limit=5000')),
     plRows(supabaseDbRequest('email_contract_finds', 'select=gmail_message_id,thread_id,subject,doctor_name,practice_name,signed_date,ai_summary,status,pipeline_person_id&status=eq.proposed&limit=300')),
-    plRows(supabaseDbRequest('pipeline_sync_state', 'select=*')),
+    // Not the owner's WhatsApp connection rows (lib/owner-whatsapp-cloud.js):
+    // the board never needs them, so his token never passes through here.
+    plRows(supabaseDbRequest('pipeline_sync_state', 'select=*&source=not.in.(owner_whatsapp_cloud,owner_whatsapp_inbound)')),
     // The forecast's hand-added money (20261126140000); [] before the migration.
     plRows(supabaseDbRequest('income_expectations', 'select=*&archived_at=is.null&order=created_at.asc&limit=500'))
   ]);
@@ -12586,18 +12583,25 @@ async function buildTaskAssistantDeps(by, rowForKey) {
       return { ok: !!(r && r.ok), error: (r && (r.error || r.reason)) || '' };
     };
   }
-  // The owner's own WhatsApp, once connected to DoubleTick (OWNER_WHATSAPP_NUMBER).
-  // Same API and key, sent FROM his number. Until it is set the assistant opens
-  // WhatsApp for him to press send, as before.
-  var taOwn = DOUBLETICK_API_KEY && OWNER_WHATSAPP_NUMBER ? OWNER_WHATSAPP_NUMBER : '';
+  // The owner's own WhatsApp, once he has connected it to Meta's Cloud API from
+  // the dashboard (lib/owner-whatsapp-cloud.js; direct with Meta, never
+  // DoubleTick). Read from storage here, so a connection made a minute ago is
+  // used (and one removed a minute ago, on another instance, is not). Not
+  // connected, not set up, or unreadable: the assistant opens WhatsApp for him
+  // to press send, as before.
+  var taOwnConn = null;
+  if (OWNER_WA_ENABLED) {
+    try { taOwnConn = await ownerWhatsapp().loadConnection({ fresh: true }); } catch (e) { taOwnConn = null; console.warn('[assist] own WhatsApp connection not readable:', e && e.message); }
+  }
+  var taOwn = taOwnConn && taOwnConn.token && taOwnConn.number ? taOwnConn.number : '';
   if (taOwn) {
     taSend.ownWhatsappText = async function (m) {
-      var r = await sendWhatsappText(normalizePhone(m.phone), m.text, taOwn);
-      return { ok: !!(r && r.ok), id: (r && r.messageId) || null, error: (r && r.error) || '' };
+      var r = await ownerWhatsapp().sendText({ phone: normalizePhone(m.phone), text: m.text });
+      return { ok: !!(r && r.ok), id: (r && r.id) || null, error: (r && r.error) || '' };
     };
     taSend.ownWhatsappTemplate = async function (m) {
-      var r = await sendConsultWhatsAppTemplate(m.phone, { templateName: m.template, language: 'en', placeholders: m.placeholders, from: taOwn });
-      return { ok: !!(r && r.ok), error: (r && (r.error || r.reason)) || '' };
+      var r = await ownerWhatsapp().sendTemplate({ phone: normalizePhone(m.phone), template: m.template, placeholders: m.placeholders });
+      return { ok: !!(r && r.ok), id: (r && r.id) || null, error: (r && r.error) || '' };
     };
   }
   if (isGmailConfigured()) {
@@ -12623,7 +12627,9 @@ async function buildTaskAssistantDeps(by, rowForKey) {
     gmail: taGmail,
     extractEmailMeta: extractEmailMeta,
     doubletick: DOUBLETICK_API_KEY ? { fetch: fetch, baseUrl: DOUBLETICK_BASE_URL, apiKey: DOUBLETICK_API_KEY, wabaNumber: HAZEL_WHATSAPP_NUMBER } : null,
-    ownWhatsapp: taOwn ? { number: taOwn, doubletick: { fetch: fetch, baseUrl: DOUBLETICK_BASE_URL, apiKey: DOUBLETICK_API_KEY, wabaNumber: taOwn } } : null,
+    // lastInboundAt: when the doctor last wrote to HIS number (the Cloud API
+    // webhook's record), for his own 24-hour window.
+    ownWhatsapp: taOwn ? { number: taOwn, lastInboundAt: function (phone) { return ownerWhatsapp().lastInboundAt(phone); } } : null,
     send: taSend,
     targets: {
       // An urgent email on the Overview: the triage row, plus the stored copy
@@ -17545,6 +17551,13 @@ const SECURITY_HEADERS = {
   ].join('; '),
   'X-Permitted-Cross-Domain-Policies': 'none'
 };
+// The CEO dashboard only: "Connect my WhatsApp" (js/ceo-owner-whatsapp.js) runs
+// Meta's Embedded Signup. The Facebook JS SDK (connect.facebook.net, already in
+// script-src) opens a facebook.com popup and may use facebook.com frames and
+// calls for its cross-domain messaging. Every other page keeps the policy above.
+const CEO_DASHBOARD_CSP = SECURITY_HEADERS['Content-Security-Policy']
+  .replace(/(^|; )frame-src ([^;]*)/, '$1frame-src $2 https://www.facebook.com https://web.facebook.com https://business.facebook.com https://staticxx.facebook.com')
+  .replace(/(^|; )connect-src ([^;]*)/, '$1connect-src $2 https://graph.facebook.com https://web.facebook.com');
 
 const PUBLIC_CONFIG_CACHE_HEADERS = {
   'Cache-Control': 'public, max-age=3600, stale-while-revalidate=86400'
@@ -18357,36 +18370,6 @@ function sanitizeDoubleTickPayload(body) {
   return { messageBody, fromPhone, contactName, conversationUrl, messageId };
 }
 
-// The number that RECEIVED an inbound DoubleTick message, digits only, or ''
-// when the payload does not say. DoubleTick's MESSAGE_RECEIVED payload names it
-// in `to` ("WhatsApp Business number that received the message", no '+';
-// https://docs.doubletick.io/reference/messaging-webhooks-1). Its status events
-// name the account in `wabaNumber` instead (their `to` is the customer), so
-// `wabaNumber` wins when present.
-function doubleTickReceivingNumber(body) {
-  if (!body || typeof body !== 'object') return '';
-  const pick = (v) => ((typeof v === 'string' || typeof v === 'number') ? String(v).replace(/[^\d]/g, '').slice(0, 20) : '');
-  const n = pick(body.wabaNumber) || pick(body.to);
-  return n.length >= 8 ? n : '';
-}
-// Is this (digits) the GP Link business number? Compared on the last 9 digits,
-// so a stray trunk 0 or a missing country code never turns business traffic
-// into "another number".
-function isBusinessWhatsappNumber(digits) {
-  const biz = String(HAZEL_WHATSAPP_NUMBER || '').replace(/[^\d]/g, '');
-  const d = String(digits || '').replace(/[^\d]/g, '');
-  return !!d && !!biz && d.slice(-9) === biz.slice(-9);
-}
-// Is this (digits) the owner's OWN WhatsApp, as configured in OWNER_WHATSAPP_NUMBER?
-// A POSITIVE match on purpose: a payload whose `to` is read wrongly, or names some
-// number we do not expect, must never make a doctor's message to the business
-// number disappear. With the env var unset nothing is ever treated as his.
-function isOwnerWhatsappNumber(digits) {
-  const own = String(OWNER_WHATSAPP_NUMBER || '').replace(/[^\d]/g, '');
-  const d = String(digits || '').replace(/[^\d]/g, '');
-  return !!d && own.length >= 8 && d.slice(-9) === own.slice(-9) && !isBusinessWhatsappNumber(d);
-}
-
 /**
  * POST /api/webhooks/doubletick
  * Handles inbound DoubleTick WhatsApp message webhooks.
@@ -18441,28 +18424,6 @@ async function handleDoubleTickWebhook(req, res) {
     body = await readJsonBody(req);
   } catch {
     sendJson(res, 400, { ok: false, message: 'Invalid JSON' });
-    return;
-  }
-
-  // A message received by ANOTHER number is not business-number traffic. Once
-  // the owner connects his own WhatsApp to DoubleTick (Meta "coexistence"),
-  // messages from all his personal chats (friends and family too) can arrive
-  // here, and everything below treats a message as written to the business
-  // number: consult-reminder paging, the stranger classifier, RSO tasks, and the
-  // doubletick_messages copy that the CEO task assistant reads as "wrote to the
-  // business number in the last 24 hours". So such a message only stops an
-  // automated consult chase (a lead who replies anywhere has replied) and is
-  // otherwise left alone. Checked before the text is required: a photo from a
-  // friend must not be answered 400 and retried.
-  const dtReceiving = doubleTickReceivingNumber(body);
-  if (dtReceiving && isOwnerWhatsappNumber(dtReceiving)) {
-    const otherFrom = typeof body.from === 'string' ? body.from.replace(/[^\d+]/g, '').slice(0, 30) : '';
-    const otherLead = otherFrom.replace(/\D/g, '').length >= 8
-      ? await stopConsultChaseOnReply(otherFrom).catch((e) => { console.warn('[doubletick-webhook] consult reply-stop (other number) failed:', e && e.message); return null; })
-      : null;
-    console.log('[doubletick-webhook] message to his own WhatsApp', maskPhone(dtReceiving), 'from', otherFrom ? maskPhone(otherFrom) : 'unknown',
-      '- his own WhatsApp, left alone' + (otherLead ? ' (consult lead ' + otherLead.id + ')' : ''));
-    sendJson(res, 200, { ok: true, action: 'other_number' });
     return;
   }
 
@@ -18856,6 +18817,93 @@ async function handleDoubleTickWebhook(req, res) {
 // keep every subscribed field on one API version; keeping the lead lookup on
 // the same one avoids a payload shape drifting out from under us mid-campaign.
 const FB_GRAPH_VERSION = process.env.FB_GRAPH_VERSION || 'v26.0';
+
+// ── The owner's OWN WhatsApp on Meta's WhatsApp Cloud API (direct with Meta) ──
+// His personal number (WhatsApp Business app, Meta "coexistence"), connected
+// once from the CEO dashboard (js/ceo-owner-whatsapp.js). All the logic is in
+// lib/owner-whatsapp-cloud.js; DoubleTick stays only for the business number.
+// Inert until META_WA_APP_ID, META_WA_CONFIG_ID and META_WA_APP_SECRET are set.
+// Read once.
+//   META_WA_APP_ID        the Meta app the Embedded Signup popup runs under
+//   META_WA_CONFIG_ID     its Facebook Login for Business configuration id
+//   META_WA_APP_SECRET    that app's App Secret: the code exchange's
+//                         client_secret and the key of the webhook's
+//                         X-Hub-Signature-256. There is deliberately NO fallback
+//                         to FB_LEAD_WEBHOOK_SECRET: that is not an app secret
+//                         but a shared secret we chose, checked against the
+//                         ?secret= query parameter of the leadgen webhook
+//                         (handleFacebookLeadWebhook below), so it could neither
+//                         sign in with Meta nor check Meta's signature.
+//   META_WA_VERIFY_TOKEN  any string; typed into Meta's webhook settings for
+//                         the one-off GET handshake of /api/webhooks/whatsapp-cloud
+// The Graph version is FB_GRAPH_VERSION, the same as the lead webhook's.
+const META_WA_APP_ID = String(process.env.META_WA_APP_ID || '').trim();
+const META_WA_CONFIG_ID = String(process.env.META_WA_CONFIG_ID || '').trim();
+const META_WA_APP_SECRET = String(process.env.META_WA_APP_SECRET || '').trim();
+const META_WA_VERIFY_TOKEN = String(process.env.META_WA_VERIFY_TOKEN || '').trim();
+const OWNER_WA_ENABLED = !!(META_WA_APP_ID && META_WA_CONFIG_ID && META_WA_APP_SECRET);
+const OWNER_WA_WEBHOOK_MAX_BYTES = 3 * 1024 * 1024;
+let ownerWhatsappInstance = null;
+function ownerWhatsapp() {
+  if (!ownerWhatsappInstance) {
+    const owLib = require('./lib/owner-whatsapp-cloud.js');
+    ownerWhatsappInstance = owLib.create(
+      owLib.makeConfig({ appId: META_WA_APP_ID, configId: META_WA_CONFIG_ID, appSecret: META_WA_APP_SECRET, verifyToken: META_WA_VERIFY_TOKEN }, FB_GRAPH_VERSION, HAZEL_WHATSAPP_NUMBER),
+      {
+        sb: supabaseDbRequest,
+        fetch: function (url, init) { return fetch(url, init); },
+        // Messages go through the same test-recipient allowlist as every other WhatsApp send.
+        sendFetch: function (url, init) { return guardedNotifyFetch('whatsapp', url, init); },
+        stopConsultChaseOnReply: function (phone) { return stopConsultChaseOnReply(phone); },
+        log: function (m) { console.log(m); }
+      }
+    );
+  }
+  return ownerWhatsappInstance;
+}
+
+/**
+ * GET/POST /api/webhooks/whatsapp-cloud — Meta's WhatsApp Cloud API webhook for
+ * the owner's own number.
+ * GET: Meta's handshake (hub.mode=subscribe + META_WA_VERIFY_TOKEN -> hub.challenge).
+ * POST: X-Hub-Signature-256 over the RAW body with the app secret, else 401
+ * (503 when not set up). A signed delivery is always answered 200 (Meta
+ * retries anything else), after at most ~8 s of work. What it records and what
+ * it never keeps: lib/owner-whatsapp-cloud.js handleWebhook.
+ */
+async function handleWhatsappCloudWebhook(req, res) {
+  if (req.method === 'GET') {
+    const hs = ownerWhatsapp().handshake(new URL(req.url, 'http://localhost').searchParams);
+    res.writeHead(hs.status, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(hs.body);
+    return;
+  }
+  if (req.method !== 'POST') { sendJson(res, 405, { ok: false, message: 'Method not allowed' }); return; }
+  if (!OWNER_WA_ENABLED) { sendJson(res, 503, { ok: false, message: 'Webhook not configured' }); return; }
+  let raw;
+  try { raw = await readRawBody(req, OWNER_WA_WEBHOOK_MAX_BYTES); }
+  catch (e) { sendJson(res, 413, { ok: false, message: 'Payload too large' }); return; }
+  if (!ownerWhatsapp().verifySignature(raw, req.headers['x-hub-signature-256'])) {
+    console.warn('[owner-whatsapp] webhook signature mismatch from IP:', getClientIp(req));
+    sendJson(res, 401, { ok: false, message: 'Unauthorized' });
+    return;
+  }
+  let payload;
+  try { payload = JSON.parse(raw.toString('utf8')); }
+  catch (e) { sendJson(res, 400, { ok: false, message: 'Invalid JSON' }); return; }
+  let timer = null;
+  try {
+    await Promise.race([
+      ownerWhatsapp().handleWebhook(payload),
+      new Promise(function (resolve) { timer = setTimeout(resolve, 8000); if (timer.unref) timer.unref(); })
+    ]);
+  } catch (e) {
+    console.error('[owner-whatsapp] webhook failed:', e && e.message);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  sendJson(res, 200, { ok: true });
+}
 
 // Returns { fieldData, reason }. `fieldData` is the answers or null; `reason`
 // is a short human string describing why they could not be read, which the
@@ -20817,6 +20865,7 @@ function serveStatic(req, res, pathname) {
       'Last-Modified': lastModified,
       ...SECURITY_HEADERS
     };
+    if (pathname === '/pages/ceo-dashboard.html') headers['Content-Security-Policy'] = CEO_DASHBOARD_CSP;
     if (NODE_ENV === 'production') headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains; preload';
     if (isVideo) headers['Accept-Ranges'] = 'bytes';
     if (!pathname.startsWith('/media/') && isCompressibleType(ext)) headers['Vary'] = 'Accept-Encoding';
@@ -25614,8 +25663,9 @@ async function sendConsultWhatsAppTemplate(toPhone, message) {
   if (!DOUBLETICK_API_KEY) return { ok: false, skipped: true, reason: 'no_api_key' };
   const phone = normalizePhone(toPhone);
   if (!phone || !message || !message.templateName) return { ok: false, skipped: true, reason: 'bad_input' };
-  // message.from (optional): another number on the same DoubleTick account (the
-  // owner's own WhatsApp, for the CEO task assistant); the business number otherwise.
+  // message.from (optional): another number on the same DoubleTick account; the
+  // business number otherwise. No caller passes one today (the owner's own
+  // WhatsApp goes through Meta's Cloud API: lib/owner-whatsapp-cloud.js).
   const fromNumber = String(message.from || HAZEL_WHATSAPP_NUMBER || '').replace(/[^\d]/g, '');
   // Optional dynamic-button parameters (e.g. the practice-submission
   // template's decision-link token) and optional media header (the _cv
@@ -46761,8 +46811,9 @@ var MATCH_ACCEPTED_WA_TEMPLATE = { templateName: 'gp_link_app_match_accepted', l
 // customer window the API answers 422 "Chat window is closed" — only an
 // approved template can open a conversation, so callers must treat a text
 // send as best-effort. Auth is the raw key, never "Bearer".
-// fromNumber (optional): another number on the same DoubleTick account (the
-// owner's own WhatsApp); every other caller sends from the business number.
+// fromNumber (optional): another number on the same DoubleTick account; every
+// caller today sends from the business number (the owner's own WhatsApp goes
+// through Meta's Cloud API: lib/owner-whatsapp-cloud.js).
 function doubleTickTextRequest(toPhone, text, signal, fromNumber) {
   return {
     method: 'POST',
@@ -51403,6 +51454,12 @@ async function handleApi(req, res, pathname) {
   // (handles both GET verification handshake and POST lead delivery)
   if (pathname === '/api/webhooks/facebook-lead') {
     return handleFacebookLeadWebhook(req, res);
+  }
+
+  // WhatsApp Cloud API webhook for the owner's own number — external origin,
+  // before same-origin enforcement (GET handshake + signed POST deliveries)
+  if (pathname === '/api/webhooks/whatsapp-cloud') {
+    return handleWhatsappCloudWebhook(req, res);
   }
 
   // Gmail Pub/Sub webhook — external origin, must be before same-origin enforcement
@@ -87379,6 +87436,34 @@ Return ONLY valid JSON with no markdown formatting:
     });
     ovPayload.generated_in_ms = Date.now() - ovT0;
     sendJson(res, 200, ovPayload);
+    return;
+  }
+
+  // ── The owner's own WhatsApp on Meta's Cloud API (lib/owner-whatsapp-cloud.js) ──
+  // GET  /api/ceo/owner-whatsapp             { enabled, appId, configId, graphVersion, connected }
+  // POST /api/ceo/owner-whatsapp/connect     { code, waba_id, phone_number_id? } (from Embedded Signup)
+  // POST /api/ceo/owner-whatsapp/disconnect
+  // Super-admin only, like every CEO route. The stored token is never returned.
+  if ((pathname === '/api/ceo/owner-whatsapp' && req.method === 'GET') ||
+      (req.method === 'POST' && (pathname === '/api/ceo/owner-whatsapp/connect' || pathname === '/api/ceo/owner-whatsapp/disconnect'))) {
+    var owCtx = requireCeoSession(req, res);
+    if (!owCtx) return;
+    if (!isSupabaseDbConfigured()) { sendJson(res, 503, { ok: false, message: 'Requires Supabase.' }); return; }
+    if (pathname === '/api/ceo/owner-whatsapp') { sendJson(res, 200, await ownerWhatsapp().status()); return; }
+    var owConnect = pathname === '/api/ceo/owner-whatsapp/connect';
+    var owBody = {};
+    if (owConnect) {
+      try { var owRaw = await readJsonBody(req); owBody = (owRaw && typeof owRaw === 'object' && !Array.isArray(owRaw)) ? owRaw : {}; }
+      catch (e) { sendJson(res, e && /too large/i.test(e.message) ? 413 : 400, { ok: false, message: 'Invalid JSON body' }); return; }
+    }
+    var owOut;
+    try {
+      owOut = owConnect ? await ownerWhatsapp().connect(owBody, String(owCtx.email || 'ceo')) : await ownerWhatsapp().disconnect();
+    } catch (e) {
+      console.error('[owner-whatsapp] ' + (owConnect ? 'connect' : 'disconnect') + ' failed:', e && e.message);
+      owOut = { status: 500, json: { ok: false, message: 'Something went wrong. Nothing more was done.' } };
+    }
+    sendJson(res, owOut.status, owOut.json);
     return;
   }
 

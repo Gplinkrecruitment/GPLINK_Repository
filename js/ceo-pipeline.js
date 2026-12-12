@@ -219,8 +219,14 @@
   // could not load, so they are drawn in both states.
   function toolButtons() {
     return btn('Add a candidate', 'add-open', 'pl-sm') +
-      btn('Upload a WhatsApp export', 'import-pick', 'pl-sm pl-ghost') +
+      btn('Upload a WhatsApp export', 'import-pick', 'pl-sm pl-ghost') + ownWaBtn() +
       '<input type="file" accept=".json,application/json" class="pl-file" id="pl-file" hidden>';
+  }
+  // "My WhatsApp": connect his own WhatsApp to Meta's Cloud API so the
+  // assistant can send from his number (js/ceo-owner-whatsapp.js opens on any
+  // [data-ow-open]). Nothing when that file is not loaded.
+  function ownWaBtn() {
+    return window.CeoOwnerWhatsapp ? '<button type="button" class="pl-btn pl-sm pl-ghost" data-ow-open title="Connect your own WhatsApp so the assistant can send from your number">My WhatsApp</button>' : '';
   }
   function foldHtml(key, title, count, hint, body) {
     return '<details class="pl-fold" id="pl-fold-' + key + '" data-pl-fold="' + key + '"' + (foldOpen(key) ? ' open' : '') + '>' +
@@ -314,7 +320,7 @@
     return '<div class="pl-tools">' +
       btn('Add a candidate', 'add-open', 'pl-sm') +
       btn(state.refreshing ? 'Checking…' : 'Check messages now', 'live-refresh', 'pl-sm', state.refreshing ? 'disabled' : 'title="Reads email, WhatsApp and Zoom again and updates every doctor. It also runs by itself every 12 hours."') +
-      btn('Upload a WhatsApp export', 'import-pick', 'pl-sm pl-ghost') +
+      btn('Upload a WhatsApp export', 'import-pick', 'pl-sm pl-ghost') + ownWaBtn() +
       '<input type="file" accept=".json,application/json" class="pl-file" id="pl-file" hidden>' +
       '<span class="pl-refreshing" id="pl-refreshing"></span>' +
       '<div class="pl-seg" role="group" aria-label="Show doctors as a list or a board">' + seg('list', 'List') + seg('board', 'Board') + '</div></div>' +
