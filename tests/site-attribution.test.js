@@ -18,11 +18,15 @@ import crypto from 'crypto';
 const ROOT = path.resolve(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 const SITE_PAGES = fs.readdirSync(path.join(ROOT, 'pages')).filter((f) => /^site-.*\.html$/.test(f));
-const SCRIPT_TAG = '<script src="/js/site-attribution.js?v=20261212a"></script>';
+const SCRIPT_TAG = '<script src="/js/site-attribution.js?v=20261214a"></script>';
 const SRC = read('js/site-attribution.js');
 
 // There is no jsdom in this repo, so the script runs in a bare vm context with
-// just the three browser objects it touches.
+// just the three browser objects it touches. These tests cover a visitor who
+// may be tracked (outside the consent countries, or one who accepted), which is
+// what the consent stand-in below says; the must-ask paths, run against the real
+// js/site-consent.js, are in tests/site-consent.test.js.
+const CONSENT_ALLOWED = { held: () => false, choice: () => '', onChange() {} };
 function runCapture({ href, referrer = '', store = {}, blocked = false }) {
   const u = new URL(href);
   const localStorage = blocked
@@ -36,7 +40,7 @@ function runCapture({ href, referrer = '', store = {}, blocked = false }) {
       setItem: (k, v) => { store[k] = String(v); },
       removeItem: (k) => { delete store[k]; },
     };
-  const window = { location: { pathname: u.pathname, search: u.search, hostname: u.hostname, href }, localStorage };
+  const window = { location: { pathname: u.pathname, search: u.search, hostname: u.hostname, href }, localStorage, GPLinkConsent: CONSENT_ALLOWED };
   const ctx = { window, document: { referrer }, URL, URLSearchParams, Date, JSON, Object, String };
   vm.runInNewContext(SRC, ctx);
   return { store, api: window.GPLinkAttribution };

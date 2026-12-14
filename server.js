@@ -94661,6 +94661,32 @@ const SITE_PUBLIC_ROUTES = {
   '/exclusive-placements': 'pages/site-exclusive.html',
   '/start': 'pages/site-start.html',
 };
+
+// ── Cookie consent: which country is this visitor in? ───────────────────
+// Visitors in the UK, EEA and Switzerland must be asked before any advertising
+// cookie is set (js/site-consent.js shows the banner). The marketing pages are
+// the same file for everyone, so the country is NOT written into the HTML:
+// it rides on a small readable cookie set on each marketing page response,
+// taken from Vercel's x-vercel-ip-country header. "ZZ" means unknown, which
+// the browser treats as "must ask". Not HttpOnly on purpose: the page script
+// has to read it before the Google tag and the Meta pixel start.
+const SITE_REGION_COOKIE_NAME = 'gpl_region';
+const SITE_REGION_COOKIE_MAX_AGE_S = 24 * 60 * 60;
+function getVisitorCountryCode(req) {
+  const raw = String((req && req.headers && req.headers['x-vercel-ip-country']) || '').trim().toUpperCase();
+  return /^[A-Z]{2}$/.test(raw) ? raw : 'ZZ';
+}
+// Appends rather than assigns, so a session cookie already on the response survives.
+function setSiteRegionCookie(req, res) {
+  const parts = [
+    SITE_REGION_COOKIE_NAME + '=' + getVisitorCountryCode(req),
+    'Path=/', 'Max-Age=' + SITE_REGION_COOKIE_MAX_AGE_S, 'SameSite=Lax'
+  ];
+  if (NODE_ENV === 'production') parts.push('Secure');
+  const prev = res.getHeader('Set-Cookie');
+  res.setHeader('Set-Cookie', prev ? [].concat(prev, parts.join('; ')) : parts.join('; '));
+}
+
 const PUBLIC_BASE_URL = String(process.env.PUBLIC_BASE_URL || 'https://www.mygplink.com.au').trim().replace(/\/$/, '');
 
 // ── Which host is the REAL marketing site? ─────────────────────────────
@@ -94805,6 +94831,7 @@ async function handleRequestInner(req, res) {
     // Phase 6 E2: /jobs/view?id=… gets a server-rendered SEO head (JobPosting
     // JSON-LD + canonical/OG for the specific job) so crawlers see indexable
     // markup in the initial HTML. Falls back to the plain static file.
+    setSiteRegionCookie(req, res);
     if (pathname === '/jobs/view') {
       const servedWithSeo = await serveJobDetailPageWithSeo(req, res, url);
       if (servedWithSeo) return;
@@ -94849,6 +94876,7 @@ async function handleRequestInner(req, res) {
       res.end();
       return;
     }
+    setSiteRegionCookie(req, res);
     serveStatic(req, res, '/' + SITE_PUBLIC_ROUTES['/']);
     return;
   }

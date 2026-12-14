@@ -88,7 +88,10 @@
   // 20261212b: js/site-attribution.js added to every site-*.html (remembers the
   // ad click so the /start enquiry carries it). Marketing pages are served
   // stale-while-revalidate to app users, so the bump lands it on the next visit.
-  var VERSION = "20261212b";
+  // 20261214a: cookie consent banner (js/site-consent.js) added to every
+  // site-*.html head, with the Google and Meta consent defaults. Marketing
+  // pages are served stale-while-revalidate to app users, so the bump lands it.
+  var VERSION = "20261214a";
   var STATIC_CACHE = "gp-link-static-" + VERSION;
   var PAGE_CACHE = "gp-link-pages-" + VERSION;
   var RUNTIME_CACHE = "gp-link-runtime-" + VERSION;

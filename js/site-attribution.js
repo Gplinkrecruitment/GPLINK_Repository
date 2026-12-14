@@ -16,6 +16,12 @@
      - only the referrer HOST is kept, and only when it is another site.
      - nothing is sent anywhere. /start reads the record back through
        window.GPLinkAttribution.get() and posts it with the enquiry form.
+     - consent (js/site-consent.js, loaded in the page head): a visitor who must
+       be asked and has not accepted gets NOTHING read from or written to the
+       device. This page's ad click is held in memory only, so /start can still
+       send it with a form the visitor submits, and it is saved the moment they
+       accept. A decline also wipes anything saved earlier. Visitors outside
+       the consent countries, and visitors who accepted, behave as before.
    Every storage call is wrapped: private mode or blocked storage must never
    break the page.
    ========================================================================== */
@@ -91,18 +97,44 @@
     return found;
   }
 
+  // This page view, held in memory. Written to the device only when allowed.
+  var memFirst = null;
+  var memAd = null;
+
+  // May this visitor's device be read from and written to? No consent script
+  // (it failed to load) counts as "not yet", the same as an unanswered banner.
+  function consent() {
+    try { return window.GPLinkConsent || null; } catch (err) { return null; }
+  }
+  function mayStore() {
+    var c = consent();
+    try { return !!c && !c.held(); } catch (err) { return false; }
+  }
+  function declined() {
+    var c = consent();
+    try { return !!c && c.choice() === "declined"; } catch (err) { return false; }
+  }
+
+  function persist() {
+    if (memFirst && !readJson(FIRST_KEY)) writeJson(FIRST_KEY, memFirst);
+    if (memAd) writeJson(AD_KEY, memAd);
+  }
+
+  function forget() {
+    removeKey(AD_KEY);
+    removeKey(FIRST_KEY);
+  }
+
   function capture() {
     var now = new Date();
     var path = landingPath();
     var ref = referrerHost();
 
-    if (!readJson(FIRST_KEY)) {
-      writeJson(FIRST_KEY, { landing_page: path, referrer: ref, seen_at: now.toISOString() });
-    }
+    memFirst = { landing_page: path, referrer: ref, seen_at: now.toISOString() };
 
     var ad = readAdParams();
     if (ad.any) {
-      writeJson(AD_KEY, {
+      memAd = {
         gclid: ad.ids.gclid || "",
         gbraid: ad.ids.gbraid || "",
         wbraid: ad.ids.wbraid || "",
@@ -111,8 +143,11 @@
         referrer: ref,
         click_at: now.toISOString(),
         expires_at: new Date(now.getTime() + MAX_AGE_MS).toISOString()
-      });
+      };
     }
+
+    if (mayStore()) persist();
+    else if (declined()) forget();
   }
 
   // The stored ad touch, or null when there is none or it has expired.
@@ -130,8 +165,11 @@
   function get() {
     var out = { utm: {}, attribution: {} };
     try {
-      var touch = liveAdTouch();
-      var first = readJson(FIRST_KEY);
+      // Without consent nothing is read back from the device: only what this
+      // page's own address carried is sent.
+      var store = mayStore();
+      var touch = store ? liveAdTouch() : memAd;
+      var first = store ? readJson(FIRST_KEY) : memFirst;
       var a = out.attribution;
       if (touch) {
         if (touch.utm && typeof touch.utm === "object") {
@@ -156,6 +194,17 @@
   }
 
   try { capture(); } catch (err) { /* never break the page */ }
+
+  // The visitor answers the banner on this page: save on Accept, wipe on Decline.
+  try {
+    var c = consent();
+    if (c && typeof c.onChange === "function") {
+      c.onChange(function (choice) {
+        if (choice === "accepted") persist();
+        else if (choice === "declined") forget();
+      });
+    }
+  } catch (err) { /* never break the page */ }
 
   window.GPLinkAttribution = { get: get };
 })();

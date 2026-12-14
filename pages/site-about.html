@@ -77,7 +77,12 @@
 <!-- Meta pixel (marketing site only): PageView here; Lead/Schedule fire on /start.
      Guarded to the real public hosts so local, dev and preview traffic never pollutes
      the dataset. The consult magic-link token is scrubbed from the address BEFORE the
-     pixel bootstraps, so the token can never reach Meta inside the page URL. -->
+     pixel bootstraps, so the token can never reach Meta inside the page URL.
+     Cookie consent: js/site-consent.js runs first and says whether this visitor has
+     to be asked (UK, EEA, Switzerland, or country unknown). Until they accept, Meta
+     is told consent is revoked and Google gets Consent Mode v2 "denied" defaults.
+     If that file fails to load, the visitor is treated as not having accepted. -->
+<script src="/js/site-consent.js?v=20261214a"></script>
 <script>
 try {
   if (/[?&]lead=/.test(location.search)) {
@@ -88,17 +93,26 @@ try {
   }
 } catch (e) {}
 if (/^(www\.|app\.)?mygplink\.com\.au$/.test(location.hostname)) {
+var _gc = window.GPLinkConsent, _held = !_gc || _gc.held(), _ask = !_gc || _gc.required || _held;
+var _cs = function(v){return {ad_storage:v, ad_user_data:v, ad_personalization:v, analytics_storage:v};};
 !function(f,b,e,v,n,t,s){if(f.fbq)return;n=f.fbq=function(){n.callMethod?
 n.callMethod.apply(n,arguments):n.queue.push(arguments)};if(!f._fbq)f._fbq=n;
 n.push=n;n.loaded=!0;n.version='2.0';n.queue=[];t=b.createElement(e);t.async=!0;
 t.src=v;s=b.getElementsByTagName(e)[0];s.parentNode.insertBefore(t,s)}(window,
 document,'script','https://connect.facebook.net/en_US/fbevents.js');
+if (_held) fbq('consent', 'revoke');
 fbq('init', '2269935553370606');
 fbq('track', 'PageView');
 // Google tag (Google Ads account 534-261-0544). Stays inside the hostname guard and
 // below the ?lead= scrub above, so the magic-link token is never sent to Google.
 window.dataLayer = window.dataLayer || [];
 window.gtag = function(){dataLayer.push(arguments);};
+// Consent Mode v2: the default goes in before the tag loads. Accept (now or on an
+// earlier visit) sends the update; js/site-consent.js sends it on a later click.
+var _cd = _cs(_ask ? 'denied' : 'granted');
+if (_ask) _cd.wait_for_update = 500;
+gtag('consent', 'default', _cd);
+if (_ask && !_held) gtag('consent', 'update', _cs('granted'));
 gtag('js', new Date());
 (function(){var g=document.createElement('script');g.async=true;
 g.src='https://www.googletagmanager.com/gtm.js?id=GTM-WNH5QC74';
@@ -225,9 +239,9 @@ document.head.appendChild(g);})();
     <div class="foot-col"><b>Company</b><a href="/about">About</a><a href="/pages/blog">Blog</a><a href="/pages/privacy">Privacy</a><a href="/pages/terms">Terms</a></div>
     <div class="foot-col"><b>Contact</b><a href="mailto:hello@mygplink.com.au">hello@mygplink.com.au</a><a href="/start#book">Book a call</a><a href="https://www.facebook.com/profile.php?id=61580011460491" target="_blank" rel="noopener">Facebook</a></div>
   </div>
-  <div class="foot-base container"><span>© GP Link</span><span><a href="/pages/privacy">Privacy</a> · <a href="/pages/terms">Terms</a></span></div>
+  <div class="foot-base container"><span>© GP Link</span><span><a href="/pages/privacy">Privacy</a> · <a href="/pages/terms">Terms</a> · <a href="/pages/privacy#cookies" data-cookie-settings data-no-veil>Cookie settings</a></span></div>
 </footer>
-<script src="/js/site-attribution.js?v=20261212a"></script>
+<script src="/js/site-attribution.js?v=20261214a"></script>
 <script src="/js/site.js?v=20260729b"></script>
 <script>
 (function () {
