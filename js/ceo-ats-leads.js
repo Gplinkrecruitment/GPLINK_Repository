@@ -681,6 +681,9 @@
           (l.call_completed_at ? kv('Completed', localTime(l.call_completed_at)) : '') +
           '</div>';
       }
+      // "Match to practices" + this lead's off-app matches (js/ceo-ats-offapp.js,
+      // which handles its own clicks through one document-level listener).
+      if (window.ATSOffapp) h += window.ATSOffapp.leadSectionHtml(l);
       if (l.call_question) h += '<div class="lead-sec"><label>They asked</label><div class="lead-q lead-q-drawer">“' + ATS.esc(l.call_question) + '”</div></div>';
     }
     // Calls.
@@ -701,6 +704,7 @@
   }
 
   function wireDrawer() {
+    if (window.ATSOffapp) window.ATSOffapp.mountLeadSections();
     var scrim = document.getElementById('lead-scrim');
     if (scrim) scrim.addEventListener('click', closeDrawer);
     var close = document.getElementById('lead-drawer-close');

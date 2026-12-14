@@ -1,0 +1,976 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<!-- The link to this page carries a private token. No referrer is ever sent to
+     another site (fonts, map tiles), on top of the token being removed from the
+     address bar by the script directly below. -->
+<meta name="referrer" content="no-referrer">
+<title>Your practice match | GP Link</title>
+<script>
+/* PRIVATE LINK: ?t= is a bearer credential. Read it, keep it in memory and in
+   sessionStorage (so a refresh still works in this tab), then remove it from the
+   address bar BEFORE anything else on the page loads. This page must never load
+   the Meta pixel, the Google tag, the cookie banner or any other third-party
+   analytics: none of them may ever see this URL. */
+(function () {
+  var KEY = 'gp_practice_match_t';
+  var token = '';
+  try {
+    var u = new URL(window.location.href);
+    token = String(u.searchParams.get('t') || '').trim();
+    if (token) {
+      try { window.sessionStorage.setItem(KEY, token); } catch (e1) {}
+      u.searchParams.delete('t');
+      window.history.replaceState(null, '', u.pathname + u.search + u.hash);
+    }
+  } catch (e) {}
+  if (!token) {
+    try { token = String(window.sessionStorage.getItem(KEY) || '').trim(); } catch (e2) {}
+  }
+  window.__gpPracticeMatchToken = token;
+})();
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700;800&display=swap">
+<link rel="stylesheet" href="/css/gp-tokens.css?v=20260707a">
+<style>
+  /* Same palette as the public job page (css/site.css), restated here because
+     this page deliberately does not load the marketing stylesheet. No new
+     colours: every value below already exists in site.css or gp-tokens.css. */
+  :root{
+    --ink:#2b5672; --ink-2:#14324c; --teal:#116dff; --teal-soft:#e8f2ff;
+    --bg:#f7fafd; --card:#ffffff; --line:#dce6ee; --mut:#456a85; --mut-2:#64829b; --r:18px;
+    --pm-bar-h:84px;
+  }
+  *{box-sizing:border-box;}
+  /* The hidden attribute must always win over per-element display rules. */
+  [hidden]{display:none!important;}
+  html,body{margin:0;padding:0;}
+  body{
+    background:var(--bg);color:var(--ink);
+    font-family:"Figtree",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+    font-size:15.5px;line-height:1.55;-webkit-font-smoothing:antialiased;
+    -webkit-text-size-adjust:100%;overflow-wrap:break-word;
+  }
+  h1,h2,h3,p{margin:0;}
+  button{font-family:inherit;}
+  :focus-visible{outline:3px solid var(--teal);outline-offset:2px;border-radius:6px;}
+  .pm-hero :focus-visible{outline-color:#fff;}
+
+  .pm-wrap{max-width:760px;margin:0 auto;padding:0 16px;}
+
+  /* ---------- header: logo only ---------- */
+  .pm-header{background:var(--card);border-bottom:1px solid var(--line);}
+  .pm-header .pm-wrap{display:flex;align-items:center;justify-content:space-between;min-height:60px;}
+  .pm-header img{height:34px;width:auto;display:block;}
+  .pm-header .pm-private{font-size:12px;font-weight:650;color:var(--mut-2);display:inline-flex;align-items:center;gap:6px;}
+
+  main{padding:18px 0 40px;}
+  body.pm-has-bar main{padding-bottom:calc(var(--pm-bar-h) + 40px + env(safe-area-inset-bottom, 0px));}
+
+  /* ---------- loading ---------- */
+  .pm-loading{display:grid;gap:14px;padding-top:8px;}
+  .pm-loading .sk{border-radius:10px;height:18px;
+    background:linear-gradient(100deg,#eef4fa 20%,#f7fafd 40%,#eef4fa 60%);background-size:200% 100%;
+    animation:pm-shimmer 1.5s ease-in-out infinite;}
+  .pm-loading .sk.block{height:150px;border-radius:var(--r);}
+  .pm-loading .sk.title{height:32px;width:70%;}
+  .pm-loading .sk.meta{width:45%;}
+  @keyframes pm-shimmer{0%{background-position:200% 0;}100%{background-position:-200% 0;}}
+  .pm-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;}
+
+  /* ---------- intro ---------- */
+  .pm-hero{background:var(--gp-grad-hero);color:#fff;border-radius:var(--r);
+    padding:24px 20px 22px;margin-bottom:18px;box-shadow:0 20px 44px -30px rgba(13,58,79,.5);}
+  .pm-hero .pm-eyebrow{font-size:11.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;
+    color:rgba(255,255,255,.78);margin-bottom:8px;}
+  .pm-hero h1{font-size:clamp(23px,5.6vw,31px);line-height:1.18;letter-spacing:-.015em;font-weight:750;}
+  .pm-note{margin:16px 0 0;padding:14px 16px;border-left:3px solid var(--teal);
+    background:rgba(255,255,255,.09);border-radius:0 12px 12px 0;}
+  .pm-note p{font-size:15px;line-height:1.55;color:#fff;white-space:pre-line;}
+  .pm-note cite{display:block;margin-top:8px;font-style:normal;font-size:12.5px;font-weight:650;color:rgba(255,255,255,.78);}
+  .pm-held{display:inline-flex;align-items:center;gap:8px;margin-top:16px;padding:8px 13px;border-radius:999px;
+    background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.28);font-size:13.5px;font-weight:650;color:#fff;}
+
+  /* ---------- job content (copied from pages/site-job.html) ---------- */
+  .job-hero-img{width:100%;height:220px;object-fit:cover;border-radius:var(--r);margin-bottom:20px;display:block;
+    box-shadow:0 18px 40px -28px rgba(13,58,79,.35);}
+  @media(min-width:700px){.job-hero-img{height:280px;}}
+  .job-content h2.job-title{font-size:clamp(24px,3.4vw,34px);line-height:1.12;letter-spacing:-.02em;font-weight:730;
+    color:var(--ink-2);margin:0 0 10px;}
+  .job-meta-line{font-size:15px;color:var(--mut);margin:0 0 14px;}
+  .job-meta-line .practice{font-weight:650;color:var(--ink-2);}
+  .job-meta-line .sep{opacity:.6;margin:0 .5em;}
+
+  .pm-hidden-name{display:flex;gap:10px;align-items:flex-start;background:var(--teal-soft);border:1px solid var(--line);
+    border-radius:12px;padding:11px 14px;margin:0 0 18px;font-size:13.5px;line-height:1.5;color:var(--ink-2);}
+  .pm-hidden-name svg{flex:none;margin-top:2px;color:var(--teal);}
+
+  .job-chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:20px;}
+  .job-chips .chip{background:#f0f5fa;border:1px solid var(--line);color:var(--mut);font-size:12.5px;font-weight:650;
+    padding:5px 12px;border-radius:999px;}
+  .job-chips .chip.dpa{background:#e8f7ee;border-color:#c5ecd4;color:#0e7a45;}
+  .job-chips .chip.state{background:var(--teal-soft);border-color:transparent;color:var(--teal);font-weight:700;}
+
+  .job-earnings{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;background:linear-gradient(120deg,var(--teal-soft),#eaf9fb);
+    border:1px solid #cfe6f5;border-radius:14px;padding:14px 18px;margin-bottom:22px;}
+  .job-earnings .je-label{font-size:11.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--mut-2);}
+  .job-earnings .je-value{font-size:19px;font-weight:760;color:var(--teal);letter-spacing:-.01em;}
+
+  .job-summary{font-size:15.5px;line-height:1.7;color:var(--ink);margin-bottom:26px;}
+  .job-summary p{margin:0 0 1em;}
+  .job-summary p:last-child{margin-bottom:0;}
+
+  .job-profile{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:20px 18px;margin-bottom:22px;}
+  .job-profile h2{font-size:17px;font-weight:730;color:var(--ink-2);margin:0 0 14px;}
+  .job-profile-rows{display:block;margin-bottom:16px;background:#fff;border:1px solid var(--line);border-radius:12px;overflow:hidden;}
+  .job-profile-rows:empty{display:none;}
+  .job-profile-row{display:flex;align-items:flex-start;gap:12px;padding:12px 14px;border-bottom:1px solid var(--line);}
+  .job-profile-row:last-child{border-bottom:0;}
+  .job-profile-row .rico{width:30px;height:30px;border-radius:8px;background:#eef3ff;color:#2f6bff;display:grid;place-items:center;flex:none;margin-top:1px;}
+  .job-profile-row .rico svg{display:block;}
+  .job-profile-row .rtext{display:flex;flex-direction:column;gap:1px;min-width:0;}
+  .job-profile-row .rk{font-size:11px;letter-spacing:.03em;text-transform:uppercase;color:var(--mut);font-weight:700;}
+  .job-profile-row .rv{font-size:14.5px;font-weight:650;color:var(--ink-2);}
+  /* isolation keeps Leaflet's internal z-indexes (up to 1000) underneath the
+     sticky action bar. */
+  .job-profile-map{position:relative;border-radius:12px;overflow:hidden;border:1px solid var(--line);isolation:isolate;}
+  .job-profile-map-canvas{width:100%;height:220px;background:#e9eef5;}
+  .job-profile-map .leaflet-container{width:100%;height:220px;font:inherit;}
+  .job-profile-map .leaflet-control-attribution{font-size:10px;line-height:1.3;background:rgba(255,255,255,.5);
+    box-shadow:none;color:rgba(30,60,90,.5);padding:1px 6px;border-radius:5px 0 0 0;}
+  .job-profile-map .leaflet-control-attribution a{color:rgba(30,60,90,.6);}
+  .map-zoom-hint{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:rgba(15,23,42,.78);color:#fff;font-size:13px;font-weight:600;padding:8px 14px;border-radius:999px;pointer-events:none;opacity:0;transition:opacity .25s ease;z-index:1100;white-space:nowrap;}
+  .map-zoom-hint.show{opacity:1;}
+  .job-profile-map iframe{width:100%;height:220px;border:0;display:block;}
+  .job-profile-map .jpm-pin{pointer-events:none;}
+  .job-profile-map .jpm-pin .map-pin{position:absolute;left:0;top:0;transform:translate(-50%,-100%);line-height:0;filter:drop-shadow(0 3px 5px rgba(0,0,0,.3));}
+  .job-profile-map .jpm-pin .map-label{position:absolute;left:0;top:9px;transform:translateX(-50%);background:#0f1b2d;color:#fff;font-size:11px;font-weight:700;padding:3px 9px;border-radius:7px;white-space:nowrap;}
+  .job-profile-mapnote{font-size:12px;color:var(--mut);margin:8px 0 0;}
+
+  .job-handles{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:20px 18px;margin-bottom:8px;}
+  .job-handles h2{font-size:17px;font-weight:730;color:var(--ink-2);margin:0 0 14px;}
+  .job-handles ul{margin:0;padding:0;list-style:none;display:grid;gap:12px;}
+  .job-handles li{display:flex;gap:12px;font-size:14px;color:var(--mut);line-height:1.5;}
+  .job-handles li .jh-dot{flex:0 0 auto;width:22px;height:22px;border-radius:50%;background:var(--teal-soft);
+    color:var(--teal);display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:800;margin-top:1px;}
+  .job-handles li b{color:var(--ink-2);}
+
+  /* ---------- buttons ---------- */
+  .pm-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:50px;padding:13px 18px;
+    border-radius:14px;border:1px solid transparent;font-size:15.5px;font-weight:700;line-height:1.2;cursor:pointer;
+    text-align:center;transition:background-color .2s ease, opacity .2s ease, border-color .2s ease;
+    -webkit-tap-highlight-color:transparent;}
+  .pm-btn.primary{background:var(--teal);color:#fff;box-shadow:0 14px 34px -12px rgba(17,109,255,.6);}
+  .pm-btn.primary:hover{background:#0d5ee0;}
+  .pm-btn.secondary{background:#fff;color:var(--ink-2);border-color:var(--gp-border-strong);}
+  .pm-btn.secondary:hover{background:var(--teal-soft);}
+  .pm-btn:disabled{opacity:.6;cursor:not-allowed;}
+  .pm-btn.block{width:100%;}
+  .pm-linkbtn{background:none;border:0;padding:12px 8px;min-height:44px;font-size:14.5px;font-weight:650;color:var(--mut);
+    text-decoration:underline;cursor:pointer;}
+  .pm-linkbtn:disabled{opacity:.6;cursor:not-allowed;}
+
+  /* ---------- sticky action bar ---------- */
+  .pm-bar{position:fixed;left:0;right:0;bottom:0;z-index:2000;background:#fff;
+    border-top:1px solid var(--line);box-shadow:0 -12px 30px -22px rgba(13,58,79,.45);
+    padding:10px 0 calc(10px + env(safe-area-inset-bottom, 0px));}
+  .pm-bar-in{display:flex;gap:10px;align-items:stretch;}
+  .pm-bar .pm-btn.primary{flex:1 1 auto;min-width:0;}
+  .pm-bar .pm-btn.secondary{flex:0 0 auto;}
+  @media(max-width:359px){.pm-bar .pm-btn{font-size:14.5px;padding-left:12px;padding-right:12px;}}
+
+  /* ---------- step + status cards ---------- */
+  .pm-card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:24px 20px;
+    box-shadow:0 20px 44px -34px rgba(13,58,79,.45);}
+  .pm-card h1{font-size:clamp(22px,5.2vw,27px);line-height:1.2;letter-spacing:-.015em;font-weight:740;color:var(--ink-2);margin-bottom:10px;}
+  .pm-card p{color:var(--mut);font-size:15px;margin-bottom:14px;}
+  .pm-card p:last-child{margin-bottom:0;}
+  .pm-card p b{color:var(--ink-2);}
+  .pm-steps{list-style:none;margin:6px 0 18px;padding:0;display:grid;gap:12px;counter-reset:pm-step;}
+  .pm-steps li{display:flex;gap:12px;align-items:flex-start;font-size:15px;color:var(--ink-2);font-weight:600;line-height:1.45;}
+  .pm-steps li::before{counter-increment:pm-step;content:counter(pm-step);flex:none;width:28px;height:28px;border-radius:50%;
+    background:var(--teal-soft);color:var(--teal);font-weight:800;font-size:13.5px;display:grid;place-items:center;}
+  .pm-fine{font-size:13.5px!important;color:var(--mut-2)!important;}
+  .pm-actions{display:grid;gap:8px;margin-top:18px;justify-items:center;}
+  .pm-actions .pm-btn{width:100%;}
+
+  .pm-chips{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 14px;}
+  .pm-chip{min-height:44px;padding:10px 16px;border-radius:999px;border:1px solid var(--gp-border-strong);background:#fff;
+    color:var(--ink-2);font-size:14.5px;font-weight:650;cursor:pointer;-webkit-tap-highlight-color:transparent;}
+  .pm-chip[aria-pressed="true"]{background:var(--teal);border-color:var(--teal);color:#fff;}
+  .pm-label{display:block;font-size:13px;font-weight:700;color:var(--ink-2);margin:0 0 6px;}
+  .pm-textarea{width:100%;min-height:92px;resize:vertical;font:inherit;font-size:16px;color:var(--ink-2);background:#fff;
+    border:1px solid var(--gp-border-strong);border-radius:12px;padding:11px 12px;}
+  .pm-textarea:focus{outline:3px solid var(--teal);outline-offset:1px;border-color:var(--teal);}
+
+  .pm-card p.pm-msg{margin:14px 0 0;font-size:14px;line-height:1.5;padding:11px 13px;border-radius:12px;
+    background:var(--gp-red-soft,#fef2f2);color:var(--gp-red-ink,#991b1b);border:1px solid var(--gp-red-border,#fecaca);}
+  .pm-card p.pm-msg:empty{display:none;}
+
+  .pm-status{text-align:center;padding:36px 20px 32px;}
+  .pm-status-ico{width:58px;height:58px;margin:0 auto 16px;border-radius:50%;display:grid;place-items:center;
+    background:var(--teal-soft);color:var(--teal);}
+  .pm-status.good .pm-status-ico{background:#e8f7ee;color:#0e7a45;}
+  .pm-status .pm-btn{margin-top:6px;min-width:160px;}
+  .pm-help{font-size:13px;color:var(--mut-2);text-align:center;margin:18px 0 0;}
+  .pm-help a{color:var(--teal);font-weight:650;}
+
+  @media(min-width:700px){
+    main{padding-top:28px;}
+    .pm-hero{padding:32px 32px 30px;}
+    .job-profile,.job-handles{padding:24px 26px;}
+    .pm-card{padding:32px;}
+    .pm-bar-in{justify-content:flex-end;}
+    .pm-bar .pm-btn.primary{flex:0 1 320px;}
+    .pm-actions{max-width:420px;margin-left:auto;margin-right:auto;}
+  }
+  @media(prefers-reduced-motion:reduce){
+    *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important;}
+  }
+</style>
+</head>
+<body>
+<script src="/js/error-reporter.js?v=20260720a"></script>
+
+<header class="pm-header">
+  <div class="pm-wrap">
+    <img src="/media/images/site/logo.png?v=20260703" alt="GP Link" width="87" height="34">
+    <span class="pm-private">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+      Private link
+    </span>
+  </div>
+</header>
+
+<main>
+  <div class="pm-wrap">
+
+    <!-- loading -->
+    <section id="pmLoading" class="pm-loading" aria-busy="true">
+      <span class="pm-sr" role="status">Loading your practice match</span>
+      <div class="sk block"></div>
+      <div class="sk title"></div>
+      <div class="sk meta"></div>
+      <div class="sk"></div>
+      <div class="sk"></div>
+    </section>
+
+    <!-- the match: intro + practice content -->
+    <section id="pmOffer" hidden>
+      <div class="pm-hero">
+        <p class="pm-eyebrow">Your practice match</p>
+        <h1 id="pmHello" tabindex="-1">We think this practice is a great fit for you</h1>
+        <blockquote class="pm-note" id="pmNote" hidden>
+          <p id="pmNoteText"></p>
+          <cite>From the GP Link team</cite>
+        </blockquote>
+        <div><span class="pm-held" id="pmHeld" hidden>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          <span id="pmHeldText"></span>
+        </span></div>
+      </div>
+
+      <div class="job-content" id="jobContent">
+        <img class="job-hero-img" id="jobHeroImg" hidden alt="">
+        <h2 class="job-title" id="jobTitle"></h2>
+        <p class="job-meta-line" id="jobMeta"></p>
+
+        <p class="pm-hidden-name">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+          <span>The practice name is shared once you are introduced. Everything else here is the real role.</span>
+        </p>
+
+        <div class="job-chips" id="jobChips"></div>
+        <div class="job-earnings" id="jobEarnings" hidden>
+          <span class="je-label">Earnings</span>
+          <span class="je-value" id="jobEarningsValue"></span>
+        </div>
+        <div class="job-summary" id="jobSummary"></div>
+
+        <div class="job-profile" id="jobProfile" hidden>
+          <h2>Practice profile</h2>
+          <div class="job-profile-rows" id="jobProfileRows"></div>
+          <div class="job-profile-map" id="jobProfileMap" hidden>
+            <div class="job-profile-map-canvas" id="jobProfileMapCanvas" aria-label="Suburb map"></div>
+            <iframe id="jobProfileMapFrame" loading="lazy" referrerpolicy="no-referrer" title="Suburb map" hidden></iframe>
+          </div>
+          <p class="job-profile-mapnote">Pinned to the suburb. The exact address is shared once you are introduced.</p>
+        </div>
+
+        <div class="job-handles">
+          <h2>What GP Link handles for you</h2>
+          <ul>
+            <li><span class="jh-dot" aria-hidden="true">✓</span><span><b>Registration &amp; AHPRA paperwork:</b> we prepare and lodge it with you, so nothing gets missed.</span></li>
+            <li><span class="jh-dot" aria-hidden="true">✓</span><span><b>Visa &amp; relocation:</b> we help you understand your visa options and support your move to Australia.</span></li>
+            <li><span class="jh-dot" aria-hidden="true">✓</span><span><b>Contract &amp; onboarding support:</b> we help you review your contract and settle in at the practice.</span></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- accept: confirm step -->
+    <section id="pmConfirm" class="pm-card" hidden>
+      <h1 id="pmConfirmTitle" tabindex="-1">What happens next</h1>
+      <ol class="pm-steps">
+        <li><span>We introduce you to the practice.</span></li>
+        <li><span>The practice reviews your profile.</span></li>
+        <li><span>We arrange an interview time with you.</span></li>
+      </ol>
+      <p class="pm-fine">We will set up your free GP Link account with your email so you can track it.</p>
+      <div class="pm-actions">
+        <button type="button" class="pm-btn primary" id="pmConfirmBtn">Confirm</button>
+        <button type="button" class="pm-linkbtn" id="pmConfirmBack">Back to the practice</button>
+      </div>
+      <p class="pm-msg" id="pmConfirmMsg" role="alert" aria-live="assertive"></p>
+    </section>
+
+    <!-- decline: optional reason -->
+    <section id="pmDecline" class="pm-card" hidden>
+      <h1 id="pmDeclineTitle" tabindex="-1">Not the right one?</h1>
+      <p>No problem at all. If you tell us why, we can find you a better fit. This is optional.</p>
+      <div class="pm-chips" id="pmChips" role="group" aria-label="Reason">
+        <button type="button" class="pm-chip" aria-pressed="false" data-reason="Location">Location</button>
+        <button type="button" class="pm-chip" aria-pressed="false" data-reason="Pay or billing">Pay or billing</button>
+        <button type="button" class="pm-chip" aria-pressed="false" data-reason="Timing">Timing</button>
+        <button type="button" class="pm-chip" aria-pressed="false" data-reason="Other">Other</button>
+      </div>
+      <label class="pm-label" for="pmReasonText">Anything else we should know? (optional)</label>
+      <textarea class="pm-textarea" id="pmReasonText" maxlength="500" placeholder="For example: I would prefer to be closer to Brisbane"></textarea>
+      <div class="pm-actions">
+        <button type="button" class="pm-btn primary" id="pmDeclineBtn">Send and pass on this one</button>
+        <button type="button" class="pm-linkbtn" id="pmDeclineBack">Back to the practice</button>
+      </div>
+      <p class="pm-msg" id="pmDeclineMsg" role="alert" aria-live="assertive"></p>
+    </section>
+
+    <!-- every end state: accepted, declined, expired, cancelled, filled, not found, error -->
+    <section id="pmStatus" class="pm-card pm-status" hidden aria-live="polite">
+      <div class="pm-status-ico" id="pmStatusIco" aria-hidden="true"></div>
+      <h1 id="pmStatusTitle" tabindex="-1"></h1>
+      <p id="pmStatusText"></p>
+      <p id="pmStatusText2" hidden></p>
+      <button type="button" class="pm-btn primary" id="pmRetryBtn" hidden>Retry</button>
+      <p class="pm-help">Questions? Email <a href="mailto:hello@mygplink.com.au">hello@mygplink.com.au</a> and we will help.</p>
+    </section>
+
+  </div>
+</main>
+
+<!-- sticky action bar (only while the match is open) -->
+<div class="pm-bar" id="pmBar" hidden>
+  <div class="pm-wrap pm-bar-in">
+    <button type="button" class="pm-btn secondary" id="pmNoBtn">Not for me</button>
+    <button type="button" class="pm-btn primary" id="pmYesBtn">Yes, put me forward</button>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var TOKEN_KEY = "gp_practice_match_t";
+  var token = String(window.__gpPracticeMatchToken || "");
+
+  var el = {
+    loading: document.getElementById("pmLoading"),
+    offer: document.getElementById("pmOffer"),
+    confirm: document.getElementById("pmConfirm"),
+    decline: document.getElementById("pmDecline"),
+    status: document.getElementById("pmStatus"),
+    bar: document.getElementById("pmBar"),
+    hello: document.getElementById("pmHello"),
+    note: document.getElementById("pmNote"),
+    noteText: document.getElementById("pmNoteText"),
+    held: document.getElementById("pmHeld"),
+    heldText: document.getElementById("pmHeldText"),
+    yesBtn: document.getElementById("pmYesBtn"),
+    noBtn: document.getElementById("pmNoBtn"),
+    confirmTitle: document.getElementById("pmConfirmTitle"),
+    confirmBtn: document.getElementById("pmConfirmBtn"),
+    confirmBack: document.getElementById("pmConfirmBack"),
+    confirmMsg: document.getElementById("pmConfirmMsg"),
+    declineTitle: document.getElementById("pmDeclineTitle"),
+    declineBtn: document.getElementById("pmDeclineBtn"),
+    declineBack: document.getElementById("pmDeclineBack"),
+    declineMsg: document.getElementById("pmDeclineMsg"),
+    chips: document.getElementById("pmChips"),
+    reasonText: document.getElementById("pmReasonText"),
+    statusIco: document.getElementById("pmStatusIco"),
+    statusTitle: document.getElementById("pmStatusTitle"),
+    statusText: document.getElementById("pmStatusText"),
+    statusText2: document.getElementById("pmStatusText2"),
+    retryBtn: document.getElementById("pmRetryBtn")
+  };
+
+  var titleEl = document.getElementById("jobTitle");
+  var heroImgEl = document.getElementById("jobHeroImg");
+  var metaEl = document.getElementById("jobMeta");
+  var chipsEl = document.getElementById("jobChips");
+  var earningsWrap = document.getElementById("jobEarnings");
+  var earningsValueEl = document.getElementById("jobEarningsValue");
+  var summaryEl = document.getElementById("jobSummary");
+  var profileWrap = document.getElementById("jobProfile");
+  var profileRowsEl = document.getElementById("jobProfileRows");
+  var profileMapWrap = document.getElementById("jobProfileMap");
+  var profileMapCanvasEl = document.getElementById("jobProfileMapCanvas");
+  var profileMapFrameEl = document.getElementById("jobProfileMapFrame");
+
+  var VIEWS = [el.loading, el.offer, el.confirm, el.decline, el.status];
+  var posting = false;      // double-submit guard for both POSTs
+  var selectedReason = "";  // decline chip
+
+  function escapeHtml(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, function (ch) {
+      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch];
+    });
+  }
+
+  // =====================================================================
+  // Practice content. Copied from pages/site-job.html so this page shows the
+  // SAME masked job the public job page shows. Duplicated on purpose: that
+  // page carries marketing tracking which must never see this page's token.
+  // The job object is untrusted, so every value goes through escapeHtml (or
+  // textContent) before it reaches the DOM.
+  // =====================================================================
+  function chipHtml(label, extraClass) {
+    return '<span class="chip' + (extraClass ? " " + extraClass : "") + '">' + escapeHtml(label) + "</span>";
+  }
+
+  function mmmChipLabel(mmm) {
+    var text = String(mmm || "").trim();
+    return /^mmm\b/i.test(text) ? text : ("MMM " + text);
+  }
+
+  function buildChips(job) {
+    var chips = [];
+    if (job.location_state) chips.push(chipHtml(job.location_state, "state"));
+    if (job.dpa) chips.push(chipHtml("DPA", "dpa"));
+    if (job.mmm) chips.push(chipHtml(mmmChipLabel(job.mmm)));
+    if (job.billing_model) chips.push(chipHtml(job.billing_model));
+    if (job.employment_type) chips.push(chipHtml(job.employment_type));
+    return chips.join("");
+  }
+
+  // Escape the raw summary FIRST (as one string), then split the already-safe
+  // string on blank lines: every character that reaches innerHTML has been
+  // through escapeHtml.
+  function renderSummaryHtml(summaryRaw) {
+    var escaped = escapeHtml(summaryRaw || "");
+    var paras = escaped.split(/\n\s*\n/).map(function (p) { return p.trim(); }).filter(Boolean);
+    if (!paras.length) return "";
+    return paras.map(function (p) { return "<p>" + p + "</p>"; }).join("");
+  }
+
+  // "Practice profile" block: DPA / MMM / billing rows plus a suburb-level
+  // (never exact-address) map. The practice's real address is never sent.
+  function renderPracticeProfile(job) {
+    var rows = [];
+    rows.push(["DPA Location", job.dpa ? "Yes" : "No"]);
+    if (job.mmm) rows.push(["Modified Monash Model", mmmChipLabel(job.mmm)]);
+    if (job.billing_model) rows.push(["Billing", job.billing_model]);
+    var pt = (job.packageTerms && typeof job.packageTerms === "object") ? job.packageTerms : {};
+    if (pt.billingSplit) rows.push(["Billing split", pt.billingSplit]);
+    if (pt.incomeGuarantee) rows.push(["Income guarantee", pt.incomeGuarantee]);
+    var aiPerks = Array.isArray(job.aiPerks) ? job.aiPerks.filter(function (p) { return p && p.label && p.value; }) : [];
+    if (aiPerks.length) {
+      aiPerks.forEach(function (p) { rows.push([p.label, p.value]); });
+    } else if (pt.agreementBonus) {
+      rows.push(["Sign-on bonus", pt.agreementBonus]);
+    }
+    if (job.visa || pt.visaSponsorship) rows.push(["Visa sponsorship", "Available"]);
+    if (pt.supervision) rows.push(["Supervision", "Available"]);
+
+    if (!rows.length && !job.suburb) {
+      profileWrap.hidden = true;
+      return;
+    }
+
+    profileRowsEl.innerHTML = rows.map(function (row) {
+      return '<div class="job-profile-row"><span class="rico">' + profileRowIcon(row[0]) + "</span>" +
+        '<span class="rtext"><span class="rk">' + escapeHtml(row[0]) + "</span>" +
+        '<span class="rv">' + escapeHtml(row[1]) + "</span></span></div>";
+    }).join("");
+
+    if (job.suburb) {
+      profileMapWrap.hidden = false;
+      renderSuburbMap(String(job.suburb), job.location_state ? String(job.location_state) : "", job.id);
+    } else {
+      profileMapWrap.hidden = true;
+      profileMapFrameEl.removeAttribute("src");
+    }
+
+    profileWrap.hidden = false;
+  }
+
+  // Keyless Leaflet map (no Google key). The pin is anchored to suburb-level
+  // coordinates from our own endpoint, never the exact address. Falls back to
+  // the plain Google embed if Leaflet or the lookup fails.
+  var leafletPromise = null;
+  function loadLeaflet() {
+    if (window.L && window.L.map) return Promise.resolve(window.L);
+    if (leafletPromise) return leafletPromise;
+    leafletPromise = new Promise(function (resolve, reject) {
+      var cssReady = false, jsReady = false;
+      function maybeDone() { if (cssReady && jsReady && window.L && window.L.map) resolve(window.L); }
+      var link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = "https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css";
+      link.setAttribute("data-leaflet", "1");
+      link.onload = function () { cssReady = true; maybeDone(); };
+      link.onerror = function () { cssReady = true; maybeDone(); };
+      document.head.appendChild(link);
+      var s = document.createElement("script");
+      s.src = "https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js";
+      s.setAttribute("data-leaflet", "1");
+      s.onload = function () { jsReady = true; maybeDone(); };
+      s.onerror = function () { reject(new Error("leaflet_failed")); };
+      document.head.appendChild(s);
+    });
+    return leafletPromise;
+  }
+
+  function makeSuburbPinIcon(L, labelText) {
+    return L.divIcon({
+      className: "jpm-pin",
+      html:
+        '<span class="map-pin"><svg width="28" height="37" viewBox="0 0 30 40"><path d="M15 0C7 0 0 6.5 0 15c0 10 15 25 15 25s15-15 15-25C30 6.5 23 0 15 0z" fill="#2f6bff"/><circle cx="15" cy="15" r="6" fill="white"/></svg></span>' +
+        '<span class="map-label">' + escapeHtml(labelText) + "</span>",
+      iconSize: [0, 0],
+      iconAnchor: [0, 0]
+    });
+  }
+
+  function showSuburbMapFallback(mapQuery) {
+    if (profileMapCanvasEl) profileMapCanvasEl.hidden = true;
+    if (!profileMapFrameEl) return;
+    profileMapFrameEl.src = "https://www.google.com/maps?q=" + encodeURIComponent(mapQuery) + "&z=13&output=embed";
+    profileMapFrameEl.hidden = false;
+  }
+
+  // `seed` is the role id: the server uses it to nudge the point a fixed,
+  // repeatable distance off the suburb centre, so the pin can never sit on the
+  // practice itself.
+  function fetchSuburbCoords(suburb, state, seed) {
+    var params = "suburb=" + encodeURIComponent(suburb) + (state ? "&state=" + encodeURIComponent(state) : "");
+    if (seed) params += "&seed=" + encodeURIComponent(seed);
+    return fetch("/api/public/suburb-geo?" + params, { credentials: "omit" }).then(function (r) {
+      return r.ok ? r.json() : null;
+    }).then(function (d) {
+      return (d && d.ok && isFinite(d.lat) && isFinite(d.lng))
+        ? { lat: Number(d.lat), lng: Number(d.lng), radiusM: Number(d.radiusM) || 10000 }
+        : null;
+    }).catch(function () { return null; });
+  }
+
+  var suburbMapToken = 0;
+  var suburbMapInstance = null;
+  function renderSuburbMap(suburb, state, seed) {
+    var mapQuery = suburb + (state ? " " + state : "");
+    var labelText = suburb + (state ? ", " + state : "");
+    var mapRun = ++suburbMapToken;
+    if (!profileMapCanvasEl) { showSuburbMapFallback(mapQuery); return; }
+    var pinSeed = (seed == null) ? "" : String(seed);
+    Promise.all([loadLeaflet(), fetchSuburbCoords(suburb, state, pinSeed)]).then(function (out) {
+      var L = out[0], coords = out[1];
+      if (mapRun !== suburbMapToken) return;
+      if (!L || !coords) { showSuburbMapFallback(mapQuery); return; }
+      if (profileMapFrameEl) { profileMapFrameEl.hidden = true; profileMapFrameEl.removeAttribute("src"); }
+      profileMapCanvasEl.hidden = false;
+      if (suburbMapInstance) { suburbMapInstance.remove(); suburbMapInstance = null; }
+      var map = L.map(profileMapCanvasEl, {
+        center: [coords.lat, coords.lng],
+        zoom: 11,
+        zoomSnap: 0,
+        zoomDelta: 1,
+        scrollWheelZoom: false,
+        touchZoom: true,
+        zoomControl: true,
+        attributionControl: true
+      });
+      suburbMapInstance = map;
+      map.attributionControl.setPrefix(false);
+      L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}", {
+        maxZoom: 19,
+        maxNativeZoom: 17,
+        referrerPolicy: "no-referrer",
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>, Esri'
+      }).addTo(map);
+      // Plain scroll moves the page (with a short hint); pinch or Ctrl/Cmd +
+      // scroll zooms the map. One listener, pointed at the current map.
+      profileMapCanvasEl.__zoomMap = map;
+      if (!profileMapCanvasEl.__zoomBound) {
+        profileMapCanvasEl.__zoomBound = true;
+        (function bindMapPinchZoom(container) {
+          var hint = null, hintTimer = null;
+          container.addEventListener("wheel", function (e) {
+            var m = container.__zoomMap;
+            if (!m) return;
+            if (e.ctrlKey || e.metaKey) {
+              e.preventDefault();
+              var around = m.containerPointToLatLng(m.mouseEventToContainerPoint(e));
+              var next = m.getZoom() - e.deltaY * 0.012;
+              m.setZoomAround(around, Math.max(m.getMinZoom(), Math.min(m.getMaxZoom(), next)), { animate: false });
+              return;
+            }
+            if (!hint || !hint.isConnected) {
+              hint = document.createElement("div");
+              hint.className = "map-zoom-hint";
+              hint.textContent = /Mac|iPhone|iPad/.test(navigator.platform || "") ? "Use ⌘ + scroll to zoom" : "Use Ctrl + scroll to zoom";
+              container.appendChild(hint);
+            }
+            hint.classList.add("show");
+            if (hintTimer) clearTimeout(hintTimer);
+            hintTimer = setTimeout(function () { hint.classList.remove("show"); }, 1400);
+          }, { passive: false });
+        })(profileMapCanvasEl);
+      }
+      if (L && L.Browser && L.Browser.touch && map.touchZoom) map.touchZoom.enable();
+      // A real circle: radius is metres on the ground at every zoom level.
+      var areaCircle = L.circle([coords.lat, coords.lng], {
+        radius: coords.radiusM,
+        interactive: false,
+        color: "#2f6bff", weight: 1.5, opacity: .32,
+        fillColor: "#2f6bff", fillOpacity: .10
+      }).addTo(map);
+      L.marker([coords.lat, coords.lng], { icon: makeSuburbPinIcon(L, labelText), interactive: false, keyboard: false }).addTo(map);
+      window.requestAnimationFrame(function () {
+        if (suburbMapInstance !== map) return;
+        map.invalidateSize();
+        map.fitBounds(areaCircle.getBounds(), { padding: [12, 12] });
+      });
+    }).catch(function () {
+      if (mapRun === suburbMapToken) showSuburbMapFallback(mapQuery);
+    });
+  }
+
+  function profileRowIcon(label) {
+    var l = String(label || "").toLowerCase();
+    var A = 'width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
+    if (l.indexOf("dpa") !== -1 || l.indexOf("monash") !== -1) return "<svg " + A + '><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>';
+    if (l.indexOf("billing") !== -1) return "<svg " + A + '><path d="M6 2h12v20l-3-2-3 2-3-2-3 2z"/><path d="M9 7h6M9 11h6"/></svg>';
+    if (l.indexOf("income") !== -1 || l.indexOf("guarantee") !== -1) return "<svg " + A + '><path d="M12 3l7 3v5c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>';
+    if (l.indexOf("reloc") !== -1 || l.indexOf("sign-on") !== -1 || l.indexOf("bonus") !== -1) return "<svg " + A + '><path d="M21 8l-9-5-9 5 9 5 9-5z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/></svg>';
+    if (l.indexOf("accom") !== -1) return "<svg " + A + '><path d="M3 10l9-7 9 7"/><path d="M5 9v11h14V9"/><path d="M10 20v-6h4v6"/></svg>';
+    if (l.indexOf("visa") !== -1) return "<svg " + A + '><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18z"/></svg>';
+    if (l.indexOf("supervis") !== -1) return "<svg " + A + '><path d="M6 3v6a4 4 0 0 0 8 0V3"/><path d="M6 3H4.5M14 3h1.5"/><path d="M10 13v2a5 5 0 0 0 10 0v-1"/><circle cx="20" cy="11" r="2"/></svg>';
+    return "<svg " + A + '><circle cx="12" cy="12" r="4"/></svg>';
+  }
+
+  function renderJob(job) {
+    titleEl.textContent = job.title || "GP role";
+
+    // Only ever an http(s) or same-origin image; anything else is dropped.
+    var heroUrl = String(job.header_image_url || "").trim();
+    if (heroUrl && /^(https:\/\/|\/(?!\/))/i.test(heroUrl)) {
+      heroImgEl.onerror = function () { heroImgEl.hidden = true; };
+      heroImgEl.referrerPolicy = "no-referrer";
+      heroImgEl.src = heroUrl;
+      heroImgEl.alt = "";
+      heroImgEl.hidden = false;
+    } else {
+      heroImgEl.hidden = true;
+      heroImgEl.removeAttribute("src");
+    }
+
+    var metaParts = [];
+    if (job.display_label) metaParts.push('<span class="practice">' + escapeHtml(job.display_label) + "</span>");
+    if (job.location_label) metaParts.push(escapeHtml(job.location_label));
+    metaEl.innerHTML = metaParts.join('<span class="sep">&middot;</span>');
+    metaEl.hidden = !metaParts.length;
+
+    chipsEl.innerHTML = buildChips(job);
+
+    if (job.earnings_text) {
+      earningsValueEl.textContent = job.earnings_text;
+      earningsWrap.hidden = false;
+    } else {
+      earningsWrap.hidden = true;
+    }
+
+    var aboutText = (job.aiAbout && String(job.aiAbout).trim()) ? job.aiAbout : job.summary;
+    summaryEl.innerHTML = renderSummaryHtml(aboutText);
+
+    renderPracticeProfile(job);
+  }
+
+  // =====================================================================
+  // Page states
+  // =====================================================================
+  var ICONS = {
+    check: '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+    heart: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></svg>',
+    clock: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+    info: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.5"/></svg>'
+  };
+
+  var STATES = {
+    accepted: {
+      good: true, icon: "check",
+      title: "You are in.",
+      text: "We have emailed you the next steps.",
+      text2: "One thing that helps: reply to that email with your CV, so we can share it with the practice."
+    },
+    declined: {
+      icon: "heart",
+      title: "Thanks for letting us know",
+      text: "We have passed on this one for you. We will keep looking and be in touch when we find a practice that suits you better."
+    },
+    expired: {
+      icon: "clock",
+      title: "This match has timed out",
+      text: "This match has timed out. Reply to our message and we will reopen it."
+    },
+    cancelled: {
+      icon: "info",
+      title: "This match is no longer open",
+      text: "We have withdrawn this match. Reply to our message if you would like to know more. We will keep looking for you."
+    },
+    filled: {
+      icon: "info",
+      title: "This position has just been filled",
+      text: "This position has just been filled. We will be in touch with other practices."
+    },
+    closed: {
+      icon: "info",
+      title: "This position is no longer open",
+      text: "The practice has closed this position. We will be in touch with other practices."
+    },
+    not_found: {
+      icon: "info",
+      title: "This link is not working",
+      text: "The link may have been copied incorrectly, or it is no longer valid. Please open it again from our message, or reply to us and we will send a new one."
+    },
+    busy: {
+      icon: "clock", retry: true,
+      title: "Please wait a moment",
+      text: "There have been too many attempts from this connection. Please wait a few minutes and try again."
+    },
+    error: {
+      icon: "info", retry: true,
+      title: "We could not load this page",
+      text: "Please check your connection and try again."
+    }
+  };
+
+  function show(view) {
+    VIEWS.forEach(function (v) { v.hidden = (v !== view); });
+    var barOn = (view === el.offer);
+    el.bar.hidden = !barOn;
+    document.body.classList.toggle("pm-has-bar", barOn);
+  }
+
+  function focusTop(node) {
+    try { window.scrollTo(0, 0); } catch (e) {}
+    if (node && node.focus) { try { node.focus({ preventScroll: true }); } catch (e2) {} }
+  }
+
+  function showState(key) {
+    var s = STATES[key] || STATES.error;
+    el.status.classList.toggle("good", !!s.good);
+    el.statusIco.innerHTML = ICONS[s.icon] || ICONS.info;
+    el.statusTitle.textContent = s.title;
+    el.statusText.textContent = s.text;
+    el.statusText2.textContent = s.text2 || "";
+    el.statusText2.hidden = !s.text2;
+    el.retryBtn.hidden = !s.retry;
+    show(el.status);
+    focusTop(el.statusTitle);
+  }
+
+  function showOffer() {
+    show(el.offer);
+    // Leaflet measures its container on creation; if the map was built while
+    // this view was hidden it needs a nudge once it is visible again.
+    if (suburbMapInstance) {
+      window.requestAnimationFrame(function () { try { suburbMapInstance.invalidateSize(); } catch (e) {} });
+    }
+  }
+
+  function setMsg(node, text) { node.textContent = text || ""; }
+
+  function setPosting(on, btn) {
+    posting = !!on;
+    [el.yesBtn, el.noBtn, el.confirmBtn, el.confirmBack, el.declineBtn, el.declineBack].forEach(function (b) {
+      b.disabled = posting;
+    });
+    if (btn) {
+      if (on) {
+        if (!btn.dataset.label) btn.dataset.label = btn.textContent;
+        btn.textContent = "Please wait...";
+      } else if (btn.dataset.label) {
+        btn.textContent = btn.dataset.label;
+      }
+    }
+  }
+
+  // "21 December" in the viewer's own locale. Never "N days".
+  function formatHeldDate(iso) {
+    if (!iso) return "";
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return "";
+    try {
+      return d.toLocaleDateString("en-GB", { day: "numeric", month: "long" });
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function renderIntro(match) {
+    var first = String(match.firstName || "").trim().slice(0, 60);
+    // textContent only: the name and the note are untrusted.
+    el.hello.textContent = first
+      ? "Hi " + first + ", we think this practice is a great fit for you"
+      : "Hi, we think this practice is a great fit for you";
+
+    var note = String(match.note || "").trim().slice(0, 2000);
+    el.noteText.textContent = note;
+    el.note.hidden = !note;
+
+    var heldDate = formatHeldDate(match.expiresAt);
+    el.heldText.textContent = heldDate ? "Held for you until " + heldDate : "";
+    el.held.hidden = !heldDate;
+  }
+
+  function parseJsonResponse(r) {
+    return r.json().catch(function () { return null; }).then(function (data) {
+      return { status: r.status, data: data };
+    });
+  }
+
+  function load() {
+    if (!token) { showState("not_found"); return; }
+    show(el.loading);
+    fetch("/api/public/practice-match?t=" + encodeURIComponent(token), { credentials: "omit", cache: "no-store" })
+      .then(parseJsonResponse)
+      .then(function (res) {
+        var data = res.data || {};
+        if (res.status === 404) {
+          try { window.sessionStorage.removeItem(TOKEN_KEY); } catch (e) {}
+          showState("not_found");
+          return;
+        }
+        if (res.status === 429) { showState("busy"); return; }
+        if (!(res.status === 200 && data.ok === true && data.match)) { showState("error"); return; }
+
+        var status = String(data.match.status || "");
+        if (status === "sent") {
+          if (!data.job || typeof data.job !== "object") { showState("error"); return; }
+          renderIntro(data.match);
+          renderJob(data.job);
+          showOffer();
+          return;
+        }
+        if (STATES[status] && !STATES[status].retry && status !== "not_found") { showState(status); return; }
+        showState("error");
+      })
+      .catch(function () { showState("error"); });
+  }
+
+  var GENERIC_RETRY = "Something went wrong and your answer was not saved. Please try again. If it keeps happening, reply to our message and we will sort it out.";
+
+  // One POST for both answers. Always ends with a visible message or a new
+  // state, and always re-enables the buttons.
+  function respond(action, reason, btn, msgNode) {
+    if (posting) return;
+    setMsg(msgNode, "");
+    setPosting(true, btn);
+    var payload = { t: token, action: action };
+    if (action === "decline" && reason) payload.reason = reason;
+
+    fetch("/api/public/practice-match/respond", {
+      method: "POST",
+      credentials: "omit",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    })
+      .then(parseJsonResponse)
+      .then(function (res) {
+        setPosting(false, btn);
+        var data = res.data || {};
+        if (res.status === 200 && data.ok === true) {
+          showState(data.status === "declined" ? "declined" : (data.status === "accepted" ? "accepted" : (action === "decline" ? "declined" : "accepted")));
+          return;
+        }
+        var code = String(data.code || "");
+        if (code === "already_responded") {
+          showState(data.status === "declined" ? "declined" : (data.status === "accepted" ? "accepted" : "error"));
+          return;
+        }
+        if (code === "expired" || code === "cancelled" || code === "filled" || code === "closed") { showState(code); return; }
+        if (code === "not_found" || res.status === 404) { showState("not_found"); return; }
+        if (code === "cap") {
+          // Shown word for word, as the server wrote it.
+          setMsg(msgNode, String(data.message || "").trim() || "You already have the maximum number of active applications. Reply to our message and we will help you choose.");
+          return;
+        }
+        if (code === "account_error") {
+          setMsg(msgNode, "We could not set up your account just now, so your answer was not saved. Please try again in a moment, or reply to our message and we will sort it out.");
+          return;
+        }
+        if (res.status === 429) {
+          setMsg(msgNode, "Too many attempts. Please wait a few minutes and try again.");
+          return;
+        }
+        setMsg(msgNode, GENERIC_RETRY);
+      })
+      .catch(function () {
+        setPosting(false, btn);
+        setMsg(msgNode, "We could not reach GP Link. Please check your connection and try again.");
+      });
+  }
+
+  // ---- accept ----
+  el.yesBtn.addEventListener("click", function () {
+    if (posting) return;
+    setMsg(el.confirmMsg, "");
+    show(el.confirm);
+    focusTop(el.confirmTitle);
+  });
+  el.confirmBtn.addEventListener("click", function () {
+    respond("accept", "", el.confirmBtn, el.confirmMsg);
+  });
+  el.confirmBack.addEventListener("click", function () {
+    if (posting) return;
+    showOffer();
+    focusTop(el.hello);
+  });
+
+  // ---- decline ----
+  el.noBtn.addEventListener("click", function () {
+    if (posting) return;
+    setMsg(el.declineMsg, "");
+    show(el.decline);
+    focusTop(el.declineTitle);
+  });
+  el.chips.addEventListener("click", function (e) {
+    var chip = e.target && e.target.closest ? e.target.closest(".pm-chip") : null;
+    if (!chip || posting) return;
+    var value = chip.getAttribute("data-reason") || "";
+    selectedReason = (selectedReason === value) ? "" : value;
+    Array.prototype.forEach.call(el.chips.querySelectorAll(".pm-chip"), function (c) {
+      c.setAttribute("aria-pressed", c.getAttribute("data-reason") === selectedReason ? "true" : "false");
+    });
+  });
+  el.declineBtn.addEventListener("click", function () {
+    var typed = String(el.reasonText.value || "").trim();
+    var reason = selectedReason && typed ? (selectedReason + ": " + typed) : (selectedReason || typed);
+    respond("decline", reason.slice(0, 500), el.declineBtn, el.declineMsg);
+  });
+  el.declineBack.addEventListener("click", function () {
+    if (posting) return;
+    showOffer();
+    focusTop(el.hello);
+  });
+
+  el.retryBtn.addEventListener("click", function () { load(); });
+
+  load();
+})();
+</script>
+</body>
+</html>

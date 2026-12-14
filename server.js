@@ -278,6 +278,9 @@ var consultReminderRules = require('./lib/consult-reminders.js');
 var consultNoShow = require('./lib/consult-noshow.js');
 var consultPersonalNote = require('./lib/consult-personal-note.js');
 var leadCalls = require('./lib/lead-calls.js');
+// Off-app practice matches (2026-12-14): name-hidden practice links for doctors
+// with no app account. Pure rules + doctor-facing copy.
+var offappMatches = require('./lib/offapp-matches.js');
 var matchWhatsapp = require('./lib/match-whatsapp.js');
 var bookerNudgeEmail = require('./lib/booker-nudge-email.js');
 // apex/www (mygplink.com.au) still serve the LEGACY site until the DNS cutover — only
@@ -51401,6 +51404,537 @@ function atsJobEditorPayload(job) {
   };
 }
 
+// ============================================================================
+// Off-app practice matches (2026-12-14)
+//
+// Staff match a doctor who has NO app account (a lead) to one or more job
+// openings. Each match gets a private link (/pages/practice-match?t=<token>)
+// to a practice page with the practice NAME HIDDEN. The doctor taps Accept or
+// "Not for me". On Accept the server creates their account (or finds the one
+// they already have by email) and files a normal gp_applications row as an
+// ACCEPTED MATCH, so the existing staff flow ("Submit <GP> to practice" task,
+// practice decision page, interview) runs unchanged.
+//
+// OWNER RULE, load-bearing: nobody sees a practice name without the ID check,
+// and rival recruiters must not learn our practices. So:
+//   - the application is inserted origin:'ai_matched', revealed:false. Never
+//     'admin_applied' and never revealed:true here, both REVEAL the practice;
+//   - everything the doctor receives is built from the always-masked public
+//     job payload (offappPublicJob), then scrubbed again against the real
+//     practice / clinic / group names, and the invitation email is refused
+//     outright if a real name still appears in it;
+//   - the public routes never return the doctor's email or phone.
+//
+// Table: public.offapp_matches (migration 20261214120000). Pure rules, copy and
+// validation: lib/offapp-matches.js. Local JSON mode keeps rows in
+// dbState.offappMatches so the staff side can be exercised without Supabase;
+// accepting needs Supabase (it creates an auth user).
+// ============================================================================
+var OFFAPP_MATCH_WA_TEMPLATE = String(process.env.OFFAPP_MATCH_WA_TEMPLATE || 'gp_link_practice_match_link').trim();
+var OFFAPP_OPS_EMAIL = 'hello@mygplink.com.au';
+
+// Same test the public board applies (getActivePublicJobRowsLive): active,
+// approved (or no approval status at all, legacy rows) and job_status open.
+// "Hidden from doctors" is deliberately NOT checked: staff chose this role.
+function offappRoleIsOpen(row) {
+  if (!row) return false;
+  if (row.is_active === false) return false;
+  if (isSupabaseDbConfigured() && row.is_active !== true) return false;
+  if (row.approval_status && row.approval_status !== 'approved') return false;
+  return String(row.job_status || 'open').trim().toLowerCase() === 'open';
+}
+
+// Every real name a doctor must not read for this job: the stored practice
+// name, the practices row's name, and the clinic / owner group the staff
+// screens show (atsJobDisplayNames).
+function offappRealNames(jobRow, practiceRow) {
+  var disp = atsJobDisplayNames(jobRow || {}, practiceRow || {});
+  var seen = {};
+  return [jobRow && jobRow.practice_name, practiceRow && practiceRow.name, disp.practice, disp.group]
+    .map(function (n) { return String(n == null ? '' : n).trim(); })
+    .filter(function (n) {
+      if (n.length < 3 || seen[n.toLowerCase()]) return false;
+      seen[n.toLowerCase()] = true;
+      return true;
+    });
+}
+
+// The masked job the doctor sees: IDENTICAL in shape to one entry of
+// GET /api/public/jobs?id= (same mapper, same whitelist), then scrubbed once
+// more against every real name for this job.
+function offappPublicJob(jobRow, practiceRow) {
+  if (!jobRow) return null;
+  var job = sanitizePublicJob(mapCareerRoleRowToPublicJob(jobRow));
+  var names = offappRealNames(jobRow, practiceRow);
+  if (!names.length) return job;
+  var scrub = function (v) { return typeof v === 'string' ? offappMatches.scrubNames(v, names) : v; };
+  var skip = { id: 1, header_image_url: 1, published_at: 1 };
+  Object.keys(job).forEach(function (key) {
+    if (skip[key]) return;
+    var v = job[key];
+    if (typeof v === 'string') job[key] = scrub(v);
+    else if (Array.isArray(v)) {
+      job[key] = v.map(function (item) {
+        if (typeof item === 'string') return scrub(item);
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          var o = {}; Object.keys(item).forEach(function (k) { o[k] = scrub(item[k]); }); return o;
+        }
+        return item;
+      });
+    } else if (v && typeof v === 'object') {
+      var nested = {}; Object.keys(v).forEach(function (k) { nested[k] = scrub(v[k]); }); job[key] = nested;
+    }
+  });
+  return job;
+}
+
+function offappHeadline(jobRow, practiceRow) {
+  return offappMatches.maskedHeadline(offappPublicJob(jobRow, practiceRow));
+}
+
+// ── store (Supabase in prod, dbState.offappMatches locally) ─────────────────
+function offappLocalRows() {
+  dbState.offappMatches = Array.isArray(dbState.offappMatches) ? dbState.offappMatches : [];
+  return dbState.offappMatches;
+}
+async function offappInsertRows(rows) {
+  if (isSupabaseDbConfigured()) {
+    var r = await supabaseDbRequest('offapp_matches', '', { method: 'POST', headers: { Prefer: 'return=representation' }, body: rows });
+    if (!r.ok) console.error('[offapp-match] insert failed:', r.status, JSON.stringify(r.data || '').slice(0, 300));
+    return (r.ok && Array.isArray(r.data) && r.data.length === rows.length) ? r.data : null;
+  }
+  var nowIso = atsNowIso();
+  var saved = rows.map(function (row) {
+    return Object.assign({ id: crypto.randomUUID(), created_at: nowIso, updated_at: nowIso, view_count: 0, metadata: {} }, row);
+  });
+  var store = offappLocalRows();
+  saved.forEach(function (row) { store.push(row); });
+  saveDbState();
+  return saved;
+}
+// Equality-only lookup, newest first. `where` = { column: value }.
+async function offappFindRows(where, limit) {
+  var cols = Object.keys(where || {}).filter(function (k) { return where[k] !== undefined && where[k] !== null && where[k] !== ''; });
+  var max = Math.max(1, Math.min(500, parseInt(limit, 10) || 100));
+  if (isSupabaseDbConfigured()) {
+    var q = 'select=*' + cols.map(function (k) { return '&' + k + '=eq.' + encodeURIComponent(String(where[k])); }).join('')
+      + '&order=created_at.desc&limit=' + max;
+    var r = await supabaseDbRequest('offapp_matches', q);
+    return (r.ok && Array.isArray(r.data)) ? r.data : null;
+  }
+  return offappLocalRows()
+    .filter(function (row) { return cols.every(function (k) { return String(row[k]) === String(where[k]); }); })
+    .sort(function (a, b) { return String(b.created_at || '').localeCompare(String(a.created_at || '')); })
+    .slice(0, max);
+}
+async function offappFindById(id) {
+  var key = String(id || '').trim();
+  if (!key || (isSupabaseDbConfigured() && !offappMatches.isUuid(key))) return null;
+  var rows = await offappFindRows({ id: key }, 1);
+  return (rows && rows[0]) || null;
+}
+async function offappFindByToken(token) {
+  if (!offappMatches.isValidToken(token)) return null;
+  var rows = await offappFindRows({ token: token }, 1);
+  var row = (rows && rows[0]) || null;
+  // Belt and braces: never trust the filter alone for an access token.
+  return (row && row.token === token) ? row : null;
+}
+// Conditional update of ONE row. `condQuery` is extra PostgREST filters
+// (e.g. 'status=eq.sent'); `condFn` is the same test for local mode. Returns
+// the updated row, or null when the row no longer meets the condition, which
+// is how the accept claim and the cancel / decline races are decided.
+async function offappPatchWhere(id, patch, condQuery, condFn) {
+  var body = Object.assign({ updated_at: atsNowIso() }, patch);
+  if (isSupabaseDbConfigured()) {
+    var q = 'id=eq.' + encodeURIComponent(id) + (condQuery ? '&' + condQuery : '');
+    var r = await supabaseDbRequest('offapp_matches', q, { method: 'PATCH', headers: { Prefer: 'return=representation' }, body: body });
+    return (r.ok && Array.isArray(r.data) && r.data[0]) ? r.data[0] : null;
+  }
+  var row = offappLocalRows().find(function (x) { return String(x.id) === String(id); });
+  if (!row || (condFn && !condFn(row))) return null;
+  Object.assign(row, body);
+  saveDbState();
+  return row;
+}
+
+// Job + practice rows for a set of role ids, fetched once each.
+async function offappLoadJobContext(roleIds) {
+  var ctx = {};
+  var ids = Array.from(new Set((roleIds || []).filter(function (x) { return x !== null && x !== undefined && x !== ''; }).map(String)));
+  await Promise.all(ids.map(async function (id) {
+    var job = null, practice = null;
+    try { job = await atsGetJobRow(id); } catch (e) { job = null; }
+    if (job && job.practice_id) { try { practice = await atsGetPracticeRow(job.practice_id); } catch (e) { practice = null; } }
+    ctx[id] = { job: job, practice: practice };
+  }));
+  return ctx;
+}
+
+// What staff see for one match: the REAL practice and role names.
+function offappStaffView(row, jobCtx) {
+  var c = (jobCtx && row.career_role_id != null && jobCtx[String(row.career_role_id)]) || { job: null, practice: null };
+  var names = c.job ? atsJobDisplayNames(c.job, c.practice) : { practice: '', role: '', group: '' };
+  var maskedTitle = '';
+  try { maskedTitle = c.job ? offappHeadline(c.job, c.practice) : ''; } catch (e) { maskedTitle = ''; }
+  return {
+    id: row.id,
+    token: row.token,
+    link: offappMatches.buildMatchLink(APP_BASE_URL, row.token),
+    batch_id: row.batch_id || null,
+    doctor_name: row.doctor_name || '',
+    doctor_email: row.doctor_email || '',
+    doctor_phone: row.doctor_phone || '',
+    enquiry_id: row.enquiry_id || null,
+    career_role_id: row.career_role_id == null ? null : row.career_role_id,
+    practice: names.practice || (c.job && c.job.practice_name) || '',
+    role: names.role || (c.job && c.job.title) || '',
+    group: names.group || '',
+    masked_title: maskedTitle,
+    note: row.note || '',
+    status: offappMatches.effectiveStatus(row, Date.now()),
+    role_open: offappRoleIsOpen(c.job),
+    created_by: row.created_by || '',
+    created_at: row.created_at || null,
+    expires_at: row.expires_at || null,
+    email_sent_at: row.email_sent_at || null,
+    whatsapp_sent_at: row.whatsapp_sent_at || null,
+    first_viewed_at: row.first_viewed_at || null,
+    last_viewed_at: row.last_viewed_at || null,
+    view_count: Number(row.view_count || 0),
+    responded_at: row.responded_at || null,
+    decline_reason: row.decline_reason || '',
+    user_id: row.user_id || null,
+    application_id: row.application_id || null
+  };
+}
+
+// ONE invitation email covering every match in `rows` (all for one doctor).
+// Refuses to send if a real practice name survived into the copy.
+async function offappSendInviteEmail(doctor, rows, jobCtx, note) {
+  if (!isEmailConfigured()) return { sent: false, reason: 'email_not_configured' };
+  if (!rows || !rows.length) return { sent: false, reason: 'nothing_to_send' };
+  var realNames = [];
+  var items = rows.map(function (row) {
+    var c = jobCtx[String(row.career_role_id)] || {};
+    realNames = realNames.concat(offappRealNames(c.job, c.practice));
+    return { headline: offappHeadline(c.job, c.practice), link: offappMatches.buildMatchLink(APP_BASE_URL, row.token) };
+  });
+  var soonest = rows.map(function (r) { return r.expires_at; }).filter(Boolean).sort()[0] || '';
+  var parts = offappMatches.buildInviteEmail({
+    doctorName: doctor.name, items: items,
+    note: offappMatches.scrubNames(note || '', realNames), expiresAt: soonest
+  });
+  var html = buildCareerEmailHtml({ title: parts.title, bodyHtml: parts.bodyHtml });
+  var haystack = (parts.subject + '\n' + parts.text + '\n' + html).toLowerCase();
+  var leaked = realNames.filter(function (n) { return haystack.indexOf(n.toLowerCase()) !== -1; });
+  if (leaked.length) {
+    console.error('[offapp-match] invitation email NOT sent: a practice name survived the mask for role(s)', rows.map(function (r) { return r.career_role_id; }).join(','));
+    return { sent: false, reason: 'blocked_practice_name' };
+  }
+  try {
+    var r = await sendEmail({ to: doctor.email, subject: parts.subject, html: html, text: parts.text, replyTo: OFFAPP_OPS_EMAIL });
+    if (r && r.ok) return { sent: true };
+    return { sent: false, reason: String((r && (r.error || r.reason)) || 'send_failed').slice(0, 200) };
+  } catch (e) {
+    return { sent: false, reason: 'send_failed' };
+  }
+}
+
+// WhatsApp leg, fail-soft. The template (body: first name, masked headline;
+// one URL button whose dynamic part is the link token) may not exist or be
+// approved yet: DoubleTick then reports a failure and we pass that on.
+async function offappSendInviteWhatsApp(doctor, row, jobCtx) {
+  var phone = normalizePhone(String(doctor.phone || ''));
+  if (!phone) return { sent: false, reason: 'no_phone' };
+  if (!DOUBLETICK_API_KEY) return { sent: false, reason: 'whatsapp_not_configured' };
+  var c = jobCtx[String(row.career_role_id)] || {};
+  try {
+    var r = await sendConsultWhatsAppTemplate(phone, {
+      templateName: OFFAPP_MATCH_WA_TEMPLATE,
+      language: 'en',
+      placeholders: [offappMatches.firstNameOf(doctor.name) || 'there', offappHeadline(c.job, c.practice)],
+      buttons: [{ type: 'URL', parameter: String(row.token) }]
+    });
+    if (r && r.ok) return { sent: true };
+    return { sent: false, reason: String((r && (r.error || r.reason)) || 'send_failed').slice(0, 200) };
+  } catch (e) {
+    return { sent: false, reason: 'send_failed' };
+  }
+}
+
+async function offappOpsEmail(subject, text) {
+  if (!isEmailConfigured()) return false;
+  try {
+    var r = await sendEmail({
+      to: OFFAPP_OPS_EMAIL, subject: subject, text: text,
+      from: { email: REGISTRATION_HUB_EMAIL || OFFAPP_OPS_EMAIL, name: 'GP Link' }
+    });
+    return !!(r && r.ok);
+  } catch (e) { return false; }
+}
+
+// Quietly mark the doctor's lead as converted. Same metadata merge as
+// markConsultLeadSignedUp, WITHOUT its "welcome" WhatsApp: this doctor did not
+// sign up, we made the account for them. A stop reason already on the lead
+// (e.g. do_not_call) is kept.
+async function offappConvertLead(match) {
+  try {
+    var lead = match.enquiry_id ? await findSiteEnquiryById(match.enquiry_id) : null;
+    if (!lead) lead = await findSiteEnquiryByEmail(match.doctor_email);
+    if (!lead || lead.kind !== 'gp') return false;
+    var md = (lead.metadata && typeof lead.metadata === 'object') ? lead.metadata : {};
+    var consult = (md.consult && typeof md.consult === 'object') ? md.consult : {};
+    var nextMd = Object.assign({}, md, {
+      consult: Object.assign({}, consult, { stopped: consult.stopped || 'signed_up' }),
+      offapp_match: { match_id: match.id, accepted_at: atsNowIso() }
+    });
+    return !!(await updateSiteEnquiryRow(lead.id, { status: 'converted', metadata: nextMd }));
+  } catch (e) {
+    console.warn('[offapp-match] lead convert failed (ignored):', e && e.message);
+    return false;
+  }
+}
+
+// Find the doctor's account by email, or create one with NO password (same
+// admin call as signup / the consultant invite). created:true only when this
+// call made it.
+async function offappFindOrCreateAccount(match) {
+  var email = String(match.doctor_email || '').trim().toLowerCase();
+  var existingId = await getSupabaseUserIdByEmail(email);
+  if (existingId) return { ok: true, userId: existingId, created: false };
+  var names = offappMatches.splitName(match.doctor_name);
+  var create = await supabaseAuthAdminRequest('admin/users', {
+    method: 'POST',
+    body: {
+      email: email,
+      email_confirm: true,
+      user_metadata: {
+        firstName: sanitizeUserString(names.firstName, 80),
+        lastName: sanitizeUserString(names.lastName, 80),
+        countryDial: '',
+        phoneNumber: sanitizeUserString(normalizePhone(String(match.doctor_phone || '')), 24),
+        signupSource: 'offapp_match'
+      }
+    }
+  });
+  if (!create.ok) {
+    var msg = String((create.data && (create.data.msg || create.data.message)) || '');
+    if (create.status === 422 || /already (registered|exists)|duplicate/i.test(msg)) {
+      var racedId = await getSupabaseUserIdByEmail(email);
+      if (racedId) return { ok: true, userId: racedId, created: false };
+    }
+    console.error('[offapp-match] account create failed:', create.status, msg.slice(0, 200));
+    return { ok: false };
+  }
+  var user = (create.data && create.data.user && create.data.user.id) ? create.data.user : (create.data || {});
+  var userId = String(user.id || '').trim();
+  if (!userId) { console.error('[offapp-match] account create returned no user id'); return { ok: false }; }
+  if (!user.email) user.email = email;
+  try { upsertLocalUserFromSupabaseUser(user); } catch (e) {}
+  try { await ensureSupabaseUserProfile(user); } catch (e) { console.error('[offapp-match] profile create failed:', e && e.message); }
+  try { await _ensureRegCase(userId); } catch (e) { console.error('[offapp-match] case create failed:', e && e.message); }
+  try { await backfillPriorConsultationsForUser(userId, email); } catch (e) {}
+  return { ok: true, userId: userId, created: true };
+}
+
+// A row in password_setup_tokens is what GET /api/auth/welcome-setup trades
+// for a fresh Supabase recovery link, good for 24 hours. Returns '' on failure
+// (the confirmation email then points at "Forgot password" instead).
+async function offappMintPasswordSetupUrl(userId, email) {
+  if (!isSupabaseDbConfigured() || !userId || !email) return '';
+  try {
+    var token = crypto.randomBytes(32).toString('hex');
+    var r = await supabaseDbRequest('password_setup_tokens', '', {
+      method: 'POST', headers: { Prefer: 'return=minimal' },
+      body: [{ token: token, email: String(email).toLowerCase(), user_id: userId, expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() }]
+    });
+    if (!r.ok) { console.warn('[offapp-match] password setup token not saved:', r.status); return ''; }
+    return APP_BASE_URL + '/api/auth/welcome-setup?token=' + encodeURIComponent(token);
+  } catch (e) { return ''; }
+}
+
+function offappApplicationIsClosed(row) {
+  if (!row) return false;
+  return String(row.ats_stage || '').trim().toLowerCase() === 'not_proceeding'
+    || normalizeCareerApplicationStatusKey(row.status) === 'withdrawn';
+}
+
+// The accept itself. Returns { status, body, done? }; never responds. `done`
+// (userId, application, accountCreated, linkedExisting, caseId) is set only
+// when the acceptance is recorded, for the best-effort follow-ups.
+//
+// Double-tap safety: the row is CLAIMED with a conditional update
+// (status still 'sent' AND nobody holds a fresh claim) before anything is
+// created, and the claim is released on every failure path. Only one of two
+// simultaneous taps gets the claim; the other waits for the first to finish.
+async function offappAcceptMatch(match, jobRow) {
+  if (!isSupabaseDbConfigured()) {
+    return { status: 503, body: { ok: false, code: 'unavailable', message: 'We could not record your answer just now. Please try again shortly.' } };
+  }
+  var nowIso = atsNowIso();
+  var staleIso = new Date(Date.now() - offappMatches.ACCEPT_CLAIM_STALE_MS).toISOString();
+  var claimed = await offappPatchWhere(match.id, { accept_claimed_at: nowIso }, 'status=eq.sent&accept_claimed_at=is.null');
+  if (!claimed) claimed = await offappPatchWhere(match.id, { accept_claimed_at: nowIso }, 'status=eq.sent&accept_claimed_at=lt.' + encodeURIComponent(staleIso));
+  if (!claimed) {
+    var fresh = null;
+    for (var waitI = 0; waitI < 8; waitI++) {
+      fresh = await offappFindById(match.id);
+      if (!fresh || fresh.status !== 'sent' || !fresh.accept_claimed_at) break;
+      await new Promise(function (resolve) { setTimeout(resolve, 500); });
+    }
+    if (fresh && fresh.status === 'accepted') return { status: 200, body: { ok: true, status: 'accepted', already: true } };
+    if (fresh && fresh.status === 'declined') return { status: 409, body: { ok: false, code: 'already_responded', status: 'declined' } };
+    if (fresh && fresh.status === 'cancelled') return { status: 410, body: { ok: false, code: 'cancelled' } };
+    return { status: 409, body: { ok: false, code: 'in_progress', message: 'We are already recording your answer. Please refresh this page in a moment.' } };
+  }
+  var release = async function () {
+    try { await offappPatchWhere(match.id, { accept_claimed_at: null }, 'status=eq.sent'); } catch (e) {}
+  };
+  var failed = function (status, body) { return release().then(function () { return { status: status, body: body }; }); };
+  var genericError = { ok: false, code: 'error', message: 'We could not record your answer just now. Please try again in a moment.' };
+
+  try {
+    // (a) the account. A brand-new account has no applications, so the cap
+    // below can only ever stop someone who already had one.
+    var acct = await offappFindOrCreateAccount(match);
+    if (!acct.ok) {
+      return await failed(502, { ok: false, code: 'account_error', message: 'We could not set this up just now. Please try again in a moment, or reply to our email and we will sort it out.' });
+    }
+    var userId = acct.userId;
+
+    var split = offappMatches.splitName(match.doctor_name);
+    var profile = { first_name: split.firstName, last_name: split.lastName, email: match.doctor_email };
+    if (!acct.created) {
+      var profRes = await supabaseDbRequest('user_profiles', 'select=first_name,last_name,email&user_id=eq.' + encodeURIComponent(userId) + '&limit=1');
+      var prof = (profRes.ok && Array.isArray(profRes.data) && profRes.data[0]) ? profRes.data[0] : null;
+      if (prof && (prof.first_name || prof.last_name)) profile = { first_name: prof.first_name || '', last_name: prof.last_name || '', email: prof.email || match.doctor_email };
+    }
+
+    // (c, read half) is there already an application for this doctor + role?
+    var exRes = await supabaseDbRequest('gp_applications', 'select=*&user_id=eq.' + encodeURIComponent(userId)
+      + '&career_role_id=eq.' + encodeURIComponent(String(match.career_role_id)) + '&limit=10');
+    if (!exRes.ok) return await failed(500, genericError);
+    var exRows = Array.isArray(exRes.data) ? exRes.data : [];
+    var liveRow = exRows.find(function (r) { return !offappApplicationIsClosed(r); }) || null;
+    if (exRows.length && !liveRow) {
+      return await failed(409, { ok: false, code: 'closed', message: 'An earlier application for this position was closed, so it cannot be reopened from this link. Reply to our email and we will help.' });
+    }
+
+    var appRow = null, linkedExisting = false, caseId = null;
+    if (liveRow && !careerRowIsPendingMatch(liveRow)) {
+      // Already applied for this very role: nothing to create, just link it.
+      appRow = liveRow; linkedExisting = true;
+    } else {
+      // (b) the cap, BEFORE any application write. Skipped for an account made
+      // a moment ago (it cannot have applications).
+      if (!acct.created) {
+        var capBlock = await careerApplicationCapBlock(userId, { context: 'match' });
+        if (capBlock) {
+          return await failed(capBlock.status, { ok: false, code: 'cap', error: capBlock.body.error, message: capBlock.body.message });
+        }
+      }
+      var pendingRow = liveRow;
+      if (!pendingRow) {
+        // (c, write half) the same shortlisted shape the Matching board
+        // inserts, but MASKED: origin 'ai_matched' + revealed false.
+        pendingRow = await atsInsertApplicationRow({
+          user_id: userId, career_role_id: jobRow.id,
+          provider_role_id: jobRow.provider_role_id || ('ats_' + atsLocalId('')),
+          status: 'shortlisted', ats_stage: 'shortlisted',
+          origin: 'ai_matched', revealed: false,
+          job_title: jobRow.title, practice_name: jobRow.practice_name || '',
+          match_score: null,
+          match_reasons: { reasons: [], _history: [] },
+          matched_by: match.created_by || '', matched_at: nowIso, match_expires_at: match.expires_at,
+          ats_notes: 'Came from an off-app match link (no app account at the time). Sent by ' + (match.created_by || 'staff')
+            + ' on ' + String(match.created_at || nowIso).slice(0, 10) + ', accepted by the doctor on ' + nowIso.slice(0, 10) + '.'
+        });
+        if (!pendingRow) return await failed(500, genericError);
+        await atsRecordStageEvent(pendingRow.id, '', 'shortlisted', match.created_by || '');
+      }
+      var accepted = await acceptShortlistedMatchRow(pendingRow, userId, match.doctor_email, profile);
+      appRow = accepted.updatedRow;
+      caseId = accepted.caseId || null;
+    }
+
+    // (d) record the acceptance on the match itself.
+    var donePatch = { status: 'accepted', responded_at: nowIso, user_id: userId, application_id: appRow.id };
+    var doneRow = await offappPatchWhere(match.id, donePatch, 'status=eq.sent');
+    if (!doneRow) doneRow = await offappPatchWhere(match.id, donePatch, 'status=eq.sent');
+    if (!doneRow) {
+      // The application exists and is the record that matters; the match row
+      // could not be stamped. A retry from the doctor links it (live row above).
+      console.error('[offapp-match] application', appRow.id, 'created but match', match.id, 'could not be marked accepted');
+    }
+    return {
+      status: 200,
+      body: { ok: true, status: 'accepted', accountCreated: !!acct.created },
+      done: { userId: userId, application: appRow, accountCreated: !!acct.created, linkedExisting: linkedExisting, caseId: caseId, profile: profile }
+    };
+  } catch (err) {
+    console.error('[offapp-match] accept failed:', err && err.message);
+    return await failed(500, genericError);
+  }
+}
+
+// Best-effort follow-ups once an acceptance is recorded. Awaited by the route
+// BEFORE it responds (Vercel freezes the function when the response is sent),
+// but nothing here may turn a recorded acceptance into an error.
+async function offappAfterAccept(match, jobRow, practiceRow, done) {
+  try { invalidateAdminDashboardCache(); } catch (e) {}
+  await offappConvertLead(match);
+
+  var names = atsJobDisplayNames(jobRow || {}, practiceRow || {});
+  var realPractice = names.practice || (jobRow && jobRow.practice_name) || 'the practice';
+  var realRole = names.role || (jobRow && jobRow.title) || 'GP role';
+  var doctorLabel = [done.profile.first_name || '', done.profile.last_name || ''].join(' ').trim() || match.doctor_name || match.doctor_email;
+
+  var hasCv = false;
+  if (!done.accountCreated) {
+    try { hasCv = !!(await atsGetDocFlagsProd(done.userId)).cv; } catch (e) { hasCv = false; }
+  }
+  try {
+    await offappOpsEmail(
+      'Off-app doctor accepted: ' + doctorLabel + ' for ' + realPractice,
+      doctorLabel + ' (' + match.doctor_email + (match.doctor_phone ? ', ' + match.doctor_phone : '') + ') said YES to the off-app match for "'
+      + realRole + '" at ' + realPractice + (names.group ? ' (' + names.group + ')' : '') + '.\n\n'
+      + (done.linkedExisting
+        ? 'They already had a live application for this role, so the link was attached to it. No new task was created.'
+        : 'A "Submit ' + doctorLabel + ' to practice" task is now on the dashboard.') + '\n\n'
+      + (hasCv
+        ? 'CV on file: yes.'
+        : 'CV on file: NO. Ask the doctor for their CV (the confirmation email asks them to reply with it) and file it from the candidate drawer, "Documents on file", before you submit them.') + '\n\n'
+      + (done.accountCreated
+        ? 'Account: created just now. They have been emailed a button to set their password.'
+        : 'Account: they already had a GP Link account under this email.') + '\n'
+      + 'The practice name is still hidden from this doctor (no ID check yet).\n\n'
+      + 'Application: ' + done.application.id + '\nMatched by: ' + (match.created_by || 'unknown')
+    );
+  } catch (e) {}
+
+  if (isEmailConfigured()) {
+    try {
+      var setUrl = done.accountCreated ? await offappMintPasswordSetupUrl(done.userId, match.doctor_email) : '';
+      var parts = offappMatches.buildAcceptEmail({
+        doctorName: match.doctor_name,
+        headline: offappHeadline(jobRow, practiceRow),
+        accountCreated: done.accountCreated,
+        setPasswordUrl: setUrl,
+        signinUrl: APP_BASE_URL + '/pages/signin'
+      });
+      var realNames = offappRealNames(jobRow, practiceRow);
+      var html = buildCareerEmailHtml({ title: parts.title, bodyHtml: parts.bodyHtml, ctaText: parts.ctaText, ctaUrl: parts.ctaUrl, footer: parts.footer });
+      var hay = (parts.subject + '\n' + parts.text + '\n' + html).toLowerCase();
+      if (realNames.some(function (n) { return hay.indexOf(n.toLowerCase()) !== -1; })) {
+        console.error('[offapp-match] accept confirmation NOT sent: a practice name survived the mask for match', match.id);
+      } else {
+        await sendEmail({ to: match.doctor_email, subject: parts.subject, html: html, text: parts.text, replyTo: OFFAPP_OPS_EMAIL });
+      }
+    } catch (e) { console.warn('[offapp-match] accept confirmation email failed (ignored):', e && e.message); }
+  }
+}
+
 async function handleApi(req, res, pathname) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
@@ -57947,6 +58481,134 @@ async function handleApi(req, res, pathname) {
   if (pathname === '/api/auth/logout' && req.method === 'POST') {
     clearSession(res, req);
     sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  // ── Off-app practice matches: the doctor's side (public, token in the URL) ─
+  // Reached from pages/practice-match.html. No session, no account. Every miss
+  // (no token, malformed, unknown) answers the SAME 404 so a near-miss token
+  // can never be told apart from a wrong one. Never returns the doctor's email
+  // or phone, and never the real practice name (see offappPublicJob).
+  if (pathname === '/api/public/practice-match' && req.method === 'GET') {
+    const pmIp = getClientIp(req);
+    const pmAllowed = await checkRateLimitWindow('practice-match-ip:' + pmIp, 60, 60 * 60 * 1000);
+    if (!pmAllowed) { sendJson(res, 429, { ok: false, message: 'Too many requests' }); return; }
+    const pmToken = String(new URL(req.url, 'http://localhost').searchParams.get('t') || '').trim();
+    const pmRow = await offappFindByToken(pmToken);
+    if (!pmRow) { sendJson(res, 404, { ok: false, code: 'not_found' }); return; }
+
+    let pmStatus = offappMatches.effectiveStatus(pmRow, Date.now());
+    const pmCtx = (await offappLoadJobContext([pmRow.career_role_id]))[String(pmRow.career_role_id)] || { job: null, practice: null };
+    const pmOpen = offappRoleIsOpen(pmCtx.job);
+    // 'filled' = the doctor has not answered yet but the role is no longer open.
+    if (pmStatus === 'sent' && !pmOpen) pmStatus = 'filled';
+    // The practice details are shown while the role is open, and afterwards
+    // only to a doctor who accepted it. Never on a cancelled link.
+    const pmShowJob = !!pmCtx.job && pmStatus !== 'cancelled' && (pmOpen || pmStatus === 'accepted');
+    const pmJob = pmShowJob ? offappPublicJob(pmCtx.job, pmCtx.practice) : null;
+
+    // Staff see "viewed" on the lead: stamp the first open once, the latest
+    // open every time, and count them. Awaited (a write fired after the
+    // response would be frozen with the function).
+    const pmNowIso = new Date().toISOString();
+    try {
+      await offappPatchWhere(pmRow.id, {
+        first_viewed_at: pmRow.first_viewed_at || pmNowIso,
+        last_viewed_at: pmNowIso,
+        view_count: Number(pmRow.view_count || 0) + 1
+      });
+    } catch (e) {}
+
+    sendJson(res, 200, {
+      ok: true,
+      match: {
+        status: pmStatus,
+        firstName: offappMatches.firstNameOf(pmRow.doctor_name),
+        note: pmStatus === 'cancelled' ? '' : String(pmRow.note || ''),
+        expiresAt: pmRow.expires_at || null
+      },
+      job: pmJob
+    }, { 'Cache-Control': 'no-store' });
+    return;
+  }
+
+  if (pathname === '/api/public/practice-match/respond' && req.method === 'POST') {
+    const prIp = getClientIp(req);
+    const prAllowed = await checkRateLimitWindow('practice-match-respond-ip:' + prIp, 30, 60 * 60 * 1000);
+    if (!prAllowed) { sendJson(res, 429, { ok: false, message: 'Too many requests' }); return; }
+    let prBody; try { prBody = await readJsonBody(req); } catch (e) { sendJson(res, 400, { ok: false, code: 'invalid', message: 'Invalid body.' }); return; }
+    const prAction = String((prBody && prBody.action) || '').trim().toLowerCase();
+    const prRow = await offappFindByToken(String((prBody && prBody.t) || '').trim());
+    if (!prRow) { sendJson(res, 404, { ok: false, code: 'not_found' }); return; }
+    if (prAction !== 'accept' && prAction !== 'decline') {
+      sendJson(res, 400, { ok: false, code: 'invalid', message: 'Choose Accept or Not for me.' });
+      return;
+    }
+
+    const prStatus = offappMatches.effectiveStatus(prRow, Date.now());
+    if (prStatus === 'cancelled') { sendJson(res, 410, { ok: false, code: 'cancelled', message: 'This link is no longer active.' }); return; }
+    if (prStatus === 'accepted' || prStatus === 'declined') {
+      if (prStatus === 'accepted' && prAction === 'accept') { sendJson(res, 200, { ok: true, status: 'accepted', already: true }); return; }
+      if (prStatus === 'declined' && prAction === 'decline') { sendJson(res, 200, { ok: true, status: 'declined', already: true }); return; }
+      sendJson(res, 409, { ok: false, code: 'already_responded', status: prStatus, message: 'You have already answered this one. Reply to our email if you would like to change your answer.' });
+      return;
+    }
+    if (prStatus === 'expired') {
+      sendJson(res, 410, { ok: false, code: 'expired', message: 'This link has expired. Reply to our email and we will send you a new one.' });
+      return;
+    }
+    const prCtx = (await offappLoadJobContext([prRow.career_role_id]))[String(prRow.career_role_id)] || { job: null, practice: null };
+    if (!offappRoleIsOpen(prCtx.job)) {
+      sendJson(res, 409, { ok: false, code: 'filled', message: 'This position is no longer open. We will be in touch about other practices that suit you.' });
+      return;
+    }
+    const prNames = atsJobDisplayNames(prCtx.job, prCtx.practice || {});
+    const prRealPractice = prNames.practice || prCtx.job.practice_name || 'the practice';
+    const prRealRole = prNames.role || prCtx.job.title || 'GP role';
+
+    if (prAction === 'decline') {
+      const prReason = offappMatches.cleanDeclineReason(sanitizeUserString(typeof prBody.reason === 'string' ? prBody.reason : '', 500));
+      const prStaleIso = new Date(Date.now() - offappMatches.ACCEPT_CLAIM_STALE_MS).toISOString();
+      const prDeclinePatch = { status: 'declined', responded_at: new Date().toISOString(), decline_reason: prReason || null };
+      // Not while an accept is being recorded for the same link.
+      let prDeclined = await offappPatchWhere(prRow.id, prDeclinePatch, 'status=eq.sent&accept_claimed_at=is.null',
+        function (r) { return r.status === 'sent' && !r.accept_claimed_at; });
+      if (!prDeclined) {
+        prDeclined = await offappPatchWhere(prRow.id, prDeclinePatch, 'status=eq.sent&accept_claimed_at=lt.' + encodeURIComponent(prStaleIso),
+          function (r) { return r.status === 'sent' && String(r.accept_claimed_at || '') < prStaleIso; });
+      }
+      if (!prDeclined) {
+        const prNow = await offappFindById(prRow.id);
+        const prNowStatus = prNow ? offappMatches.effectiveStatus(prNow, Date.now()) : '';
+        if (prNowStatus === 'declined') { sendJson(res, 200, { ok: true, status: 'declined', already: true }); return; }
+        if (prNowStatus === 'accepted' || (prNowStatus === 'sent' && prNow.accept_claimed_at)) {
+          sendJson(res, 409, { ok: false, code: 'already_responded', status: 'accepted', message: 'You have already answered this one. Reply to our email if you would like to change your answer.' });
+          return;
+        }
+        // Never report ok for a decline that was not recorded.
+        sendJson(res, 500, { ok: false, code: 'error', message: 'We could not record your answer just now. Please try again in a moment.' });
+        return;
+      }
+      try { invalidateAdminDashboardCache(); } catch (e) {}
+      // Awaited before responding: see the serverless note on offappAfterAccept.
+      await offappOpsEmail(
+        'Off-app doctor declined: ' + prRow.doctor_name + ' for ' + prRealPractice,
+        prRow.doctor_name + ' (' + prRow.doctor_email + (prRow.doctor_phone ? ', ' + prRow.doctor_phone : '') + ') said "Not for me" to the off-app match for "'
+        + prRealRole + '" at ' + prRealPractice + '.\n\n' + (prReason ? 'Reason: ' + prReason : 'No reason given.')
+        + '\n\nMatched by: ' + (prRow.created_by || 'unknown') + '\nMatch: ' + prRow.id
+      );
+      sendJson(res, 200, { ok: true, status: 'declined' });
+      return;
+    }
+
+    const prResult = await offappAcceptMatch(prRow, prCtx.job);
+    if (prResult.done) {
+      // Best-effort, and awaited BEFORE the response (Vercel freezes the
+      // function once it is sent). Cannot turn the acceptance into an error.
+      try { await offappAfterAccept(prRow, prCtx.job, prCtx.practice, prResult.done); }
+      catch (e) { console.error('[offapp-match] after-accept follow-ups failed (acceptance stands):', e && e.message); }
+    }
+    sendJson(res, prResult.status, prResult.body);
     return;
   }
 
@@ -90921,6 +91583,227 @@ Return ONLY valid JSON with no markdown formatting:
   // Re-send the match notification (email + WhatsApp + in-app + push) for a
   // live shortlisted row — the fix path when the first send failed (no email
   // key, provider outage) or the doctor says it never arrived.
+  // ── Off-app practice matches: staff side ──────────────────────────────────
+  // Match a doctor who has NO app account to up to 5 job openings and send
+  // them private, name-hidden practice links. Helpers + the owner masking rule
+  // live above handleApi (search "Off-app practice matches").
+  if (pathname === '/api/ats/offapp-matches' && req.method === 'POST') {
+    var ctxOM = requireAtsSession(req, res); if (!ctxOM) return;
+    var bodyOM; try { bodyOM = await readJsonBody(req); } catch (e) { sendJson(res, 400, { ok: false, code: 'invalid', message: 'Invalid body.' }); return; }
+    var omParsed = offappMatches.normaliseCreateBody(bodyOM);
+    if (!omParsed.ok) { sendJson(res, 400, { ok: false, code: omParsed.code, message: omParsed.message }); return; }
+    var omIn = omParsed.value;
+
+    // Fill any blank name / email / phone from the lead this came from.
+    var omDoctor = { name: omIn.name, email: omIn.email, phone: omIn.phone };
+    var omEnquiryId = null;
+    if (omIn.enquiryId) {
+      var omLead = await findSiteEnquiryById(omIn.enquiryId);
+      if (!omLead) { sendJson(res, 404, { ok: false, code: 'lead_not_found', message: 'That lead could not be found.' }); return; }
+      omEnquiryId = omLead.id;
+      if (!omDoctor.name) omDoctor.name = sanitizeUserString(String(omLead.name || ''), 160);
+      if (!omDoctor.email) omDoctor.email = String(omLead.email || '').trim().toLowerCase();
+      if (!omDoctor.phone) omDoctor.phone = String(omLead.phone || '').trim().slice(0, 32);
+    }
+    omDoctor.name = sanitizeUserString(omDoctor.name, 160);
+    omDoctor.email = String(omDoctor.email || '').trim().toLowerCase();
+    omDoctor.phone = normalizePhone(String(omDoctor.phone || '')) || '';
+    var omDoctorCheck = offappMatches.validateDoctor(omDoctor);
+    if (!omDoctorCheck.ok || !isValidEmail(omDoctor.email)) {
+      sendJson(res, 400, { ok: false, code: 'invalid', message: omDoctorCheck.message || 'A valid email address for the doctor is needed.' });
+      return;
+    }
+
+    // A doctor who already has an account goes through the normal Matching
+    // board, where they answer inside the app.
+    if (await getSupabaseUserIdByEmail(omDoctor.email)) {
+      sendJson(res, 409, { ok: false, code: 'has_account', message: 'This doctor already has a GP Link account. Use the Matching board or "Add candidate" on the job instead.' });
+      return;
+    }
+
+    var omJobCtx = await offappLoadJobContext(omIn.roleIds);
+    for (var omRi = 0; omRi < omIn.roleIds.length; omRi++) {
+      var omRoleCtx = omJobCtx[omIn.roleIds[omRi]];
+      if (!omRoleCtx || !offappRoleIsOpen(omRoleCtx.job)) {
+        sendJson(res, 422, { ok: false, code: 'role_not_open', career_role_id: omIn.roleIds[omRi], message: 'One of the chosen jobs is not open any more. Remove it and try again.' });
+        return;
+      }
+    }
+
+    // The note is typed freely by staff; the practice name must not ride out
+    // to the doctor inside it.
+    var omAllNames = [];
+    omIn.roleIds.forEach(function (rid) { omAllNames = omAllNames.concat(offappRealNames(omJobCtx[rid].job, omJobCtx[rid].practice)); });
+    var omNote = offappMatches.scrubNames(omIn.note, omAllNames);
+
+    var omNowMs = Date.now();
+    var omNowIso = new Date(omNowMs).toISOString();
+    var omExpiresAt = offappMatches.expiryIso(omNowMs, offappMatches.windowDays(process.env));
+    var omBatchId = crypto.randomUUID();
+    var omRows = [];      // one per requested role, in the order asked
+    var omReused = {};    // match id -> true
+    var omToInsert = [];
+    for (var omRj = 0; omRj < omIn.roleIds.length; omRj++) {
+      var omRoleId = omIn.roleIds[omRj];
+      var omJob = omJobCtx[omRoleId].job;
+      // A live (sent, unexpired) match for this doctor + role is REUSED with a
+      // fresh expiry: the doctor keeps one working link per practice.
+      var omPrior = await offappFindRows({ doctor_email: omDoctor.email, career_role_id: omJob.id, status: 'sent' }, 20);
+      if (omPrior === null) { sendJson(res, 502, { ok: false, code: 'db_error', message: 'Could not check for an existing match. Nothing was sent, please try again.' }); return; }
+      var omLive = omPrior.find(function (r) { return offappMatches.effectiveStatus(r, omNowMs) === 'sent'; }) || null;
+      if (omLive) {
+        var omReusePatch = { expires_at: omExpiresAt, doctor_name: omDoctor.name };
+        if (omDoctor.phone) omReusePatch.doctor_phone = omDoctor.phone;
+        if (omNote) omReusePatch.note = omNote;
+        if (omEnquiryId && !omLive.enquiry_id) omReusePatch.enquiry_id = omEnquiryId;
+        var omRefreshed = await offappPatchWhere(omLive.id, omReusePatch, 'status=eq.sent', function (r) { return r.status === 'sent'; });
+        omRows.push(omRefreshed || omLive);
+        omReused[(omRefreshed || omLive).id] = true;
+        continue;
+      }
+      var omNewRow = {
+        token: offappMatches.generateToken(),
+        batch_id: omBatchId,
+        enquiry_id: omEnquiryId,
+        doctor_name: omDoctor.name,
+        doctor_email: omDoctor.email,
+        doctor_phone: omDoctor.phone || null,
+        career_role_id: omJob.id,
+        note: omNote || null,
+        status: 'sent',
+        created_by: ctxOM.email || '',
+        expires_at: omExpiresAt,
+        view_count: 0,
+        metadata: {}
+      };
+      omToInsert.push({ index: omRows.length, row: omNewRow });
+      omRows.push(null);
+    }
+    if (omToInsert.length) {
+      var omInserted = await offappInsertRows(omToInsert.map(function (x) { return x.row; }));
+      if (!omInserted) { sendJson(res, 502, { ok: false, code: 'db_error', message: 'Could not save the match. Nothing was sent, please try again.' }); return; }
+      // Map back by token, never by array position.
+      omToInsert.forEach(function (x) {
+        omRows[x.index] = omInserted.find(function (r) { return r.token === x.row.token; }) || null;
+      });
+      if (omRows.some(function (r) { return !r; })) { sendJson(res, 502, { ok: false, code: 'db_error', message: 'Could not save the match. Nothing was sent, please try again.' }); return; }
+    }
+
+    var omEmail = { sent: false, reason: 'not_requested' };
+    if (omIn.sendEmail) {
+      omEmail = await offappSendInviteEmail(omDoctor, omRows, omJobCtx, omNote);
+      if (omEmail.sent) {
+        var omEmailAt = atsNowIso();
+        for (var omEi = 0; omEi < omRows.length; omEi++) {
+          var omStamped = await offappPatchWhere(omRows[omEi].id, { email_sent_at: omEmailAt });
+          if (omStamped) omRows[omEi] = omStamped; else omRows[omEi].email_sent_at = omEmailAt;
+        }
+      }
+    }
+    // WhatsApp: one message, for the first match only (the template carries
+    // one practice and one link).
+    var omWhatsapp = { sent: false, reason: 'not_requested' };
+    if (omIn.sendWhatsapp) {
+      omWhatsapp = await offappSendInviteWhatsApp(omDoctor, omRows[0], omJobCtx);
+      if (omWhatsapp.sent) {
+        var omWaAt = atsNowIso();
+        var omWaStamped = await offappPatchWhere(omRows[0].id, { whatsapp_sent_at: omWaAt });
+        if (omWaStamped) omRows[0] = omWaStamped; else omRows[0].whatsapp_sent_at = omWaAt;
+      }
+    }
+
+    var omViews = omRows.map(function (r) { return Object.assign(offappStaffView(r, omJobCtx), { reused: !!omReused[r.id] }); });
+    var omShareText = offappMatches.buildShareText({
+      doctorName: omDoctor.name,
+      items: omViews.map(function (v) { return { headline: v.masked_title, link: v.link }; }),
+      expiresAt: omRows.map(function (r) { return r.expires_at; }).filter(Boolean).sort()[0] || ''
+    });
+    try {
+      await logAdminAction(req, ctxOM, 'offapp_match_created', {
+        targetType: 'offapp_match', targetId: omRows[0].id,
+        detail: { doctor_email: omDoctor.email, enquiry_id: omEnquiryId, match_ids: omRows.map(function (r) { return r.id; }), career_role_ids: omIn.roleIds, reused: Object.keys(omReused).length, email: omEmail, whatsapp: omWhatsapp }
+      });
+    } catch (e) {}
+    sendJson(res, 200, { ok: true, doctor: omDoctor, matches: omViews, email: omEmail, whatsapp: omWhatsapp, share_text: omShareText });
+    return;
+  }
+
+  if (pathname === '/api/ats/offapp-matches' && req.method === 'GET') {
+    var ctxOL = requireAtsSession(req, res); if (!ctxOL) return;
+    var olParams = new URL(req.url, 'http://localhost').searchParams;
+    var olEnquiry = String(olParams.get('enquiry_id') || '').trim().toLowerCase();
+    var olEmail = String(olParams.get('email') || '').trim().toLowerCase();
+    var olStatus = String(olParams.get('status') || '').trim().toLowerCase();
+    var olLimit = parseInt(olParams.get('limit') || '', 10);
+    if (!Number.isFinite(olLimit) || olLimit <= 0) olLimit = 100;
+    olLimit = Math.min(olLimit, 500);
+    if (olEnquiry && !offappMatches.isUuid(olEnquiry)) { sendJson(res, 200, { ok: true, matches: [] }); return; }
+    // 'expired' is worked out from the clock, so a status filter is applied
+    // after the read rather than in the query.
+    var olRows = await offappFindRows({ enquiry_id: olEnquiry, doctor_email: olEmail }, olStatus ? 500 : olLimit);
+    if (olRows === null) { sendJson(res, 502, { ok: false, code: 'db_error', message: 'Could not load the matches.' }); return; }
+    var olNowMs = Date.now();
+    if (olStatus) olRows = olRows.filter(function (r) { return offappMatches.effectiveStatus(r, olNowMs) === olStatus; }).slice(0, olLimit);
+    var olJobCtx = await offappLoadJobContext(olRows.map(function (r) { return r.career_role_id; }));
+    sendJson(res, 200, { ok: true, matches: olRows.map(function (r) { return offappStaffView(r, olJobCtx); }) });
+    return;
+  }
+
+  if (pathname === '/api/ats/offapp-matches/action' && req.method === 'POST') {
+    var ctxOA = requireAtsSession(req, res); if (!ctxOA) return;
+    var bodyOA; try { bodyOA = await readJsonBody(req); } catch (e) { sendJson(res, 400, { ok: false, code: 'invalid', message: 'Invalid body.' }); return; }
+    var oaId = String((bodyOA && bodyOA.id) || '').trim();
+    var oaAction = String((bodyOA && bodyOA.action) || '').trim().toLowerCase();
+    if (!oaId || ['cancel', 'resend', 'extend'].indexOf(oaAction) === -1) {
+      sendJson(res, 400, { ok: false, code: 'invalid', message: 'id and an action (cancel, resend or extend) are required.' });
+      return;
+    }
+    var oaRow = await offappFindById(oaId);
+    if (!oaRow) { sendJson(res, 404, { ok: false, code: 'not_found', message: 'Match not found.' }); return; }
+    var oaStatus = offappMatches.effectiveStatus(oaRow, Date.now());
+    if (oaStatus !== 'sent' && oaStatus !== 'expired') {
+      sendJson(res, 409, { ok: false, code: 'not_open', status: oaStatus, message: 'The doctor has already answered this match, or it was cancelled, so it cannot be changed.' });
+      return;
+    }
+    var oaJobCtx = await offappLoadJobContext([oaRow.career_role_id]);
+    var oaSentOnly = function (r) { return r.status === 'sent'; };
+    var oaEmail = { sent: false, reason: 'not_requested' };
+    var oaUpdated = null;
+    var oaFreshExpiry = offappMatches.expiryIso(Date.now(), offappMatches.windowDays(process.env));
+
+    if (oaAction === 'cancel') {
+      oaUpdated = await offappPatchWhere(oaRow.id, { status: 'cancelled' }, 'status=eq.sent', oaSentOnly);
+    } else if (oaAction === 'extend') {
+      oaUpdated = await offappPatchWhere(oaRow.id, { expires_at: oaFreshExpiry }, 'status=eq.sent', oaSentOnly);
+    } else {
+      var oaCtx = oaJobCtx[String(oaRow.career_role_id)];
+      if (!oaCtx || !offappRoleIsOpen(oaCtx.job)) {
+        sendJson(res, 422, { ok: false, code: 'role_not_open', career_role_id: oaRow.career_role_id, message: 'This job is not open any more, so the link was not sent again.' });
+        return;
+      }
+      // An expired link is no use to the doctor: give it a fresh window first.
+      oaUpdated = oaStatus === 'expired'
+        ? await offappPatchWhere(oaRow.id, { expires_at: oaFreshExpiry }, 'status=eq.sent', oaSentOnly)
+        : oaRow;
+      if (oaUpdated) {
+        oaEmail = await offappSendInviteEmail({ name: oaUpdated.doctor_name, email: oaUpdated.doctor_email }, [oaUpdated], oaJobCtx, oaUpdated.note || '');
+        if (oaEmail.sent) {
+          var oaStampAt = atsNowIso();
+          var oaStamped = await offappPatchWhere(oaUpdated.id, { email_sent_at: oaStampAt });
+          if (oaStamped) oaUpdated = oaStamped; else oaUpdated.email_sent_at = oaStampAt;
+        }
+      }
+    }
+    if (!oaUpdated) {
+      // The doctor answered (or someone else cancelled) between the read and the write.
+      sendJson(res, 409, { ok: false, code: 'not_open', message: 'This match changed while you were working on it. Refresh and try again.' });
+      return;
+    }
+    try { await logAdminAction(req, ctxOA, 'offapp_match_' + oaAction, { targetType: 'offapp_match', targetId: oaRow.id, detail: { doctor_email: oaRow.doctor_email, career_role_id: oaRow.career_role_id, email: oaEmail } }); } catch (e) {}
+    sendJson(res, 200, { ok: true, match: offappStaffView(oaUpdated, oaJobCtx), email: oaEmail });
+    return;
+  }
+
   if (pathname === '/api/ats/matching/resend' && req.method === 'POST') {
     var ctxMR = requireAtsSession(req, res); if (!ctxMR) return;
     var bodyMR; try { bodyMR = await readJsonBody(req); } catch (e) { sendJson(res, 400, { ok: false, message: 'Invalid body.' }); return; }
@@ -95062,6 +95945,10 @@ async function handleRequestInner(req, res) {
     // email's Approve / Turn down buttons — token-authed in the URL, no
     // session. Same exemption shape as practice-intake.html above.
     pathname === '/pages/practice-decision.html' ||
+    // Off-app practice match (2026-12-14): the name-hidden practice page a
+    // doctor WITHOUT an account opens from their private link. Token-authed in
+    // the URL (?t= sent to /api/public/practice-match), no session.
+    pathname === '/pages/practice-match.html' ||
     // Task 10: public extend-offer / decline landing page reached from the
     // post-interview decision email's links — token-authed in the URL (its
     // own fetches carry ?token= to /api/practice/offer/*), no session. Same
@@ -95092,6 +95979,12 @@ async function handleRequestInner(req, res) {
     pathname.startsWith('/media/images/') ||
     pathname.startsWith('/media/videos/') ||
     pathname === '/favicon.ico';
+
+  // A private link, never a search result: on EVERY host, including the real
+  // marketing host (which is otherwise the one host allowed to be indexed).
+  if (pathname === '/pages/practice-match.html') {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  }
 
   if (shouldProtectPath(pathname) && !session && !adminSession) {
     res.writeHead(302, { Location: buildSigninRedirect(url) });

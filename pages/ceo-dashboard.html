@@ -9337,13 +9337,16 @@
        targeted SWR invalidation, in-place post-action refreshes, CSV export
        via fetch, bottom-right reload notice — see tests/ceo-dashboard-perf.test.js. -->
   <script src="/js/ceo-ats-shared.js?v=20261029b"></script>
+  <!-- 2026-12-14: "Doctors not on the app" (off-app practice matches). Must load after
+       ceo-ats-shared.js and before ceo-ats-matching.js / ceo-ats-leads.js, which call window.ATSOffapp. -->
+  <script src="/js/ceo-ats-offapp.js?v=20261214a"></script>
   <script src="/js/ats-job-view-links.js?v=20260711a"></script>
   <script src="/js/ceo-ats-candidates.js?v=20261129a"></script>
   <script src="/js/ceo-ats-jobs.js?v=20261029b"></script>
   <script src="/js/ceo-ats-practices.js?v=20261029b"></script>
   <script src="/js/ceo-ats-meetings.js?v=20261029b"></script>
-  <script src="/js/ceo-ats-matching.js?v=20261029b"></script>
-  <script src="/js/ceo-ats-leads.js?v=20261129a"></script>
+  <script src="/js/ceo-ats-matching.js?v=20261214a"></script>
+  <script src="/js/ceo-ats-leads.js?v=20261214a"></script>
   <script src="/js/ceo-ats-contracts.js?v=20261209a"></script>
   <!-- 2026-11-05: the Overview master tab. ceo-ats-leads.js bumped with it (gains window.CeoLeads.open). -->
   <script src="/js/ceo-overview.js?v=20261210a"></script>

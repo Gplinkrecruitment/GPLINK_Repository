@@ -1019,6 +1019,9 @@
 
     panel.innerHTML =
       '<div class="ats-section-head"><div><h2>Matching</h2><p>Every open position and every GP, ranked and ready to shortlist — review, then send.</p></div></div>' +
+      // "Doctors not on the app" (js/ceo-ats-offapp.js): a collapsed bar. That
+      // module owns its own document-level listener, nothing is wired here.
+      '<div id="atsOffappPanel"></div>' +
       mbKpisHtml(kpis, state.filters) +
       mbFlipHtml(state.direction) +
       mbFilterChipsHtml(state.direction, allRows, state.filters) +
@@ -1027,6 +1030,7 @@
       '<div class="ats-mb-rows">' + rowsHtml + '</div>' +
       emptyMsg + filledSection +
       (showMore ? '<button type="button" class="ats-btn ats-btn-ghost" data-mb-show-more="1">Show more</button>' : '');
+    if (window.ATSOffapp) window.ATSOffapp.renderPanel(document.getElementById('atsOffappPanel'));
 
     if (searchFocused) {
       var input = panel.querySelector('[data-mb-search]');
