@@ -8376,7 +8376,7 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
             +'<div class="ops-email-field"><span class="ops-email-label">To:</span><input data-oreply-to="'+esc(atid)+'" value="'+esc(dr.to||'')+'" style="width:100%"/></div>'
             +'<div class="ops-email-field"><span class="ops-email-label">CC:</span><input data-oreply-cc="'+esc(atid)+'" value="'+esc(dr.cc||'')+'" style="width:100%"/></div>'
             +'<div class="ops-email-field"><span class="ops-email-label">Subject:</span><input data-oreply-subject="'+esc(atid)+'" value="'+esc(dr.subject||'')+'" style="width:100%"/></div>'
-            +'<div style="font-size:11px;color:var(--muted);margin:4px 0;">'+(dr.mode==='reply'?(dr.threaded?'Sent as a reply on the original AHPRA thread':'Sent as a new email (the original AHPRA email was not found)'):dr.statement?'✉️ The practice’s statement is written into the email body (nothing to attach) · sent as a reply on the AHPRA thread':'📎 '+esc(dr.file_name||'the uploaded document')+' will be attached · sent as a reply on the AHPRA thread')+'</div>'
+            +'<div style="font-size:11px;color:var(--muted);margin:4px 0;">'+(dr.mode==='reply'?(dr.threaded?'Sent as a reply on the original AHPRA thread':'Sent as a new email (the original AHPRA email was not found)'):dr.statement?'✉️ The practice’s statement is written into the email body (nothing to attach) · sent as a reply on the AHPRA thread':'📎 '+esc(dr.file_name||'the uploaded document')+' will be attached'+(dr.flattened?' (flattened, so the ticks and answers show in every viewer)':'')+' · sent as a reply on the AHPRA thread'+(dr.cc_locked?' · the doctor is always copied in':''))+'</div>'
             +'<div data-oreply-body="'+esc(atid)+'" contenteditable="true" style="min-height:120px;border:1px solid var(--border);border-radius:8px;padding:8px;background:#fff;font-size:13px;">'+(dr.bodyHtml||'')+'</div>'
             +'<div data-oreply-err="'+esc(atid)+'" style="display:none;margin-top:8px;font-size:12px;font-weight:600;color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:6px 9px;"></div>'
             +'<div style="margin-top:8px;text-align:right;"><button type="button" data-oreply-send="'+esc(atid)+'" style="background:#16a34a;color:#fff;border:none;padding:8px 16px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer;">Send to AHPRA officer</button></div>';
@@ -11880,11 +11880,33 @@ body.gp-mobile #mainLayout.detail-open .detail-panel{display:block}
       closePdfEditor();
       var skipped = Array.isArray(res.skipped) ? res.skipped.length : 0;
       // cleared: an empty save on an AHPRA item removed its amended copy (the original stays).
+      var toOfficer = source.src === 's80_item' && !res.cleared;
       toast(res.cleared ? 'Amended copy removed. The original is kept.'
-        : 'Saved. The original is kept.' + (skipped ? ' ' + skipped + (skipped === 1 ? ' field' : ' fields') + ' could not be changed.' : ''));
-      Promise.resolve(loadAll(true)).then(function () { _formEditorRefreshSource(source); }).catch(function () {});
+        : 'Saved. The original is kept.' + (skipped ? ' ' + skipped + (skipped === 1 ? ' field' : ' fields') + ' could not be changed.' : '')
+          + (toOfficer ? ' Check the email to the AHPRA officer below, then send it.' : ''));
+      Promise.resolve(loadAll(true)).then(function () {
+        _formEditorRefreshSource(source);
+        if (toOfficer) _formEditorOpenOfficerEmail(source.task_id, 0);
+      }).catch(function () {});
     }
   });
+  // An amended AHPRA form is saved to be sent: open the email to the officer straight away (the
+  // officer in To, the doctor in CC, the flattened form attached) so the next click is Send. The
+  // card is redrawn after the save, so wait for its button to exist.
+  function _formEditorOpenOfficerEmail(taskId, attempt) {
+    if (!taskId) return;
+    var btn = null;
+    document.querySelectorAll('[data-s80-officer-accept]').forEach(function (b) {
+      if (!btn && b.getAttribute('data-s80-officer-accept') === String(taskId)) btn = b;
+    });
+    var box = document.getElementById('s80OfficerComposer_' + taskId);
+    if (btn && box) {
+      if (box.style.display === 'none') btn.click();
+      try { box.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+      return;
+    }
+    if (attempt < 10) setTimeout(function () { _formEditorOpenOfficerEmail(taskId, attempt + 1); }, 300);
+  }
   window.openFormEditor = openFormEditor;
 
   function _viewSppaDoc(docId) {

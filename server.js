@@ -2196,6 +2196,13 @@ async function getRecordedWebhookEvent(provider, eventId) {
 async function deliverToMyDocuments(userId, caseId, docKey, fileName, buffer, mimeType, opts) {
   const results = { userDoc: null, driveFile: null, storagePath: null, stored: false };
   const _mime = mimeType || 'application/pdf';
+  // The doctor uploads her SPPA-00 to AHPRA from here, so it is filed flattened (see
+  // flattenPdfForSending). If it cannot be flattened it is still delivered as it is.
+  if (docKey === 'sppa_00') {
+    const _flat = await flattenPdfForSending(buffer, _mime, 'sppa_00 delivery');
+    buffer = _flat.buffer;
+    results.flattened = _flat.changed ? _flat.flattened : null;
+  }
   const _size = (buffer && buffer.length) || 0;
 
   // 1. Durable copy first.
@@ -3989,7 +3996,10 @@ function buildGmailAuthDiagnostic(reason, keyInfo, err) {
   ].join('/'));
   return parts.join('; ');
 }
+// Tests only (via __testUtils.setGmailClientForTests): a fake Gmail client for every mailbox.
+let _gmailTestClient = null;
 async function getGmailClient(userEmail) {
+  if (_gmailTestClient) return _gmailTestClient;
   if (_gmailClients[userEmail]) return _gmailClients[userEmail];
   if (!isGmailConfigured()) return null;
   var { google } = require('googleapis');
@@ -10566,6 +10576,31 @@ async function downloadGpDocument(userId, key) {
     if (dl && dl.buffer && dl.buffer.length) return Object.assign({}, c, { buffer: dl.buffer, mimeType: dl.mimeType });
   }
   return null;
+}
+
+// ── Flatten a form before it leaves us ─────────────────────────────────────────
+// A filled PDF form keeps its ticks, typed answers and stamped signatures in a layer on top of the
+// page. AHPRA's system did not show that layer on Dr Akkas's SPPA-00 ("does not show any tick boxes
+// crossed/checked"), and macOS Preview hid its dates. Flattening draws the layer into the page so
+// every reader sees the same form. Used on the copy that goes to the AHPRA officer and on the copy
+// filed in the doctor's documents (the one she uploads to AHPRA herself).
+// Returns { buffer, flattened, changed, error }. Never throws: on a failure the buffer is the one
+// passed in and error says why, so the caller decides whether to stop or carry on.
+async function flattenPdfForSending(buffer, mimeType, label) {
+  const out = { buffer: buffer, flattened: 0, changed: false, error: null };
+  if (!buffer || !buffer.length) return out;
+  if (mimeType && !/pdf/i.test(String(mimeType)) && !pdfFormEdit.isPdfBuffer(buffer)) return out;
+  if (!pdfFormEdit.isPdfBuffer(buffer)) return out;
+  try {
+    const r = await pdfFormEdit.flattenPdf(buffer);
+    out.buffer = r.buffer;
+    out.flattened = r.flattened;
+    out.changed = r.changed;
+  } catch (e) {
+    out.error = (e && (e.code || e.message)) || 'unknown';
+    console.error('[Flatten] could not flatten ' + (label || 'a PDF') + ':', out.error);
+  }
+  return out;
 }
 
 // ── Dashboard form editor (any stored PDF) ─────────────────────────────────────
@@ -78087,7 +78122,9 @@ Return ONLY valid JSON with no markdown formatting:
     // escapeHtml doesn't exist in this file — inline escape for the plain-text-to-HTML body conversion.
     var _drEsc = function (s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); };
     var drBodyHtml = drBody.split('\n').map(function (ln) { return _drEsc(ln); }).join('<br>');
-    sendJson(res, 200, { ok: true, to: drOfficer, cc: drGpEmail, subject: drSubject, bodyHtml: drBodyHtml, file_name: drStatement ? '' : ((drMeta.upload && drMeta.upload.file_name) || ''), statement: !!drStatement });
+    var drTeamEdit = !!(drMeta.upload && drMeta.upload.kind === 'team_edit');
+    sendJson(res, 200, { ok: true, to: drOfficer, cc: drGpEmail, subject: drSubject, bodyHtml: drBodyHtml, file_name: drStatement ? '' : ((drMeta.upload && drMeta.upload.file_name) || ''), statement: !!drStatement,
+      flattened: drTeamEdit, cc_locked: drTeamEdit });
     return;
   }
 
@@ -78149,6 +78186,32 @@ Return ONLY valid JSON with no markdown formatting:
       orDl = await supabaseStorageDownloadObject(orUp.storage_bucket || SUPABASE_DOCUMENT_BUCKET, orUp.storage_path);
       if (!orDl || !orDl.buffer) { sendJson(res, 502, { ok: false, message: 'Could not read the uploaded file.' }); return; }
     }
+    // Whatever goes to the regulator goes FLATTENED: a fillable form's ticks and typed answers sit
+    // in a layer AHPRA's system has failed to show. A copy the team amended must not go out
+    // unflattened (that is the fault being corrected); anyone else's upload is sent as it is if it
+    // cannot be flattened.
+    var orAttachBuffer = orDl ? orDl.buffer : null;
+    var orFlattened = null;
+    if (orAttachBuffer) {
+      var orFlat = await flattenPdfForSending(orAttachBuffer, orUp.mime_type || orDl.mimeType, 'officer reply ' + orTaskId);
+      if (orFlat.error && orUp.kind === 'team_edit') {
+        sendJson(res, 502, { ok: false, message: 'The amended form could not be flattened (made safe for every viewer), so it was not sent. Open it with "Edit again", save, and send again.' }); return;
+      }
+      orAttachBuffer = orFlat.buffer;
+      if (orFlat.changed) orFlattened = orFlat.flattened;
+    }
+    // A form the team amended always copies in the doctor: it is her application and her form.
+    var orCcFinal = orCc;
+    if (orUp.kind === 'team_edit') {
+      try {
+        var orGpCase = await fetchCaseAssignmentById(orTask.case_id);
+        var orGpProf = (orGpCase && orGpCase.user_id) ? await supabaseDbRequest('user_profiles', 'select=email&user_id=eq.' + encodeURIComponent(orGpCase.user_id) + '&limit=1') : null;
+        var orGpEmail = (orGpProf && orGpProf.ok && Array.isArray(orGpProf.data) && orGpProf.data[0] && orGpProf.data[0].email) ? String(orGpProf.data[0].email).trim() : '';
+        if (orGpEmail && (orTo + ',' + orCc).toLowerCase().indexOf(orGpEmail.toLowerCase()) < 0) {
+          orCcFinal = orCc ? (orCc + ', ' + orGpEmail) : orGpEmail;
+        }
+      } catch (e) { console.error('[AHPRA] could not confirm the doctor is copied in:', e && e.message); }
+    }
     // Threading: reply on the original officer email (its inbound task_message carries the RFC822 id).
     var orInbound = await supabaseDbRequest('task_messages', 'select=rfc822_message_id,rfc822_references,subject,gmail_thread_id&task_id=eq.' + encodeURIComponent(orTaskId) + '&direction=eq.inbound&order=created_at.asc&limit=1');
     var orMsg = (orInbound.ok && Array.isArray(orInbound.data) && orInbound.data[0]) ? orInbound.data[0] : {};
@@ -78167,10 +78230,10 @@ Return ONLY valid JSON with no markdown formatting:
     var orSender = await resolveCaseSenderInfo(orTask.case_id);
     var orSentSubject = orSubject || 'Re: Notice to provide further information under section 80(1)(b)';
     var sendResult = await sendGmailEmail({
-      from: orSender.from, fromName: orSender.fromName, to: orTo, cc: orCc || undefined,
+      from: orSender.from, fromName: orSender.fromName, to: orTo, cc: orCcFinal || undefined,
       subject: orSentSubject,
       bodyHtml: orBodyHtml, threadId: orThreadId || undefined, inReplyTo: orInReplyTo || undefined, references: orReferences || undefined,
-      attachments: orIsStatement ? undefined : [{ filename: orUp.file_name || 'document', mimeType: orUp.mime_type || orDl.mimeType || 'application/octet-stream', content: orDl.buffer.toString('base64') }],
+      attachments: orIsStatement ? undefined : [{ filename: orUp.file_name || 'document', mimeType: orUp.mime_type || orDl.mimeType || 'application/octet-stream', content: orAttachBuffer.toString('base64') }],
       caseId: orTask.case_id
     });
     if (!sendResult || !sendResult.ok) { sendJson(res, 502, { ok: false, message: 'Email send failed.' }); return; }
@@ -78179,18 +78242,18 @@ Return ONLY valid JSON with no markdown formatting:
     orMeta.upload = orUp;
     await supabaseDbRequest('registration_tasks', 'id=eq.' + encodeURIComponent(orTaskId), { method: 'PATCH', body: { status: 'completed', completed_at: new Date().toISOString(), completed_by: adminCtx.email, metadata: orMeta, updated_at: new Date().toISOString() } });
     try {
-      await supabaseDbRequest('task_messages', '', { method: 'POST', body: [{ task_id: orTaskId, case_id: orTask.case_id, direction: 'outbound', channel: 'email', sender: orSender.from, recipient: orTo, cc: orCc || null, subject: orSentSubject, body_text: stripRemainingHtmlTags(orBodyHtml.replace(/<br\s*\/?>/gi, '\n'), ''), gmail_thread_id: sendResult.threadId || orThreadId || null, rfc822_message_id: sendResult.rfc822MessageId || null, created_at: new Date().toISOString() }] });
+      await supabaseDbRequest('task_messages', '', { method: 'POST', body: [{ task_id: orTaskId, case_id: orTask.case_id, direction: 'outbound', channel: 'email', sender: orSender.from, recipient: orTo, cc: orCcFinal || null, subject: orSentSubject, body_text: stripRemainingHtmlTags(orBodyHtml.replace(/<br\s*\/?>/gi, '\n'), ''), gmail_thread_id: sendResult.threadId || orThreadId || null, rfc822_message_id: sendResult.rfc822MessageId || null, created_at: new Date().toISOString() }] });
     } catch (e) { /* non-critical */ }
-    await _logCaseEvent(orTask.case_id, orTaskId, 'completed', 'AHPRA item sent to officer', (orIsStatement ? 'The practice\'s emailed statement (in the body)' : (orUp.file_name || 'document')) + ' emailed to ' + orTo, adminCtx.email);
+    await _logCaseEvent(orTask.case_id, orTaskId, 'completed', 'AHPRA item sent to officer', (orIsStatement ? 'The practice\'s emailed statement (in the body)' : (orUp.file_name || 'document')) + ' emailed to ' + orTo + (orCcFinal ? ' (copied to ' + orCcFinal + ')' : '') + (orFlattened != null ? '. Sent flattened, so the ticks and answers show in every viewer.' : ''), adminCtx.email);
     // An SPPA-00 the team amended in the dashboard editor is now what AHPRA holds: make it the
     // doctor's SPPA-00 too. Best effort; the officer already has it, so this never fails the send.
     if (!orIsStatement && orUp.kind === 'team_edit' && orMeta.edited_form && orMeta.edited_form.doc_key === 'sppa_00' && orDl && orDl.buffer) {
-      try { await _fileSentAmendedSppa(orTask.case_id, orTaskId, orDl.buffer, adminCtx.email); }
+      try { await _fileSentAmendedSppa(orTask.case_id, orTaskId, orAttachBuffer, adminCtx.email); }
       catch (e) { console.error('[AHPRA] filing the sent amended SPPA-00 failed:', e && e.message); }
     }
     try { await _maybeCreateS80CombinedReplies(orTask.case_id, { bundleId: orMeta.bundle_id || undefined }); }
     catch (e) { console.error('[AHPRA] reply check after officer send failed:', e && e.message); }
-    sendJson(res, 200, { ok: true, sent: true });
+    sendJson(res, 200, { ok: true, sent: true, cc: orCcFinal || '', flattened: orFlattened != null });
     return;
   }
 
@@ -81535,8 +81598,20 @@ Return ONLY valid JSON with no markdown formatting:
     if (!fsResult.amended && !fsResult.marked) {
       sendJson(res, 422, { ok: false, message: 'None of the changes could be applied to this file, so nothing was saved.', skipped: fsSkipped }); return;
     }
-    const fsBuf = fsResult.buffer;
+    let fsBuf = fsResult.buffer;
     const fsLogMeta = { src: fsCtx.src, amended: fsResult.amended, marked: fsResult.marked, skipped: fsSkipped.slice(0, 50) };
+    // An AHPRA item's amended copy is what the officer receives, and a doctor's documents slot is
+    // what the doctor downloads and uploads to AHPRA: both are stored FLATTENED, so the ticks and
+    // typed answers are part of the page and cannot go missing in someone else's viewer. A file on
+    // a task card stays fillable: the practice or the doctor may still have to complete it.
+    if (fsCtx.src === 's80_item' || fsCtx.src === 'gp_document') {
+      const fsFlat = await flattenPdfForSending(fsBuf, 'application/pdf', fsCtx.src + ' save');
+      if (fsFlat.error) {
+        sendJson(res, 500, { ok: false, message: 'The changes were applied but the form could not be flattened (made safe for every viewer), so nothing was saved. Please try again.' }); return;
+      }
+      fsBuf = fsFlat.buffer;
+      fsLogMeta.flattened = fsFlat.flattened;
+    }
     let fsSaved;
 
     if (fsCtx.src === 'task_document') {
@@ -81585,7 +81660,7 @@ Return ONLY valid JSON with no markdown formatting:
       fsMeta.upload = {
         file_name: FORM_EDITOR_S80_FILE_NAME, storage_path: fsPath, storage_bucket: SUPABASE_DOCUMENT_BUCKET,
         mime_type: 'application/pdf', file_size: fsBuf.length, status: 'under_review', reject_reason: '',
-        uploaded_at: fsNow, kind: 'team_edit', edited_by: fsAdmin.email, country: fsCountry
+        uploaded_at: fsNow, kind: 'team_edit', edited_by: fsAdmin.email, country: fsCountry, flattened: true
       };
       // Replaced, not merged: the body is the full set relative to the original. A field the form
       // does not have is dropped so it is not re-offered next time.
@@ -81606,7 +81681,8 @@ Return ONLY valid JSON with no markdown formatting:
     if (fsCtx.caseId) {
       try {
         await _logCaseEvent(fsCtx.caseId, fsCtx.taskId || null, 'note', 'Form edited in the dashboard',
-          fsSaved.file_name + ': ' + fsResult.amended + ' field(s) changed, ' + fsResult.marked + ' mark(s) added. The original is kept.',
+          fsSaved.file_name + ': ' + fsResult.amended + ' field(s) changed, ' + fsResult.marked + ' mark(s) added.'
+            + (fsLogMeta.flattened != null ? ' Saved flattened, so every viewer shows the ticks and answers.' : '') + ' The original is kept.',
           fsAdmin.email, fsLogMeta);
       } catch (e) { console.error('[FormEditor] timeline log failed:', e && e.message); }
     }
@@ -97371,6 +97447,9 @@ module.exports.__testUtils = {
   _resolveS80ItemsFromOfficerEmail,
   _maybeCreateS80CombinedReplies,
   _fileSentAmendedSppa,
+  flattenPdfForSending,
+  setGmailClientForTests: (client) => { _gmailTestClient = client || null; },
+  deliverToMyDocuments,
   resolveCareerContractTermsFromStorage,
   parseEmailListWithNames,
   isOurOwnAddress,

@@ -422,3 +422,136 @@ describe('bad input', () => {
     expect(isPdfBuffer(res.buffer)).toBe(true);
   });
 });
+
+// ── Flattening ────────────────────────────────────────────────────────────────────────────────
+// AHPRA wrote that Dr Akkas's SPPA-00 "does not show any tick boxes crossed/checked". Every tick
+// was on the form, but only as a field state in the fillable layer, which AHPRA's system did not
+// draw (and macOS Preview hid her dates the same way). A flattened copy has no such layer: what a
+// viewer would have drawn is part of the page.
+describe('flattenPdf', () => {
+  const { flattenPdf } = require('../lib/pdf-form-edit.js');
+
+  function annotSubtypes(doc, i) {
+    const an = doc.getPages()[i].node.Annots();
+    const out = [];
+    for (let k = 0; an && k < an.size(); k++) out.push(an.lookup(k).lookup(PDFName.of('Subtype')).decodeText());
+    return out;
+  }
+  function flatDrawings(doc, i) {
+    const res = doc.getPages()[i].node.Resources();
+    const xo = res && res.lookup(PDFName.of('XObject'));
+    return xo ? xo.keys().map((k) => k.decodeText()).filter((k) => /^GPFlat/.test(k)) : [];
+  }
+
+  it('bakes every field into the page and removes the fillable layer', async () => {
+    const buf = await buildForm({ checked: true, choice: 'B' });
+    const r = await flattenPdf(buf);
+    expect(r.changed).toBe(true);
+    expect(r.flattened).toBeGreaterThanOrEqual(6); // 2 text, 1 box, 2 radios, 1 dropdown
+    expect(await listFormFields(r.buffer)).toEqual([]);
+    const doc = await PDFDocument.load(r.buffer);
+    expect(doc.catalog.get(PDFName.of('AcroForm'))).toBeUndefined();
+    expect(annotSubtypes(doc, 0)).toEqual([]);
+    const names = flatDrawings(doc, 0);
+    expect(names.length).toBe(r.flattened);
+    // Each drawing is placed by its own "q <matrix> cm /GPFlat-n Do Q" in the page content.
+    const content = pageContent(doc, 0).text;
+    names.forEach((n) => { expect(content).toMatch(new RegExp('cm\\s+/' + n + ' Do')); });
+  });
+
+  it('draws the state on show: a ticked box bakes its "on" picture, an empty one its "off"', async () => {
+    const tickedSrc = await PDFDocument.load(await buildForm({ checked: true }));
+    const emptySrc = await PDFDocument.load(await buildForm({ checked: false }));
+    const stateOf = (doc) => {
+      const an = doc.getPages()[0].node.Annots();
+      for (let k = 0; k < an.size(); k++) {
+        const w = an.lookup(k);
+        const parentT = w.lookup(PDFName.of('T')) || (w.lookup(PDFName.of('Parent')) && w.lookup(PDFName.of('Parent')).lookup(PDFName.of('T')));
+        if (parentT && parentT.decodeText() === 'agree') return w.lookup(PDFName.of('AS')).decodeText();
+      }
+      return null;
+    };
+    expect(stateOf(tickedSrc)).not.toBe('Off');
+    expect(stateOf(emptySrc)).toBe('Off');
+    const a = await flattenPdf(Buffer.from(await tickedSrc.save()));
+    const b = await flattenPdf(Buffer.from(await emptySrc.save()));
+    // Same form, different answer: the flattened pages must differ, or the tick was lost.
+    expect(a.buffer.equals(b.buffer)).toBe(false);
+    expect(a.flattened).toBe(b.flattened);
+  });
+
+  it('is harmless to repeat, and leaves a file with nothing to flatten byte for byte the same', async () => {
+    const once = await flattenPdf(await buildForm({ checked: true }));
+    const twice = await flattenPdf(once.buffer);
+    expect(twice).toMatchObject({ changed: false, flattened: 0 });
+    expect(twice.buffer.equals(once.buffer)).toBe(true);
+
+    const plain = await PDFDocument.create();
+    plain.addPage([300, 300]).drawText('A scanned page');
+    const plainBuf = Buffer.from(await plain.save());
+    const r = await flattenPdf(plainBuf);
+    expect(r.changed).toBe(false);
+    expect(r.buffer.equals(plainBuf)).toBe(true);
+  });
+
+  it('keeps links, bakes typed notes and stamps, and leaves a note with nothing to draw', async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([400, 400]);
+    const apRef = doc.context.register(doc.context.stream('0 0 1 rg 0 0 50 20 re f', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 50, 20] }));
+    const add = (obj) => page.node.addAnnot(doc.context.register(doc.context.obj(obj)));
+    add({ Type: 'Annot', Subtype: 'Link', Rect: [10, 10, 60, 30] });
+    add({ Type: 'Annot', Subtype: 'FreeText', Rect: [100, 100, 200, 140], AP: { N: apRef }, Contents: PDFString.of('2 weeks after commencement') });
+    add({ Type: 'Annot', Subtype: 'Stamp', Rect: [100, 200, 300, 280], AP: { N: apRef } });
+    add({ Type: 'Annot', Subtype: 'Text', Rect: [300, 300, 320, 320], Contents: PDFString.of('sticky note, no picture') });
+    add({ Type: 'Annot', Subtype: 'FreeText', Rect: [10, 300, 60, 320], AP: { N: apRef }, F: 2 }); // hidden
+    const r = await flattenPdf(Buffer.from(await doc.save()));
+    expect(r).toMatchObject({ changed: true, flattened: 2 });
+    const out = await PDFDocument.load(r.buffer);
+    expect(annotSubtypes(out, 0)).toEqual(['Link', 'Text', 'FreeText']);
+    const content = pageContent(out, 0).text;
+    // Stretched from its 50x20 box onto each annotation's rectangle, as a viewer would place it.
+    expect(content).toMatch(/2 0 0 2 100 100 cm/);
+    expect(content).toMatch(/4 0 0 4 100 200 cm/);
+  });
+
+  it('draws a typed value that has no picture of its own (the viewer was meant to draw it)', async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([400, 400]);
+    const ref = doc.context.register(doc.context.obj({
+      Type: 'Annot', Subtype: 'Widget', FT: 'Tx', T: PDFString.of('start_date'), V: PDFString.of('01/07/2027'),
+      Rect: [50, 300, 250, 320], F: 4, P: page.ref
+    }));
+    doc.catalog.set(PDFName.of('AcroForm'), doc.context.obj({ Fields: [ref], NeedAppearances: true }));
+    page.node.addAnnot(ref);
+    const r = await flattenPdf(Buffer.from(await doc.save()));
+    expect(r).toMatchObject({ changed: true, flattened: 1 });
+    const out = await PDFDocument.load(r.buffer);
+    const xo = out.getPages()[0].node.Resources().lookup(PDFName.of('XObject'));
+    const key = xo.keys().find((k) => /^GPFlat/.test(k.decodeText()));
+    const stream = xo.lookup(key);
+    const drawn = Buffer.from(stream instanceof PDFRawStream ? decodePDFRawStream(stream).decode() : stream.getContents()).toString('latin1');
+    expect(drawn).toContain('Tj');
+    expect(annotSubtypes(out, 0)).toEqual([]);
+  });
+
+  it('flattens the real SPPA-00 with ticks set: no field is left and each answer is drawn', async () => {
+    const edited = await applyFormEdits(TEMPLATE, { fields: [{ name: 'HP_q1-5', value: true }, { name: 'Family name-q1', value: 'Akkas' }, { name: 'cb_Checklist1', value: true }] });
+    expect(edited.amended).toBe(3);
+    const before = await listFormFields(edited.buffer);
+    const r = await flattenPdf(edited.buffer);
+    expect(r.changed).toBe(true);
+    expect(r.flattened).toBeGreaterThan(before.length * 0.8);
+    expect(await listFormFields(r.buffer)).toEqual([]);
+    const out = await PDFDocument.load(r.buffer);
+    let widgets = 0, links = 0;
+    out.getPages().forEach((_, i) => annotSubtypes(out, i).forEach((s) => { if (s === 'Widget') widgets++; if (s === 'Link') links++; }));
+    expect(widgets).toBe(0);
+    expect(links).toBeGreaterThan(0); // the form's own links still work
+    expect(out.getPageCount()).toBe((await PDFDocument.load(TEMPLATE)).getPageCount());
+  });
+
+  it('refuses what it cannot read rather than passing it off as flattened', async () => {
+    await expect(flattenPdf(Buffer.from('hello'))).rejects.toMatchObject({ code: 'NOT_PDF' });
+    await expect(flattenPdf(Buffer.from('%PDF-1.7\nbroken'))).rejects.toMatchObject({ code: 'PDF_UNREADABLE' });
+  });
+});

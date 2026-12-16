@@ -17,7 +17,7 @@ import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 
 const require = createRequire(import.meta.url);
-const { PDFDocument, StandardFonts } = require('pdf-lib');
+const { PDFDocument, PDFName, StandardFonts } = require('pdf-lib');
 const { listFormFields } = require('../lib/pdf-form-edit.js');
 
 const RUN_ID = crypto.randomBytes(4).toString('hex');
@@ -259,6 +259,20 @@ const save = (src, fields = [], marks = []) => superPost('/api/admin/form-editor
 const docRow = (id) => db.task_documents.find((d) => d.id === id);
 const taskRow = (id) => db.registration_tasks.find((t) => t.id === id);
 const fieldMap = async (buf) => { const out = {}; (await listFormFields(buf)).forEach((f) => { out[f.name] = f; }); return out; };
+// A flattened copy has no fillable layer left: no fields, no form dictionary, and the answers are
+// drawn into the pages (each one a "GPFlat" drawing in the page's resources).
+const flatInfo = async (buf) => {
+  const doc = await PDFDocument.load(buf);
+  let drawings = 0, widgets = 0;
+  doc.getPages().forEach((pg) => {
+    const res = pg.node.Resources();
+    const xo = res && res.lookup(PDFName.of('XObject'));
+    if (xo) xo.keys().forEach((k) => { if (/^GPFlat/.test(k.decodeText())) drawings++; });
+    const an = pg.node.Annots();
+    for (let i = 0; an && i < an.size(); i++) { const st = an.lookup(i).lookup(PDFName.of('Subtype')); if (st && st.decodeText() === 'Widget') widgets++; }
+  });
+  return { fields: (await listFormFields(buf)).length, hasForm: !!doc.catalog.get(PDFName.of('AcroForm')), drawings, widgets };
+};
 
 const TD = (id) => ({ src: 'task_document', doc_id: id });
 const GD = (key) => ({ src: 'gp_document', case_id: CASE_ID, key });
@@ -435,8 +449,12 @@ describe('a document in the doctor\'s documents (gp_document)', () => {
     expect(writes.indexOf(archiveKey)).toBeLessThan(writes.indexOf(BUCKET + '/' + PD_PATH));
     expect(storage.get(archiveKey).equals(FORM_PDF)).toBe(true);
 
+    // The doctor downloads this slot, so the edited copy is stored FLATTENED: the typed value is
+    // drawn into the page and no fillable layer is left for a viewer to hide.
     const slot = storage.get(BUCKET + '/' + PD_PATH);
-    expect((await fieldMap(slot)).full_name.value).toBe('Edited in the dashboard');
+    const slotFlat = await flatInfo(slot);
+    expect(slotFlat).toMatchObject({ fields: 0, hasForm: false, widgets: 0 });
+    expect(slotFlat.drawings).toBeGreaterThanOrEqual(2);
     const row = db.user_documents.find((d) => d.id === 'ud-pd');
     expect(row.file_size).toBe(slot.length);
     expect(row.updated_at > '2026-11-01').toBe(true);
@@ -444,6 +462,8 @@ describe('a document in the doctor\'s documents (gp_document)', () => {
     const ev = db.task_timeline.filter((e) => e.title === 'Form edited in the dashboard').pop();
     expect(ev.task_id).toBe(null);
     expect(ev.metadata.archive_path).toBe(archiveKey.slice(BUCKET.length + 1));
+    expect(ev.metadata.flattened).toBeGreaterThanOrEqual(2);
+    expect(ev.detail).toMatch(/Saved flattened/);
 
     // The preview now streams the edited copy.
     const prev = await superGet('/api/admin/gp-document-preview?' + qs({ case_id: CASE_ID, key: 'position_description' }));
@@ -455,7 +475,7 @@ describe('a document in the doctor\'s documents (gp_document)', () => {
     const slotBefore = storage.get(BUCKET + '/' + PD_PATH);
     failArchiveUploads = true;
     try {
-      const r = await save(GD('position_description'), [{ name: 'full_name', value: 'Should not land' }]);
+      const r = await save(GD('position_description'), [], [{ page: 0, kind: 'tick', x: 60, y: 60 }]);
       expect(r.status).toBe(502);
       expect(r.body.message).toMatch(/nothing was changed/i);
     } finally { failArchiveUploads = false; }
@@ -562,15 +582,18 @@ describe('an AHPRA item about the SPPA-00 (s80_item)', () => {
 
     firstAmended = storage.get(BUCKET + '/' + S80_AMENDED_PATH);
     expect(t.metadata.upload.file_size).toBe(firstAmended.length);
-    const f = await fieldMap(firstAmended);
-    expect(f.Attach_SectionB1.value).toBe(true);
-    expect(f['Family name-q1'].value).toBe('Akkas');
+    // What the officer will receive is FLATTENED: AHPRA could not see the ticks while they were
+    // only field states, so the copy has no fillable layer at all.
+    expect(t.metadata.upload.flattened).toBe(true);
+    const flat = await flatInfo(firstAmended);
+    expect(flat).toMatchObject({ fields: 0, hasForm: false, widgets: 0 });
+    expect(flat.drawings).toBeGreaterThan(100);
 
     expect(docRow('doc-sppa').is_current).toBe(true);
     expect(decodeData(docRow('doc-sppa').attachment_url).equals(TEMPLATE)).toBe(true);
     const ev = db.task_timeline.filter((e) => e.title === 'Form edited in the dashboard').pop();
     expect(ev).toMatchObject({ task_id: 'sppa-item', case_id: CASE_ID });
-    expect(ev.detail).toBe('SPPA-00 (amended).pdf: 2 field(s) changed, 1 mark(s) added. The original is kept.');
+    expect(ev.detail).toBe('SPPA-00 (amended).pdf: 2 field(s) changed, 1 mark(s) added. Saved flattened, so every viewer shows the ticks and answers. The original is kept.');
   });
 
   it('reopening loads the ORIGINAL again plus the saved edits (no ink on ink)', async () => {
@@ -601,9 +624,12 @@ describe('an AHPRA item about the SPPA-00 (s80_item)', () => {
     const t = taskRow('sppa-item');
     expect(t.metadata.edited_form.fields).toEqual([{ name: 'Attach_SectionB1', value: true }]);
     expect(t.metadata.edited_form.marks).toEqual([]);
-    const f = await fieldMap(storage.get(BUCKET + '/' + S80_AMENDED_PATH));
-    expect(f.Attach_SectionB1.value).toBe(true);
-    expect(f['Family name-q1'].value).toBe(''); // the dropped change is gone: built from the original
+    // Built from the original again (the dropped change is gone), and flattened again.
+    const second = storage.get(BUCKET + '/' + S80_AMENDED_PATH);
+    expect(second.equals(firstAmended)).toBe(false);
+    expect(await flatInfo(second)).toMatchObject({ fields: 0, hasForm: false, widgets: 0 });
+    // Reopening still offers every field, because the editor works on the fillable original.
+    expect((await openFields(S80('sppa-item'))).body.fields.find((x) => x.name === 'Family name-q1')).toBeTruthy();
   });
 
   it('an empty save removes the amended copy', async () => {
@@ -632,6 +658,9 @@ describe('an AHPRA item about the SPPA-00 (s80_item)', () => {
     expect(draft.status).toBe(200);
     expect(draft.body.file_name).toBe('SPPA-00 (amended).pdf');
     expect(draft.body.to).toBe('meenal.kutte@ahpra.gov.au');
+    // The doctor is copied in, and the dashboard says the attachment is flattened.
+    expect(draft.body.cc).toBe(GP.email);
+    expect(draft.body).toMatchObject({ flattened: true, cc_locked: true });
 
     const send = await superPost('/api/admin/ahpra/item/officer-reply', { task_id: 'sppa-item', to: draft.body.to, subject: draft.body.subject, bodyHtml: draft.body.bodyHtml });
     expect(send.status).toBe(502); // got past "No uploaded file to attach." (400)
@@ -682,5 +711,85 @@ describe('an AHPRA item about the SPPA-00 (s80_item)', () => {
     // Editing again still starts from the pinned original, not the filed amended copy.
     const again = await openPdf(S80('sppa-item'));
     expect(again.buf.equals(TEMPLATE)).toBe(true);
+  });
+
+  it('an SPPA-00 filed in the doctor\'s documents is always flattened, however it got there', async () => {
+    // The fillable template stands in for a form completed in a viewer: all of it is field layer.
+    expect((await flatInfo(TEMPLATE)).fields).toBeGreaterThan(100);
+    const delivered = await utils.deliverToMyDocuments(GP.userId, CASE_ID, 'sppa_00', 'SPPA-00 Completed.pdf', TEMPLATE, 'application/pdf', { notifyGp: false });
+    expect(delivered.stored).toBe(true);
+    expect(delivered.flattened).toBeGreaterThan(100);
+    const ud = db.user_documents.find((d) => d.user_id === GP.userId && d.document_key === 'sppa_00');
+    const stored = storage.get(BUCKET + '/' + ud.storage_path);
+    expect(await flatInfo(stored)).toMatchObject({ fields: 0, hasForm: false, widgets: 0 });
+    expect(ud.file_size).toBe(stored.length);
+    // Any other document is filed exactly as it was given.
+    const other = await utils.deliverToMyDocuments(GP.userId, CASE_ID, 'section_g', 'Section G.pdf', FORM_PDF, 'application/pdf', { notifyGp: false });
+    expect(other.flattened).toBeUndefined();
+    const og = db.user_documents.find((d) => d.user_id === GP.userId && d.document_key === 'section_g');
+    expect(storage.get(BUCKET + '/' + og.storage_path).equals(FORM_PDF)).toBe(true);
+  });
+
+  it('sending emails the officer the FLATTENED form with the doctor copied in, even if CC was cleared', async () => {
+    // A fresh item whose original is a fillable SPPA-00 (as Dr Akkas's was).
+    const packDoc = { id: 'doc-sppa-fillable', task_id: 'sppa-pack', case_id: CASE_ID, filename: 'SPPA-00 signed.pdf', mime_type: 'application/pdf', is_current: true, category: 'primary', uploaded_by: 'email_response', attachment_url: dataUrl(TEMPLATE), created_at: stamp() };
+    db.task_documents.filter((d) => d.task_id === 'sppa-pack' && d.is_current && d.category !== 'alt_supervisor_cv').forEach((d) => { d.is_current = false; });
+    db.task_documents.push(packDoc);
+    db.registration_tasks.push({ id: 'sppa-item-send', case_id: CASE_ID, task_type: 'ahpra_action_item', status: 'open', title: 'Amended SPPA-00 with checkboxes ticked', created_at: stamp(),
+      metadata: { s80: true, mode: 'team', owner: 'team', kind: 'supervised_practice_plan', officer: { name: 'Meenal Kutte', email: 'meenal.kutte@ahpra.gov.au' }, thread_subject: 'Ahpra: Pending documents' } });
+    const saved = await save(S80('sppa-item-send'), [{ name: 'HP_q1-5', value: true }, { name: 'cb_Checklist1', value: true }]);
+    expect(saved.status).toBe(200);
+
+    const sent = [];
+    utils.setGmailClientForTests({ users: {
+      messages: { send: async (req) => { sent.push(req); return { data: { id: 'gm-1', threadId: 'th-1' } }; }, modify: async () => ({ data: {} }) },
+      threads: { get: async () => ({ data: {} }), modify: async () => ({ data: {} }) },
+      labels: { list: async () => ({ data: { labels: [] } }), create: async () => ({ data: { id: 'L1' } }) }
+    } });
+    let send;
+    try {
+      // The RSO emptied the CC box: the doctor is copied in all the same.
+      send = await superPost('/api/admin/ahpra/item/officer-reply', { task_id: 'sppa-item-send', to: 'meenal.kutte@ahpra.gov.au', cc: '', subject: 'Re: Ahpra: Pending documents', bodyHtml: 'Dear Meenal,<br>Please find the amended SPPA-00 attached.' });
+    } finally { utils.setGmailClientForTests(null); }
+    expect(send.status).toBe(200);
+    expect(send.body).toMatchObject({ ok: true, sent: true, cc: GP.email });
+
+    expect(sent).toHaveLength(1);
+    const raw = Buffer.from(String(sent[0].requestBody.raw).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('latin1');
+    expect(raw).toMatch(/^To: meenal\.kutte@ahpra\.gov\.au\r?$/m);
+    expect(raw).toMatch(new RegExp('^Cc: ' + GP.email.replace(/\./g, '\\.') + '\\r?$', 'm'));
+    expect(raw).toContain('SPPA-00 (amended).pdf');
+    // The attachment itself: decode it out of the email and check it has no fillable layer.
+    const b64 = raw.split(/filename="?SPPA-00 \(amended\)\.pdf"?/).pop().split(/\r?\n\r?\n/)[1].split(/\r?\n--/)[0].replace(/\s+/g, '');
+    const attached = Buffer.from(b64, 'base64');
+    expect(attached.slice(0, 5).toString()).toBe('%PDF-');
+    const info = await flatInfo(attached);
+    expect(info).toMatchObject({ fields: 0, hasForm: false, widgets: 0 });
+    expect(info.drawings).toBeGreaterThan(100);
+
+    const t = taskRow('sppa-item-send');
+    expect(t.status).toBe('completed');
+    expect(t.metadata.upload.status).toBe('approved');
+    const out = db.task_messages.filter((m) => m.task_id === 'sppa-item-send' && m.direction === 'outbound').pop();
+    expect(out).toMatchObject({ recipient: 'meenal.kutte@ahpra.gov.au', cc: GP.email });
+    // And the copy now in the doctor's documents is that same flattened form.
+    const ud = db.user_documents.find((d) => d.user_id === GP.userId && d.document_key === 'sppa_00');
+    expect(storage.get(BUCKET + '/' + ud.storage_path).equals(attached)).toBe(true);
+    // A second click never emails the regulator twice.
+    utils.setGmailClientForTests({ users: { messages: { send: async (req) => { sent.push(req); return { data: { id: 'gm-2', threadId: 'th-1' } }; } } } });
+    try {
+      const again = await superPost('/api/admin/ahpra/item/officer-reply', { task_id: 'sppa-item-send', to: 'meenal.kutte@ahpra.gov.au', bodyHtml: 'again' });
+      expect(again.body).toMatchObject({ ok: true, sent: false, already: true });
+    } finally { utils.setGmailClientForTests(null); }
+    expect(sent).toHaveLength(1);
+  });
+
+  it('flattenPdfForSending never throws: a broken PDF comes back unchanged with the reason', async () => {
+    const broken = Buffer.from('%PDF-1.7\nnot really a pdf');
+    const r = await utils.flattenPdfForSending(broken, 'application/pdf', 'test');
+    expect(r.buffer.equals(broken)).toBe(true);
+    expect(r.error).toBeTruthy();
+    const img = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+    expect(await utils.flattenPdfForSending(img, 'image/jpeg', 'test')).toMatchObject({ changed: false, error: null });
   });
 });
