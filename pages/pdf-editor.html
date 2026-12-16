@@ -57,6 +57,14 @@ textarea.pdf-text-field { resize:none; overflow:auto; }
 }
 .pdf-comb-char:hover { background:#fffde6; border-color:#93c5fd; }
 .pdf-comb-char:focus { background:#fffde6; border-color:#3b82f6; outline:none; z-index:10; }
+/* An EMPTY box is see-through. The page underneath is drawn with everything on it, and a form's
+   answers are not always in the box's own value: the practice typed Dr Akkas's Q16 table and Q19
+   list as notes lying over empty boxes, and her dates were in the boxes' pictures only. A solid
+   white box hid all of that and the form looked blank. Once a box holds a typed value it turns
+   solid, so the new value is not read through the old one. */
+.pdf-text-field.pdf-empty, .pdf-comb-char.pdf-empty { background:transparent; }
+.pdf-text-field.pdf-empty:hover, .pdf-comb-char.pdf-empty:hover { background:rgba(255,253,230,.35); }
+.pdf-text-field.pdf-empty:focus, .pdf-comb-char.pdf-empty:focus { background:rgba(255,253,230,.55); }
 .pdf-comb-sep {
   position:absolute; color:#666; font-weight:700; pointer-events:none;
   display:flex; align-items:center; justify-content:center;
@@ -241,6 +249,22 @@ body.tool-select .pdf-mark { cursor:move; }
   var saving = false;
   var TEXT_ASCENT = 0.8;       // baseline sits about 0.8em below the top of a line-height:1 box
   var serverFields = null;     // name -> { name, type, value, options? } from /fields, null if unavailable
+  // See the .pdf-empty rule: a box with nothing typed in it shows the page underneath.
+  function syncEmptyBox(el) {
+    if (!el || !el.classList) return;
+    el.classList.toggle('pdf-empty', !String(el.value || '').trim());
+  }
+  document.addEventListener('input', function (e) {
+    var t = e.target;
+    if (!t || !t.classList) return;
+    if (t.classList.contains('pdf-text-field')) { syncEmptyBox(t); return; }
+    if (!t.classList.contains('pdf-comb-char')) return;
+    // A date's cells go solid together, or new digits would mix with the old ones showing through.
+    var cells = [];
+    document.querySelectorAll('.pdf-comb-char').forEach(function (c) { if (c.dataset.fieldName === t.dataset.fieldName) cells.push(c); });
+    var any = cells.some(function (c) { return String(c.value || '').trim(); });
+    cells.forEach(function (c) { c.classList.toggle('pdf-empty', !any); });
+  });
   var seededAny = false;       // the server sent back earlier edits (s80_item: an amended copy exists)
   var baselineSig = '';        // what Save would send right after loading, to tell new work apart
 
@@ -422,6 +446,7 @@ body.tool-select .pdf-mark { cursor:move; }
             ce.maxLength = 1;
             ce.className = 'pdf-field pdf-comb-char';
             ce.value = val.charAt(ci) || '';
+            ce.classList.toggle('pdf-empty', !String(val).trim());
             ce.dataset.fieldName = annot.fieldName || '';
             ce.dataset.combIndex = ci;
             ce.dataset.combTotal = maxLen;
@@ -473,6 +498,7 @@ body.tool-select .pdf-mark { cursor:move; }
           el.className = 'pdf-field pdf-text-field';
         }
         el.value = FORM_MODE ? formFieldValue(annot.fieldName, 'text', annot.fieldValue || '') : (annot.fieldValue || '');
+        syncEmptyBox(el);
         el.dataset.fieldName = annot.fieldName || '';
         el.dataset.originalValue = annot.fieldValue || '';
         el.title = annot.fieldName || '';
