@@ -159,6 +159,7 @@ describe('doctor-facing copy', () => {
     expect(fresh.bodyHtml).toMatch(/practice reviews your profile/);
     expect(fresh.bodyHtml).toMatch(/interview time/);
     expect(fresh.bodyHtml).toMatch(/reply to this email with your CV/);
+    expect(fresh.bodyHtml).not.toContain('Add your CV');
     expect(fresh.bodyHtml).toMatch(/24 hours/);
     expect(fresh.text).toContain('welcome-setup?token=abc');
     banned(fresh.subject + fresh.title + fresh.bodyHtml + fresh.text + fresh.footer);
@@ -174,6 +175,56 @@ describe('doctor-facing copy', () => {
     expect(noLink.ctaText).toBe('Open the sign-in page');
     expect(noLink.bodyHtml).toMatch(/Forgot password/);
     banned(noLink.subject + noLink.bodyHtml + noLink.text);
+  });
+
+  it('accept email with the private page link: offers upload on the page OR reply, link in html and text', () => {
+    const cvUrl = 'https://app.mygplink.com.au/pages/practice-match?t=abcDEF123';
+    const mail = lib.buildAcceptEmail({ doctorName: 'Priya Sharma', headline: 'GP role', accountCreated: true, setPasswordUrl: 'https://app.mygplink.com.au/api/auth/welcome-setup?token=abc', signinUrl: 'https://app.mygplink.com.au/pages/signin', cvUrl });
+    expect(mail.bodyHtml).toMatch(/add it on your private page, or reply to this email with it attached/);
+    expect(mail.bodyHtml).toContain('<a href="' + cvUrl + '"');
+    expect(mail.bodyHtml).toContain('>Add your CV</a>');
+    expect(mail.text).toContain('Add your CV: ' + cvUrl);
+    // The main button is still the password one.
+    expect(mail.ctaText).toBe('Set your password');
+    banned(mail.subject + mail.title + mail.bodyHtml + mail.text + mail.footer);
+    // Anything that is not an http(s) link is ignored, never rendered.
+    const bad = lib.buildAcceptEmail({ doctorName: 'Priya', headline: 'GP role', accountCreated: false, signinUrl: 'https://app.mygplink.com.au/pages/signin', cvUrl: 'javascript:alert(1)' });
+    expect(bad.bodyHtml).not.toContain('javascript:');
+    expect(bad.bodyHtml).toMatch(/reply to this email with your CV attached/);
+  });
+
+  it('CV file type is decided by the bytes AND the label together', () => {
+    const pdf = Buffer.from('%PDF-1.7 rest');
+    const zip = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0, 0]);
+    const ole = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0, 0]);
+    const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    expect(lib.sniffCvKind(pdf)).toBe('pdf');
+    expect(lib.sniffCvKind(zip)).toBe('docx');
+    expect(lib.sniffCvKind(ole)).toBe('doc');
+    expect(lib.sniffCvKind(Buffer.from('hello world'))).toBe('');
+    expect(lib.sniffCvKind(Buffer.from('%P'))).toBe('');
+    expect(lib.sniffCvKind(null)).toBe('');
+
+    expect(lib.resolveCvType(pdf, 'application/pdf', 'cv.pdf')).toMatchObject({ kind: 'pdf', mime: 'application/pdf' });
+    expect(lib.resolveCvType(zip, DOCX, 'cv.docx')).toMatchObject({ kind: 'docx', mime: DOCX });
+    // No type from the browser: the extension stands in for it.
+    expect(lib.resolveCvType(pdf, '', 'My CV.PDF').kind).toBe('pdf');
+    expect(lib.resolveCvType(zip, 'application/octet-stream', 'cv.docx').kind).toBe('docx');
+    // Label and bytes disagree, or it is something else entirely.
+    expect(lib.resolveCvType(zip, 'application/pdf', 'cv.pdf').kind).toBe('');
+    expect(lib.resolveCvType(pdf, DOCX, 'cv.docx').kind).toBe('');
+    expect(lib.resolveCvType(pdf, 'image/png', 'cv.pdf').kind).toBe('');
+    expect(lib.resolveCvType(pdf, '', 'cv.exe').kind).toBe('');
+    expect(lib.resolveCvType(Buffer.from('MZ\u0000\u0000'), 'application/pdf', 'cv.pdf').kind).toBe('');
+    // Legacy Word is recognised (so the message can say so) but is not pdf/docx.
+    expect(lib.resolveCvType(ole, 'application/msword', 'cv.doc')).toMatchObject({ kind: 'doc', sniffed: 'doc' });
+  });
+
+  it('splitDataUrl strips a data: prefix and leaves bare base64 alone', () => {
+    expect(lib.splitDataUrl('data:application/pdf;base64,AAAA')).toEqual({ base64: 'AAAA', mime: 'application/pdf' });
+    expect(lib.splitDataUrl('  AAAA ')).toEqual({ base64: 'AAAA', mime: '' });
+    expect(lib.splitDataUrl(undefined)).toEqual({ base64: '', mime: '' });
+    expect(lib.splitDataUrl({})).toEqual({ base64: '', mime: '' });
   });
 
   it('the library source itself carries no em dash in any string a doctor could read', () => {

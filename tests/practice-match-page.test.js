@@ -182,6 +182,74 @@ describe('practice-match page: content and copy rules', () => {
   });
 });
 
+describe('practice-match page: CV upload on the accepted screen', () => {
+  const js = inlineScripts(html).join('\n');
+
+  it('has the upload card inside the status view, hidden until the doctor has said yes', () => {
+    expect(html).toMatch(/<div class="pm-cv" id="pmCv" hidden>/);
+    expect(html.indexOf('id="pmCv"')).toBeGreaterThan(html.indexOf('id="pmStatus"'));
+    expect(html).toContain('Add your CV');
+    expect(html).toContain('so we can share it with the practice');
+    expect(html).toContain('Or reply to our email with it attached.');
+    expect(html).toContain('CV received. Thank you.');
+    expect(js).toMatch(/el\.cv\.hidden = !isAccepted/);
+    // The old "reply with your CV" line is gone from the accepted state.
+    expect(html).not.toContain('reply to that email with your CV');
+  });
+
+  it('uses a real file input limited to PDF and .docx, behind a real button of at least 44px', () => {
+    const input = html.match(/<input type="file"[^>]*>/);
+    expect(input).toBeTruthy();
+    expect(input[0]).toMatch(/accept="\.pdf,\.docx,/);
+    expect(input[0]).not.toMatch(/\.doc[",]/);
+    expect(input[0]).not.toMatch(/capture|multiple/);
+    expect(html).toMatch(/<button type="button" class="pm-btn primary" id="pmCvBtn"/);
+    expect(html).toMatch(/\.pm-cv \.pm-btn\{[^}]*min-height:50px/);
+  });
+
+  it('posts {t, fileName, mimeType, dataBase64} to the cv endpoint without cookies', () => {
+    const call = js.slice(js.indexOf('"/api/public/practice-match/cv"'));
+    expect(call.length).toBeGreaterThan(100);
+    const opts = call.slice(0, call.indexOf('.then('));
+    expect(opts).toMatch(/method: "POST"/);
+    expect(opts).toMatch(/credentials: "omit"/);
+    expect(opts).toMatch(/JSON\.stringify\(\{ t: token, fileName: [^}]*mimeType: mime, dataBase64: b64 \}\)/);
+    expect(js).toMatch(/new FileReader\(\)/);
+  });
+
+  it('checks type and the 3 MB limit before reading the file, and clears the input afterwards', () => {
+    expect(js).toMatch(/var CV_MAX_BYTES = 3 \* 1024 \* 1024;/);
+    expect(js).toMatch(/file\.size > CV_MAX_BYTES/);
+    const fn = js.slice(js.indexOf('function uploadCv'), js.indexOf('reader.readAsDataURL'));
+    expect(fn.indexOf('file.size > CV_MAX_BYTES')).toBeLessThan(fn.indexOf('new FileReader'));
+    expect(fn.indexOf('if (!kind)')).toBeLessThan(fn.indexOf('new FileReader'));
+    expect(js).toMatch(/el\.cvInput\.value = ""/);
+  });
+
+  it('shows an uploading state with the button disabled, guards double sends, and always re-enables', () => {
+    expect(js).toMatch(/if \(cvBusy \|\| !file\) return;/);
+    expect(js).toMatch(/el\.cvBtn\.disabled = true;\s*el\.cvBtn\.textContent = "Uploading/);
+    const fail = js.slice(js.indexOf('function cvFail'), js.indexOf('function cvKind'));
+    expect(fail).toMatch(/cvBusy = false;/);
+    expect(fail).toMatch(/el\.cvBtn\.disabled = false;/);
+    // Every way out of the request ends in renderCv (success) or cvFail (error).
+    expect(js).toMatch(/\.catch\(function \(\) \{\s*cvFail\(/);
+    expect(js).toMatch(/reader\.onerror = function \(\) \{ cvFail\(/);
+  });
+
+  it('shows the received state from the server flag on load and after saying yes', () => {
+    expect(js).toMatch(/showState\(status, \{ cvOnFile: data\.match\.cvOnFile === true \}\)/);
+    expect(js).toMatch(/\{ cvOnFile: data\.cvOnFile === true \}\);/);
+    expect(js).toMatch(/el\.cvBtn\.textContent = received \? "Replace" : "Choose your CV"/);
+  });
+
+  it('errors are announced, written as text, and point at the email fallback', () => {
+    expect(html).toMatch(/<p class="pm-msg" id="pmCvMsg" role="alert" aria-live="assertive">/);
+    expect(js).toMatch(/var CV_HELP = " You can also email it to hello@mygplink\.com\.au\."/);
+    expect(js).not.toMatch(/cvMsg\.innerHTML|cvFile\.innerHTML/);
+  });
+});
+
 describe('practice-match page: inline JS compiles', () => {
   const scripts = inlineScripts(html);
 

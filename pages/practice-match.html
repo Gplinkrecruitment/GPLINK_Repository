@@ -217,6 +217,22 @@
     background:var(--teal-soft);color:var(--teal);}
   .pm-status.good .pm-status-ico{background:#e8f7ee;color:#0e7a45;}
   .pm-status .pm-btn{margin-top:6px;min-width:160px;}
+  /* CV upload, shown on the "You are in." state only */
+  .pm-cv{margin:22px 0 0;padding:18px 16px 16px;border:1px solid var(--gp-border-strong);border-radius:16px;background:#fff;text-align:center;}
+  .pm-cv h2{margin:0 0 4px;font-size:17px;line-height:1.3;color:var(--ink-2);}
+  .pm-cv p{margin:0;font-size:14.5px;line-height:1.5;}
+  .pm-cv .pm-btn{margin-top:14px;width:100%;min-height:50px;}
+  .pm-cv-input{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);border:0;white-space:nowrap;}
+  .pm-cv p.pm-cv-hint{margin-top:8px;font-size:13px;color:var(--mut-2);}
+  .pm-cv p.pm-cv-alt{margin-top:12px;font-size:13.5px;color:var(--mut-2);}
+  .pm-cv-done{display:flex;align-items:flex-start;justify-content:center;gap:8px;margin:12px 0 0;padding:11px 13px;border-radius:12px;
+    background:#e8f7ee;color:#0b5d35;border:1px solid #bfe6cf;font-size:14.5px;line-height:1.45;text-align:left;}
+  .pm-cv-done[hidden]{display:none;}
+  .pm-cv-done svg{flex:0 0 auto;margin-top:2px;}
+  .pm-cv-done b{display:block;font-weight:700;}
+  .pm-cv-file{display:block;font-size:13px;overflow-wrap:anywhere;}
+  .pm-cv-file:empty{display:none;}
+  .pm-card .pm-cv p.pm-msg{text-align:left;}
   .pm-help{font-size:13px;color:var(--mut-2);text-align:center;margin:18px 0 0;}
   .pm-help a{color:var(--teal);font-weight:650;}
 
@@ -355,6 +371,21 @@
       <p id="pmStatusText"></p>
       <p id="pmStatusText2" hidden></p>
       <button type="button" class="pm-btn primary" id="pmRetryBtn" hidden>Retry</button>
+      <!-- accepted only: the doctor adds their CV here -->
+      <div class="pm-cv" id="pmCv" hidden>
+        <h2 id="pmCvTitle">Add your CV</h2>
+        <p id="pmCvWhy">We need it so we can share it with the practice.</p>
+        <div class="pm-cv-done" id="pmCvDone" hidden>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+          <span><b>CV received. Thank you.</b><span class="pm-cv-file" id="pmCvFile"></span></span>
+        </div>
+        <input type="file" class="pm-cv-input" id="pmCvInput" tabindex="-1" aria-hidden="true"
+          accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+        <button type="button" class="pm-btn primary" id="pmCvBtn" aria-describedby="pmCvHint">Choose your CV</button>
+        <p class="pm-cv-hint" id="pmCvHint">PDF or Word (.docx), up to 3 MB.</p>
+        <p class="pm-msg" id="pmCvMsg" role="alert" aria-live="assertive"></p>
+        <p class="pm-cv-alt" id="pmCvAlt">Or reply to our email with it attached.</p>
+      </div>
       <p class="pm-help">Questions? Email <a href="mailto:hello@mygplink.com.au">hello@mygplink.com.au</a> and we will help.</p>
     </section>
 
@@ -404,7 +435,16 @@
     statusTitle: document.getElementById("pmStatusTitle"),
     statusText: document.getElementById("pmStatusText"),
     statusText2: document.getElementById("pmStatusText2"),
-    retryBtn: document.getElementById("pmRetryBtn")
+    retryBtn: document.getElementById("pmRetryBtn"),
+    cv: document.getElementById("pmCv"),
+    cvTitle: document.getElementById("pmCvTitle"),
+    cvWhy: document.getElementById("pmCvWhy"),
+    cvDone: document.getElementById("pmCvDone"),
+    cvFile: document.getElementById("pmCvFile"),
+    cvInput: document.getElementById("pmCvInput"),
+    cvBtn: document.getElementById("pmCvBtn"),
+    cvMsg: document.getElementById("pmCvMsg"),
+    cvAlt: document.getElementById("pmCvAlt")
   };
 
   var titleEl = document.getElementById("jobTitle");
@@ -712,8 +752,7 @@
     accepted: {
       good: true, icon: "check",
       title: "You are in.",
-      text: "We have emailed you the next steps.",
-      text2: "One thing that helps: reply to that email with your CV, so we can share it with the practice."
+      text: "We have emailed you the next steps."
     },
     declined: {
       icon: "heart",
@@ -769,8 +808,106 @@
     if (node && node.focus) { try { node.focus({ preventScroll: true }); } catch (e2) {} }
   }
 
-  function showState(key) {
+  // ── CV upload (accepted state only) ───────────────────────────────────────
+  var CV_MAX_BYTES = 3 * 1024 * 1024;
+  var CV_HELP = " You can also email it to hello@mygplink.com.au.";
+  var cvBusy = false;
+
+  // received: true once we hold a CV. fileName is only known for a file sent
+  // in this visit (the server never tells the page what is on file).
+  function renderCv(received, fileName) {
+    el.cvTitle.textContent = received ? "Your CV" : "Add your CV";
+    el.cvWhy.hidden = !!received;
+    el.cvDone.hidden = !received;
+    el.cvFile.textContent = received && fileName ? String(fileName) : "";
+    el.cvBtn.textContent = received ? "Replace" : "Choose your CV";
+    el.cvBtn.classList.toggle("primary", !received);
+    el.cvBtn.classList.toggle("secondary", !!received);
+    el.cvAlt.hidden = !!received;
+    el.cvBtn.disabled = false;
+    cvBusy = false;
+  }
+
+  function cvFail(text) {
+    cvBusy = false;
+    el.cvBtn.disabled = false;
+    el.cvBtn.textContent = el.cvDone.hidden ? "Choose your CV" : "Replace";
+    setMsg(el.cvMsg, text);
+  }
+
+  // "pdf" | "docx" | "doc" | "" from the name, then the browser's type.
+  function cvKind(file) {
+    var name = String(file.name || "").toLowerCase();
+    var type = String(file.type || "").toLowerCase();
+    if (/\.pdf$/.test(name) || type === "application/pdf") return "pdf";
+    if (/\.docx$/.test(name) || type.indexOf("wordprocessingml") !== -1) return "docx";
+    if (/\.doc$/.test(name) || type === "application/msword") return "doc";
+    return "";
+  }
+
+  function uploadCv(file) {
+    if (cvBusy || !file) return;
+    setMsg(el.cvMsg, "");
+    var kind = cvKind(file);
+    if (kind === "doc") { cvFail("We cannot read older Word (.doc) files here. Please save your CV as a PDF or a .docx file and try again." + CV_HELP); return; }
+    if (!kind) { cvFail("Please choose a PDF or a Word (.docx) file." + CV_HELP); return; }
+    if (file.size > CV_MAX_BYTES) { cvFail("That file is too big. Please keep your CV under 3 MB." + CV_HELP); return; }
+    if (!file.size) { cvFail("That file looks empty. Please choose your CV again."); return; }
+
+    cvBusy = true;
+    el.cvBtn.disabled = true;
+    el.cvBtn.textContent = "Uploading\u2026";
+    var mime = kind === "pdf" ? "application/pdf" : "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    var reader = new FileReader();
+    reader.onerror = function () { cvFail("We could not read that file. Please try again." + CV_HELP); };
+    reader.onload = function () {
+      var raw = String(reader.result || "");
+      var comma = raw.indexOf(",");
+      var b64 = comma === -1 ? "" : raw.slice(comma + 1);
+      if (!b64) { cvFail("We could not read that file. Please try again." + CV_HELP); return; }
+      fetch("/api/public/practice-match/cv", {
+        method: "POST",
+        credentials: "omit",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ t: token, fileName: String(file.name || "cv"), mimeType: mime, dataBase64: b64 })
+      })
+        .then(parseJsonResponse)
+        .then(function (res) {
+          var data = res.data || {};
+          if (res.status === 200 && data.ok === true) {
+            renderCv(true, data.fileName || file.name);
+            setMsg(el.cvMsg, "");
+            return;
+          }
+          var msg = String(data.message || "").trim();
+          if (!msg) {
+            msg = res.status === 413
+              ? "That file is too big. Please keep your CV under 3 MB." + CV_HELP
+              : "We could not save your CV just now. Please try again in a moment." + CV_HELP;
+          }
+          cvFail(msg);
+        })
+        .catch(function () {
+          cvFail("We could not send your CV. Please check your connection and try again." + CV_HELP);
+        });
+    };
+    reader.readAsDataURL(file);
+  }
+
+  el.cvBtn.addEventListener("click", function () { if (!cvBusy) el.cvInput.click(); });
+  el.cvInput.addEventListener("change", function () {
+    var file = el.cvInput.files && el.cvInput.files[0];
+    // Cleared straight away so the same file can be chosen again after an error.
+    if (file) uploadCv(file);
+    try { el.cvInput.value = ""; } catch (e) {}
+  });
+
+  function showState(key, opts) {
     var s = STATES[key] || STATES.error;
+    var isAccepted = (s === STATES.accepted);
+    el.cv.hidden = !isAccepted;
+    if (isAccepted) { setMsg(el.cvMsg, ""); renderCv(!!(opts && opts.cvOnFile), ""); }
     el.status.classList.toggle("good", !!s.good);
     el.statusIco.innerHTML = ICONS[s.icon] || ICONS.info;
     el.statusTitle.textContent = s.title;
@@ -865,7 +1002,7 @@
           showOffer();
           return;
         }
-        if (STATES[status] && !STATES[status].retry && status !== "not_found") { showState(status); return; }
+        if (STATES[status] && !STATES[status].retry && status !== "not_found") { showState(status, { cvOnFile: data.match.cvOnFile === true }); return; }
         showState("error");
       })
       .catch(function () { showState("error"); });
@@ -893,7 +1030,7 @@
         setPosting(false, btn);
         var data = res.data || {};
         if (res.status === 200 && data.ok === true) {
-          showState(data.status === "declined" ? "declined" : (data.status === "accepted" ? "accepted" : (action === "decline" ? "declined" : "accepted")));
+          showState(data.status === "declined" ? "declined" : (data.status === "accepted" ? "accepted" : (action === "decline" ? "declined" : "accepted")), { cvOnFile: data.cvOnFile === true });
           return;
         }
         var code = String(data.code || "");

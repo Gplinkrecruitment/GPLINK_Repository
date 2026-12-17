@@ -51916,6 +51916,13 @@ async function offappAcceptMatch(match, jobRow) {
 // Best-effort follow-ups once an acceptance is recorded. Awaited by the route
 // BEFORE it responds (Vercel freezes the function when the response is sent),
 // but nothing here may turn a recorded acceptance into an error.
+// "Do we hold a CV for this doctor?" Same rule the dashboard and the accept
+// email to staff use (either the careers CV or the legacy signed one).
+async function offappCvOnFile(userId) {
+  if (!userId) return false;
+  try { return !!(await atsGetDocFlagsProd(userId)).cv; } catch (e) { return false; }
+}
+
 async function offappAfterAccept(match, jobRow, practiceRow, done) {
   try { invalidateAdminDashboardCache(); } catch (e) {}
   await offappConvertLead(match);
@@ -51939,7 +51946,7 @@ async function offappAfterAccept(match, jobRow, practiceRow, done) {
         : 'A "Submit ' + doctorLabel + ' to practice" task is now on the dashboard.') + '\n\n'
       + (hasCv
         ? 'CV on file: yes.'
-        : 'CV on file: NO. Ask the doctor for their CV (the confirmation email asks them to reply with it) and file it from the candidate drawer, "Documents on file", before you submit them.') + '\n\n'
+        : 'CV on file: NO. The doctor has been asked to add it on their private page or reply to the confirmation email with it. You will get an email when they upload it. If they reply with it instead, file it from the candidate drawer, "Documents on file", before you submit them.') + '\n\n'
       + (done.accountCreated
         ? 'Account: created just now. They have been emailed a button to set their password.'
         : 'Account: they already had a GP Link account under this email.') + '\n'
@@ -51956,7 +51963,10 @@ async function offappAfterAccept(match, jobRow, practiceRow, done) {
         headline: offappHeadline(jobRow, practiceRow),
         accountCreated: done.accountCreated,
         setPasswordUrl: setUrl,
-        signinUrl: APP_BASE_URL + '/pages/signin'
+        signinUrl: APP_BASE_URL + '/pages/signin',
+        // Their own private page, where they can add their CV. Not offered
+        // when we already hold one.
+        cvUrl: hasCv ? '' : offappMatches.buildMatchLink(APP_BASE_URL, match.token)
       });
       var realNames = offappRealNames(jobRow, practiceRow);
       var html = buildCareerEmailHtml({ title: parts.title, bodyHtml: parts.bodyHtml, ctaText: parts.ctaText, ctaUrl: parts.ctaUrl, footer: parts.footer });
@@ -58554,13 +58564,18 @@ async function handleApi(req, res, pathname) {
       });
     } catch (e) {}
 
+    // A yes/no only: the page shows "CV received" instead of the upload
+    // button. Never the file or its name (the link is a bearer token).
+    const pmCvOnFile = (pmStatus === 'accepted' && pmRow.user_id) ? await offappCvOnFile(pmRow.user_id) : false;
+
     sendJson(res, 200, {
       ok: true,
       match: {
         status: pmStatus,
         firstName: offappMatches.firstNameOf(pmRow.doctor_name),
         note: pmStatus === 'cancelled' ? '' : String(pmRow.note || ''),
-        expiresAt: pmRow.expires_at || null
+        expiresAt: pmRow.expires_at || null,
+        cvOnFile: pmCvOnFile
       },
       job: pmJob
     }, { 'Cache-Control': 'no-store' });
@@ -58583,7 +58598,7 @@ async function handleApi(req, res, pathname) {
     const prStatus = offappMatches.effectiveStatus(prRow, Date.now());
     if (prStatus === 'cancelled') { sendJson(res, 410, { ok: false, code: 'cancelled', message: 'This link is no longer active.' }); return; }
     if (prStatus === 'accepted' || prStatus === 'declined') {
-      if (prStatus === 'accepted' && prAction === 'accept') { sendJson(res, 200, { ok: true, status: 'accepted', already: true }); return; }
+      if (prStatus === 'accepted' && prAction === 'accept') { sendJson(res, 200, { ok: true, status: 'accepted', already: true, cvOnFile: await offappCvOnFile(prRow.user_id) }); return; }
       if (prStatus === 'declined' && prAction === 'decline') { sendJson(res, 200, { ok: true, status: 'declined', already: true }); return; }
       sendJson(res, 409, { ok: false, code: 'already_responded', status: prStatus, message: 'You have already answered this one. Reply to our email if you would like to change your answer.' });
       return;
@@ -58643,7 +58658,173 @@ async function handleApi(req, res, pathname) {
       try { await offappAfterAccept(prRow, prCtx.job, prCtx.practice, prResult.done); }
       catch (e) { console.error('[offapp-match] after-accept follow-ups failed (acceptance stands):', e && e.message); }
     }
+    // The page shows "Add your CV" or "CV received" straight after a yes.
+    if (prResult.status === 200 && prResult.body && prResult.body.ok && prResult.body.status === 'accepted') {
+      let prCvUser = prResult.done ? prResult.done.userId : '';
+      if (!prCvUser) { const prNowRow = await offappFindById(prRow.id); prCvUser = prNowRow ? prNowRow.user_id : ''; }
+      prResult.body = Object.assign({}, prResult.body, { cvOnFile: await offappCvOnFile(prCvUser) });
+    }
     sendJson(res, prResult.status, prResult.body);
+    return;
+  }
+
+  // POST /api/public/practice-match/cv — a doctor who said yes adds their CV
+  // from the same private page (owner request 2026-12-17). No session: the
+  // link token is the credential, and it only works once the match is
+  // accepted (that is when an account exists to file the CV under).
+  //
+  // The file is written by the SAME writer the in-app upload uses
+  // (saveCareerProfileDocument → user_documents 'career_cv'), and lands
+  // 'uploaded' exactly like a doctor's own in-app upload, so the candidate
+  // card, the matching board's hasCv and Submit to practice all see it with
+  // no special case. The same two checks run first: "is this a CV?" and the
+  // name check (a CV filed under the wrong doctor is a PII breach the moment
+  // it is emailed to a practice). PDF and .docx only: the checks cannot read
+  // legacy .doc, so accepting it would skip the name check.
+  if (pathname === '/api/public/practice-match/cv' && req.method === 'POST') {
+    const pcNoStore = { 'Cache-Control': 'no-store' };
+    const pcHelp = ' You can also email it to ' + OFFAPP_OPS_EMAIL + '.';
+    const pcIp = getClientIp(req);
+    const pcAllowed = await checkRateLimitWindow('practice-match-cv-ip:' + pcIp, 10, 60 * 60 * 1000);
+    if (!pcAllowed) { sendJson(res, 429, { ok: false, code: 'rate_limited', message: 'Too many tries just now. Please wait a little and try again.' + pcHelp }, pcNoStore); return; }
+    let pcBody;
+    try { pcBody = await readJsonBody(req); } catch (e) {
+      const pcTooBig = /too large/i.test(String(e && e.message));
+      sendJson(res, pcTooBig ? 413 : 400, pcTooBig
+        ? { ok: false, code: 'too_large', message: 'That file is too big. Please keep your CV under 3 MB.' + pcHelp }
+        : { ok: false, code: 'invalid', message: 'Invalid body.' }, pcNoStore);
+      return;
+    }
+    const pcRow = await offappFindByToken(String((pcBody && pcBody.t) || '').trim());
+    if (!pcRow) { sendJson(res, 404, { ok: false, code: 'not_found' }, pcNoStore); return; }
+    const pcStatus = offappMatches.effectiveStatus(pcRow, Date.now());
+    if (pcStatus !== 'accepted' || !pcRow.user_id) {
+      sendJson(res, 409, { ok: false, code: 'not_accepted', message: 'You can add your CV once you have said yes to this position.' }, pcNoStore);
+      return;
+    }
+    const pcUserId = String(pcRow.user_id);
+
+    const pcSplit = offappMatches.splitDataUrl(pcBody && pcBody.dataBase64);
+    const pcBase64 = pcSplit.base64.replace(/\s+/g, '');
+    const pcDeclaredMime = String((pcBody && pcBody.mimeType) || pcSplit.mime || '').trim().toLowerCase();
+    // File name: keep the doctor's own, minus any path and anything odd.
+    const pcFileName = (sanitizeUserString(pcBody && pcBody.fileName, 240) || 'cv').split(/[\\/]/).pop().replace(/[^\w .()\-]+/g, '_').slice(0, 160) || 'cv';
+    if (!pcBase64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(pcBase64)) {
+      sendJson(res, 400, { ok: false, code: 'invalid', message: 'We could not read that file. Please try again.' + pcHelp }, pcNoStore);
+      return;
+    }
+    const pcBuffer = Buffer.from(pcBase64, 'base64');
+    if (!pcBuffer.length) { sendJson(res, 400, { ok: false, code: 'invalid', message: 'We could not read that file. Please try again.' + pcHelp }, pcNoStore); return; }
+    // Authoritative size check on the decoded bytes.
+    if (pcBuffer.length > CAREER_PROFILE_DOCUMENT_MAX_BYTES) {
+      sendJson(res, 413, { ok: false, code: 'too_large', message: 'That file is too big. Please keep your CV under 3 MB.' + pcHelp }, pcNoStore);
+      return;
+    }
+    // Type: what the browser says AND what the first bytes say must agree.
+    const pcType = offappMatches.resolveCvType(pcBuffer, pcDeclaredMime, pcFileName);
+    if (pcType.kind !== 'pdf' && pcType.kind !== 'docx') {
+      sendJson(res, 422, {
+        ok: false,
+        code: 'unsupported_type',
+        message: (pcType.sniffed === 'doc' || pcType.declared === 'doc')
+          ? 'We cannot read older Word (.doc) files here. Please save your CV as a PDF or a .docx file and try again.' + pcHelp
+          : 'Please upload your CV as a PDF or a Word (.docx) file.' + pcHelp
+      }, pcNoStore);
+      return;
+    }
+
+    // Its own daily budget, keyed to the doctor: never spends the 5 daily CV
+    // checks they get inside the app, and caps what a leaked link can cost us.
+    const pcScanAllowed = await checkRateLimitWindow('offapp-cv-scan:' + pcUserId, 8, CAREER_PROFILE_SCAN_WINDOW_MS);
+    if (!pcScanAllowed) { sendJson(res, 429, { ok: false, code: 'rate_limited', message: 'That is a lot of tries for one day. Please email your CV to ' + OFFAPP_OPS_EMAIL + ' and we will add it for you.' }, pcNoStore); return; }
+
+    const pcScan = await verifyCareerCvWithAI(pcBuffer, pcType.mime, pcFileName);
+    if (pcScan.ok && pcScan.isCv === false) {
+      sendJson(res, 422, { ok: false, code: 'not_a_cv', message: 'This does not look like a CV. Please choose your CV file and try again. If it is a Word file, saving it as a PDF often helps.' + pcHelp }, pcNoStore);
+      return;
+    }
+    if (!pcScan.ok) {
+      // Same rule as the in-app and staff uploads: our own AI outage never
+      // blocks a CV. Staff still read it before it goes to a practice.
+      console.warn('[offapp-match cv] scan unavailable, accepting unscanned:', pcScan.reason);
+    }
+
+    const pcDoctorLabel = pcRow.doctor_name || pcRow.doctor_email;
+    // IDENTITY GUARD (see /api/career/profile/cv): only a CONFIDENT mismatch
+    // blocks; a name that could not be read never does.
+    if (pcScan.ok && pcScan.isCv !== false && pcScan.nameFound) {
+      const pcProfRes = await supabaseDbRequest('user_profiles',
+        'select=first_name,last_name,name_change_detected,name_change_note&user_id=eq.' + encodeURIComponent(pcUserId) + '&limit=1');
+      const pcProf = (pcProfRes.ok && Array.isArray(pcProfRes.data) && pcProfRes.data[0]) ? pcProfRes.data[0] : null;
+      let pcAccountName = pcProf ? [pcProf.first_name, pcProf.last_name].filter(Boolean).join(' ').trim() : '';
+      if (!hasUsableFullName(pcAccountName)) pcAccountName = await getSupabaseAuthUserFullNameById(pcUserId);
+      // Last resort: the name staff matched this doctor under, so a blank
+      // profile can never switch the check off.
+      if (!hasUsableFullName(pcAccountName)) {
+        const pcSplitName = offappMatches.splitName(pcRow.doctor_name);
+        pcAccountName = [pcSplitName.firstName, pcSplitName.lastName].filter(Boolean).join(' ').trim();
+      }
+      const pcKnownNames = [];
+      if (pcProf && pcProf.name_change_detected && pcProf.name_change_note) {
+        const pcFormer = String(pcProf.name_change_note).replace(/^\s*Document name:\s*/i, '').trim();
+        if (pcFormer) pcKnownNames.push(pcFormer);
+      }
+      if (hasUsableFullName(pcAccountName)) {
+        const pcNameCheck = crossCheckDocumentName(pcScan.nameFound, pcAccountName, pcKnownNames);
+        if (pcNameCheck.match === 'mismatch') {
+          console.warn('[offapp-match cv] IDENTITY MISMATCH, rejected: CV name "' + pcScan.nameFound + '" vs account "' + pcAccountName + '" (user ' + pcUserId + ', match ' + pcRow.id + ')');
+          // Staff typed this doctor's name when they made the match, so a
+          // mismatch can be our typo. Tell staff; tell the doctor nothing
+          // about what name we hold.
+          try {
+            await offappOpsEmail(
+              'CV upload blocked (name did not match): ' + pcDoctorLabel,
+              pcDoctorLabel + ' (' + pcRow.doctor_email + ') tried to add a CV from their practice link, but the name on the CV ("' + pcScan.nameFound + '") does not match the name on their account ("' + pcAccountName + '"). Nothing was saved.\n\n'
+              + 'If the account name is our typo, fix it on their candidate card and ask them to try again, or ask them to email the CV and file it from "Documents on file".\n\nMatch: ' + pcRow.id
+            );
+          } catch (e) {}
+          sendJson(res, 422, { ok: false, code: 'identity_mismatch', message: 'This does not look like your CV. The name on it does not match the name we have for you. Please check the file and try again, or email your CV to ' + OFFAPP_OPS_EMAIL + ' and we will sort it out.' }, pcNoStore);
+          return;
+        }
+      }
+    }
+
+    const pcSaved = await saveCareerProfileDocument(pcUserId, 'career_cv', {
+      fileName: pcFileName,
+      fileBase64: pcBase64,
+      mimeType: pcType.mime,
+      fileSize: pcBuffer.length
+    });
+    if (!pcSaved) {
+      sendJson(res, 502, { ok: false, code: 'error', message: 'We could not save your CV just now. Please try again in a moment.' + pcHelp }, pcNoStore);
+      return;
+    }
+
+    // Stamp the match (merged into whatever metadata is there now) so staff
+    // can see when it arrived. Best-effort: the CV is already filed.
+    const pcNowIso = new Date().toISOString();
+    try {
+      const pcFresh = (await offappFindById(pcRow.id)) || pcRow;
+      const pcMeta = (pcFresh.metadata && typeof pcFresh.metadata === 'object' && !Array.isArray(pcFresh.metadata)) ? pcFresh.metadata : {};
+      await offappPatchWhere(pcRow.id, { metadata: Object.assign({}, pcMeta, { cv_uploaded_at: pcNowIso, cv_file_name: pcFileName, cv_scanned: !!pcScan.ok }) });
+    } catch (e) { console.warn('[offapp-match cv] metadata stamp failed (CV is saved):', e && e.message); }
+    try { invalidateAdminDashboardCache(); } catch (e) {}
+
+    // Awaited before responding (Vercel freezes the function once it is sent).
+    try {
+      const pcCtx = (await offappLoadJobContext([pcRow.career_role_id]))[String(pcRow.career_role_id)] || { job: null, practice: null };
+      const pcNames = atsJobDisplayNames(pcCtx.job || {}, pcCtx.practice || {});
+      const pcRealPractice = pcNames.practice || (pcCtx.job && pcCtx.job.practice_name) || 'the practice';
+      await offappOpsEmail(
+        'CV received from ' + pcDoctorLabel + ' for ' + pcRealPractice,
+        'CV received from ' + pcDoctorLabel + ' (' + pcRow.doctor_email + ') for ' + pcRealPractice + '. It is on their candidate card; you can now Submit to practice.\n\n'
+        + 'File: ' + pcFileName + '\n'
+        + (pcScan.ok ? 'Checked: it reads as a CV and the name matches.' : 'Note: the automatic CV check was unavailable, so please read it before you send it on.') + '\n\n'
+        + 'Match: ' + pcRow.id + '\nMatched by: ' + (pcRow.created_by || 'unknown')
+      );
+    } catch (e) { console.warn('[offapp-match cv] ops email failed (CV is saved):', e && e.message); }
+
+    sendJson(res, 200, { ok: true, cvOnFile: true, fileName: pcFileName }, pcNoStore);
     return;
   }
 

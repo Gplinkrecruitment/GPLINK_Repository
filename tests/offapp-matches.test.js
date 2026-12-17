@@ -30,7 +30,7 @@ const LEAD_ID = crypto.randomUUID();
 const LEAD_EMAIL = 'priya.sharma@example.com';
 const LEAD_PHONE = '+447700900111';
 
-let server, port, sbServer, sbPort, resendServer, resendPort, dtServer, dtPort, realFetch;
+let server, port, sbServer, sbPort, resendServer, resendPort, dtServer, dtPort, aiServer, aiPort, realFetch;
 
 function role(id, extra) {
   return Object.assign({
@@ -152,6 +152,13 @@ function startSupabaseEmulator() {
         send(200, user);
         return;
       }
+      // Storage stub: remembers what was uploaded (path + size), can be made to fail.
+      if (u.pathname.startsWith('/storage/v1/')) {
+        const chunks = []; for await (const c of req) chunks.push(c);
+        if (storageMode === 'fail') { send(500, { message: 'simulated storage outage' }); return; }
+        storageObjects.push({ path: decodeURIComponent(u.pathname), bytes: Buffer.concat(chunks).length, type: req.headers['content-type'] });
+        send(200, {}); return;
+      }
       const m = u.pathname.match(/^\/rest\/v1\/([^/]+)$/);
       if (!m) { send(404, { message: 'not found' }); return; }
       const rows = tableOf(decodeURIComponent(m[1]));
@@ -190,6 +197,30 @@ function startSupabaseEmulator() {
       send(405, { message: 'method not allowed' });
     });
     sbServer.listen(0, '127.0.0.1', () => { sbPort = sbServer.address().port; resolve(); });
+  });
+}
+
+const storageObjects = [];
+let storageMode = 'ok'; // 'ok' | 'fail'
+
+// The CV check (Anthropic) stub. 'down' is the default so every other test in
+// this file runs exactly as it did with no AI: the call fails, and the CV
+// route's "never block on our own outage" rule applies.
+let aiMode = 'down'; // 'down' | 'cv' | 'wrong_name' | 'not_cv'
+let aiCalls = 0;
+function startAiServer() {
+  return new Promise((resolve) => {
+    aiServer = http.createServer(async (req, res) => {
+      await readBody(req);
+      aiCalls += 1;
+      if (aiMode === 'down') { res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end('simulated AI outage'); return; }
+      const out = aiMode === 'not_cv'
+        ? { isCv: false, nameFound: null, reason: 'This appears to be an employment contract — not a CV' }
+        : { isCv: true, nameFound: aiMode === 'wrong_name' ? 'Sana Ahsan' : 'Priya Sharma', reason: 'Curriculum vitae' };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(out) }], usage: { input_tokens: 10, output_tokens: 10 } }));
+    });
+    aiServer.listen(0, '127.0.0.1', () => { aiPort = aiServer.address().port; resolve(); });
   });
 }
 
@@ -246,7 +277,8 @@ const staff = (method, p, body) => httpReq(method, p, body, { Host: SUPER_HOST, 
 // are real here) never make one test depend on how many another one sent.
 const doctor = (ip) => ({
   get: (token) => httpReq('GET', '/api/public/practice-match?t=' + encodeURIComponent(token), null, { 'X-Forwarded-For': ip }),
-  respond: (body) => httpReq('POST', '/api/public/practice-match/respond', body, { 'X-Forwarded-For': ip })
+  respond: (body) => httpReq('POST', '/api/public/practice-match/respond', body, { 'X-Forwarded-For': ip }),
+  cv: (body) => httpReq('POST', '/api/public/practice-match/cv', body, { 'X-Forwarded-For': ip })
 });
 const matchRow = (id) => db.offapp_matches.find((r) => r.id === id);
 const emailsTo = (addr) => emails.filter((e) => e && [].concat(e.to || []).some((t) => String(t).toLowerCase().includes(addr.toLowerCase())));
@@ -266,6 +298,7 @@ beforeAll(async () => {
   await startSupabaseEmulator();
   await startResendCaptureServer();
   await startDoubletickCaptureServer();
+  await startAiServer();
   process.env.AGENT_SKIP_DOTENV = 'true';
   process.env.NODE_ENV = 'test';
   process.env.AUTH_DISABLED = 'false';
@@ -276,7 +309,8 @@ beforeAll(async () => {
   process.env.SUPABASE_URL = `http://127.0.0.1:${sbPort}`;
   process.env.SUPABASE_PUBLISHABLE_KEY = 'test-anon-key';
   process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service-role-key';
-  process.env.ANTHROPIC_API_KEY = '';
+  process.env.ANTHROPIC_API_KEY = 'test-anthropic-key';
+  process.env.ANTHROPIC_MESSAGES_URL = `http://127.0.0.1:${aiPort}/v1/messages`;
   process.env.OPENAI_API_KEY = '';
   process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL = '';
   process.env.ZOHO_RECRUIT_CLIENT_ID = '';
@@ -310,6 +344,7 @@ afterAll(async () => {
   if (sbServer) await new Promise((r) => sbServer.close(r));
   if (resendServer) await new Promise((r) => resendServer.close(r));
   if (dtServer) await new Promise((r) => dtServer.close(r));
+  if (aiServer) await new Promise((r) => aiServer.close(r));
   try { fs.unlinkSync(DB_FILE); } catch {}
 });
 
@@ -503,7 +538,8 @@ describe('doctor: GET /api/public/practice-match', () => {
     expect(res.body.match.status).toBe('sent');
     expect(res.body.match.firstName).toBe('Priya');
     expect(res.body.match.expiresAt).toBe(matchRow(m101.id).expires_at);
-    expect(Object.keys(res.body.match).sort()).toEqual(['expiresAt', 'firstName', 'note', 'status']);
+    expect(Object.keys(res.body.match).sort()).toEqual(['cvOnFile', 'expiresAt', 'firstName', 'note', 'status']);
+    expect(res.body.match.cvOnFile).toBe(false);
     expectDoctorSafe(res.raw);
     expect(res.raw).not.toContain('Ocean Street');
     expect(res.raw.toLowerCase()).not.toContain(LEAD_EMAIL);
@@ -591,7 +627,7 @@ describe('doctor: POST /api/public/practice-match/respond', () => {
     const waBefore = whatsapps.length;
     const res = await d.respond({ t: m101.token, action: 'accept' });
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ ok: true, status: 'accepted', accountCreated: true });
+    expect(res.body).toEqual({ ok: true, status: 'accepted', accountCreated: true, cvOnFile: false });
 
     // The account: created with no password, name split, phone carried.
     expect(authUsers.length).toBe(1);
@@ -662,7 +698,9 @@ describe('doctor: POST /api/public/practice-match/respond', () => {
 
     const docText = emailText(toDoctor[0]);
     expectDoctorSafe(docText);
-    expect(docText).toMatch(/reply to this email with your CV/i);
+    // The CV ask: add it on their own private page (the link) or reply with it.
+    expect(docText).toMatch(/reply to this email with it attached/i);
+    expect(docText).toContain('https://app.mygplink.com.au/pages/practice-match?t=' + m101.token);
     expect(docText).toMatch(/introduce you to the practice/i);
     expect(docText).toMatch(/interview time/i);
     expect(docText).toContain('Set your password');
@@ -679,7 +717,7 @@ describe('doctor: POST /api/public/practice-match/respond', () => {
     const emailsBefore = emails.length;
     const res = await d.respond({ t: m101.token, action: 'accept' });
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ ok: true, status: 'accepted', already: true });
+    expect(res.body).toEqual({ ok: true, status: 'accepted', already: true, cvOnFile: false });
     expect(authUsers.length).toBe(1);
     expect(db.gp_applications.filter((a) => a.user_id === authUsers[0].id).length).toBe(1);
     expect(db.registration_tasks.filter((t) => /Submit Priya Sharma/.test(t.title || '')).length).toBe(1);
@@ -854,5 +892,262 @@ describe('staff: POST /api/ats/offapp-matches/action', () => {
     const answered = await staff('POST', '/api/ats/offapp-matches/action', { id: m101.id, action: 'cancel' });
     expect(answered.status).toBe(409);
     expect(matchRow(m101.id).status).toBe('accepted');
+  });
+});
+
+// ── The doctor adds their CV from the "You are in." screen ───────────────────
+// m101 was accepted above: Dr Priya Sharma, role 101 at REAL_PRACTICE, with a
+// brand new account. Runs last, in order.
+describe('doctor: POST /api/public/practice-match/cv', () => {
+  const PDF = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(2048, 0x20), Buffer.from('\n%%EOF')]);
+  const DOCX = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(1024, 0x00)]);
+  const OLD_DOC = Buffer.concat([Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]), Buffer.alloc(1024, 0x00)]);
+  const PDF_MIME = 'application/pdf';
+  const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  const file = (buf, name, mime) => ({ fileName: name, mimeType: mime, dataBase64: buf.toString('base64') });
+  const userId = () => matchRow(m101.id).user_id;
+  const cvRows = () => db.user_documents.filter((r) => r.user_id === userId() && r.document_key === 'career_cv');
+  const snapshot = () => ({ docs: db.user_documents.length, stored: storageObjects.length, mails: emails.length });
+
+  it('an unknown link is a plain 404 and stores nothing', async () => {
+    const d = doctor('203.0.113.70');
+    const before = snapshot();
+    for (const t of ['', 'nope', crypto.randomBytes(24).toString('base64url')]) {
+      const res = await d.cv(Object.assign({ t }, file(PDF, 'cv.pdf', PDF_MIME)));
+      expect(res.status).toBe(404);
+      expect(res.body).toEqual({ ok: false, code: 'not_found' });
+      expect(res.headers['cache-control']).toMatch(/no-store/);
+    }
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('only works once the doctor has said yes (409 not_accepted for sent, declined, expired, cancelled)', async () => {
+    const d = doctor('203.0.113.71');
+    const before = snapshot();
+    const rows = [
+      seedMatch({ career_role_id: 106 }),
+      seedMatch({ career_role_id: 106, status: 'declined' }),
+      seedMatch({ career_role_id: 106, expires_at: new Date(Date.now() - DAY).toISOString() }),
+      seedMatch({ career_role_id: 106, status: 'cancelled' }),
+      // "accepted" with no account behind it can never file a CV either.
+      seedMatch({ career_role_id: 106, status: 'accepted' })
+    ];
+    for (const row of rows) {
+      const res = await d.cv(Object.assign({ t: row.token }, file(PDF, 'cv.pdf', PDF_MIME)));
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('not_accepted');
+      expectDoctorSafe(res.raw);
+    }
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('GET says cvOnFile:false before anything is uploaded', async () => {
+    const view = await doctor('203.0.113.72').get(m101.token);
+    expect(view.status).toBe(200);
+    expect(view.body.match.status).toBe('accepted');
+    expect(view.body.match.cvOnFile).toBe(false);
+    // A link that is not accepted never reports a CV, whatever is on file.
+    const open = seedMatch({ career_role_id: 106, user_id: 'u-existing-1' });
+    db.user_documents.push({ id: 'doc-x', user_id: 'u-existing-1', document_key: 'career_cv', country_code: 'GB', status: 'uploaded', file_url: 'x', storage_path: 'x' });
+    const openView = await doctor('203.0.113.72').get(open.token);
+    expect(openView.body.match.status).toBe('sent');
+    expect(openView.body.match.cvOnFile).toBe(false);
+  });
+
+  it('rejects the wrong file type, checked by the bytes as well as the label, and stores nothing', async () => {
+    const d = doctor('203.0.113.73');
+    const before = snapshot();
+    const aiBefore = aiCalls;
+    const cases = [
+      file(Buffer.from('\x89PNG\r\n\x1a\n' + 'x'.repeat(200), 'latin1'), 'photo.png', 'image/png'),
+      file(Buffer.from('MZ' + 'x'.repeat(200)), 'cv.pdf', PDF_MIME),           // says PDF, is not
+      file(PDF, 'cv.docx', DOCX_MIME),                                          // says Word, is a PDF
+      file(DOCX, 'cv.pdf', PDF_MIME),                                           // says PDF, is a zip
+      file(PDF, 'cv.txt', ''),                                                  // no type, wrong extension
+      file(OLD_DOC, 'cv.doc', 'application/msword')                             // legacy Word: cannot be name-checked
+    ];
+    for (const c of cases) {
+      const res = await d.cv(Object.assign({ t: m101.token }, c));
+      expect(res.status).toBe(422);
+      expect(res.body.code).toBe('unsupported_type');
+      expect(res.body.message).toContain('hello@mygplink.com.au');
+      expectDoctorSafe(res.raw);
+    }
+    expect(snapshot()).toEqual(before);
+    expect(aiCalls).toBe(aiBefore); // never spends a CV check on a file we will not take
+  });
+
+  it('rejects a file over 3 MB (413) and unreadable data (400), and stores nothing', async () => {
+    const d = doctor('203.0.113.74');
+    const before = snapshot();
+    const big = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(3 * 1024 * 1024 + 10, 0x20)]);
+    const res = await d.cv(Object.assign({ t: m101.token }, file(big, 'big.pdf', PDF_MIME)));
+    expect(res.status).toBe(413);
+    expect(res.body.code).toBe('too_large');
+    expect(res.body.message).toContain('hello@mygplink.com.au');
+    const junk = await d.cv({ t: m101.token, fileName: 'cv.pdf', mimeType: PDF_MIME, dataBase64: '<<<not base64>>>' });
+    expect(junk.status).toBe(400);
+    const empty = await d.cv({ t: m101.token, fileName: 'cv.pdf', mimeType: PDF_MIME });
+    expect(empty.status).toBe(400);
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('a CV in somebody else\'s name is refused: nothing stored, staff told, the doctor is not shown any name', async () => {
+    const d = doctor('203.0.113.75');
+    aiMode = 'wrong_name';
+    const before = snapshot();
+    const res = await d.cv(Object.assign({ t: m101.token }, file(PDF, 'cv.pdf', PDF_MIME)));
+    aiMode = 'down';
+    expect(res.status).toBe(422);
+    expect(res.body.code).toBe('identity_mismatch');
+    expect(res.body.message).toMatch(/does not look like your CV/);
+    expect(res.raw).not.toContain('Sana');
+    expect(res.raw).not.toContain('Sharma');
+    expectDoctorSafe(res.raw);
+    expect(db.user_documents.length).toBe(before.docs);
+    expect(storageObjects.length).toBe(before.stored);
+    expect(matchRow(m101.id).metadata.cv_uploaded_at).toBeUndefined();
+    const sent = emails.slice(before.mails);
+    expect(sent.length).toBe(1);
+    expect([].concat(sent[0].to).join(',')).toContain('hello@mygplink.com.au');
+    expect(emailText(sent[0])).toMatch(/Sana Ahsan/);
+    expect(emailText(sent[0])).toMatch(/Nothing was saved/);
+  });
+
+  it('a file that is not a CV is refused and stores nothing', async () => {
+    const d = doctor('203.0.113.76');
+    aiMode = 'not_cv';
+    const before = snapshot();
+    const res = await d.cv(Object.assign({ t: m101.token }, file(PDF, 'contract.pdf', PDF_MIME)));
+    aiMode = 'down';
+    expect(res.status).toBe(422);
+    expect(res.body.code).toBe('not_a_cv');
+    expectDoctorSafe(res.raw);
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('a storage failure is an honest error, with nothing recorded', async () => {
+    const d = doctor('203.0.113.77');
+    aiMode = 'cv'; storageMode = 'fail';
+    const before = snapshot();
+    const res = await d.cv(Object.assign({ t: m101.token }, file(PDF, 'cv.pdf', PDF_MIME)));
+    aiMode = 'down'; storageMode = 'ok';
+    expect(res.status).toBe(502);
+    expect(res.body.ok).toBe(false);
+    expect(db.user_documents.length).toBe(before.docs);
+    expect(emails.length).toBe(before.mails);
+    expect(matchRow(m101.id).metadata.cv_uploaded_at).toBeUndefined();
+  });
+
+  it('happy path: files the CV as the doctor\'s own career_cv, stamps the match, emails staff with the real practice', async () => {
+    const d = doctor('203.0.113.78');
+    aiMode = 'cv';
+    matchRow(m101.id).metadata = Object.assign({}, matchRow(m101.id).metadata, { keep_me: 'yes' });
+    const before = snapshot();
+    const res = await d.cv(Object.assign({ t: m101.token }, { fileName: 'C:\\Users\\priya\\Priya Sharma CV.pdf', mimeType: PDF_MIME, dataBase64: 'data:application/pdf;base64,' + PDF.toString('base64') }));
+    aiMode = 'down';
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true, cvOnFile: true, fileName: 'Priya Sharma CV.pdf' });
+    expect(res.headers['cache-control']).toMatch(/no-store/);
+    expectDoctorSafe(res.raw);
+
+    // The same row an in-app upload writes: career_cv, status 'uploaded' (not staff 'approved').
+    const rows = cvRows();
+    expect(rows.length).toBe(1);
+    expect(rows[0].status).toBe('uploaded');
+    expect(rows[0].file_name).toBe('Priya Sharma CV.pdf');
+    expect(rows[0].mime_type).toBe(PDF_MIME);
+    expect(rows[0].file_size).toBe(PDF.length);
+    expect(rows[0].storage_path).toBeTruthy();
+    expect(storageObjects.length).toBe(before.stored + 1);
+    expect(storageObjects[storageObjects.length - 1].bytes).toBe(PDF.length);
+
+    // Match stamped, existing metadata kept.
+    const meta = matchRow(m101.id).metadata;
+    expect(meta.keep_me).toBe('yes');
+    expect(Date.parse(meta.cv_uploaded_at)).toBeGreaterThan(Date.now() - 60000);
+    expect(meta.cv_file_name).toBe('Priya Sharma CV.pdf');
+    expect(matchRow(m101.id).status).toBe('accepted');
+
+    // One email, to staff only, naming the real practice.
+    const sent = emails.slice(before.mails);
+    expect(sent.length).toBe(1);
+    expect([].concat(sent[0].to).join(',')).toContain('hello@mygplink.com.au');
+    expect(sent[0].subject).toContain('CV received from');
+    expect(sent[0].subject).toContain(REAL_PRACTICE);
+    expect(emailText(sent[0])).toMatch(/Submit to practice/);
+    expect(emailsTo(LEAD_EMAIL).filter((e) => sent.includes(e)).length).toBe(0);
+  });
+
+  it('GET now says cvOnFile:true and never exposes the file, its name or its path', async () => {
+    const view = await doctor('203.0.113.79').get(m101.token);
+    expect(view.status).toBe(200);
+    expect(view.body.match.cvOnFile).toBe(true);
+    expect(Object.keys(view.body.match).sort()).toEqual(['cvOnFile', 'expiresAt', 'firstName', 'note', 'status']);
+    expect(view.raw).not.toContain('Priya Sharma CV');
+    expect(view.raw).not.toContain(cvRows()[0].storage_path);
+    expect(view.raw).not.toContain('user_id');
+    expectDoctorSafe(view.raw);
+    // Tapping Yes again on the accepted link reports it too.
+    const again = await doctor('203.0.113.79').respond({ t: m101.token, action: 'accept' });
+    expect(again.body).toEqual({ ok: true, status: 'accepted', already: true, cvOnFile: true });
+  });
+
+  it('a second upload replaces the first (one row): a real Word .docx, read and name-checked', async () => {
+    const d = doctor('203.0.113.80');
+    // A minimal but genuine .docx, so the server can read its text.
+    const { default: JSZip } = await import('jszip');
+    const zip = new JSZip();
+    zip.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+    zip.file('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+    zip.file('word/document.xml', '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Dr Priya Sharma. Curriculum vitae. GP, London, 2015 to 2026.</w:t></w:r></w:p></w:body></w:document>');
+    const REAL_DOCX = await zip.generateAsync({ type: 'nodebuffer' });
+    expect(REAL_DOCX.subarray(0, 2).toString()).toBe('PK');
+
+    // A zip that only looks like Word is turned away by the reader, nothing stored.
+    aiMode = 'cv';
+    const fakeBefore = snapshot();
+    const fake = await d.cv(Object.assign({ t: m101.token }, file(DOCX, 'fake.docx', DOCX_MIME)));
+    expect(fake.status).toBe(422);
+    expect(fake.body.code).toBe('not_a_cv');
+    expect(snapshot()).toEqual(fakeBefore);
+
+    const before = snapshot();
+    const res = await d.cv(Object.assign({ t: m101.token }, file(REAL_DOCX, 'Priya CV v2.docx', '')));
+    aiMode = 'down';
+    expect(res.status).toBe(200);
+    expect(res.body.fileName).toBe('Priya CV v2.docx');
+    const rows = cvRows();
+    expect(rows.length).toBe(1);
+    expect(rows[0].file_name).toBe('Priya CV v2.docx');
+    expect(rows[0].mime_type).toBe(DOCX_MIME);
+    expect(rows[0].status).toBe('uploaded');
+    expect(matchRow(m101.id).metadata.cv_file_name).toBe('Priya CV v2.docx');
+    expect(matchRow(m101.id).metadata.keep_me).toBe('yes');
+    const sent = emails.slice(before.mails);
+    expect(sent.length).toBe(1);
+    expect(emailText(sent[0])).toMatch(/reads as a CV and the name matches/);
+  });
+
+  it('our own AI outage never blocks a CV: it is saved, and staff are told it was not checked', async () => {
+    const d = doctor('203.0.113.82');
+    expect(aiMode).toBe('down');
+    const before = snapshot();
+    const res = await d.cv(Object.assign({ t: m101.token }, file(PDF, 'Priya CV v3.pdf', PDF_MIME)));
+    expect(res.status).toBe(200);
+    expect(cvRows().length).toBe(1);
+    expect(cvRows()[0].file_name).toBe('Priya CV v3.pdf');
+    expect(matchRow(m101.id).metadata.cv_scanned).toBe(false);
+    const sent = emails.slice(before.mails);
+    expect(sent.length).toBe(1);
+    expect(emailText(sent[0])).toMatch(/check was unavailable/);
+  });
+
+  it('is rate limited per connection', async () => {
+    const d = doctor('203.0.113.81');
+    let last;
+    for (let i = 0; i < 11; i++) last = await d.cv({ t: 'nope' });
+    expect(last.status).toBe(429);
+    expect(last.body.code).toBe('rate_limited');
   });
 });
