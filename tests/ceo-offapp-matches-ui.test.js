@@ -396,10 +396,49 @@ describe('modal', () => {
     expect(html).toContain('The doctor sees the practice with the name hidden until they are introduced.');
   });
 
+  it('result screen: says WhatsApp covered only the first practice, and shows a note-scrub warning', () => {
+    const two = [{ id: 'a', practice: 'P1', role: 'GP', link: 'https://x/a' }, { id: 'b', practice: 'P2', role: 'GP', link: 'https://x/b' }];
+    const html = O.modalResultHtml({ matches: two, email: { sent: true }, whatsapp: { sent: true }, warnings: ['We removed a practice name or contact detail from your note, so the doctor will not see it.'] }, { send_email: true, send_whatsapp: true });
+    expect(html).toContain('WhatsApp sent for the first practice; the email has all of them');
+    expect(html).toContain('We removed a practice name or contact detail from your note');
+    const one = O.modalResultHtml({ matches: [two[0]], email: { sent: true }, whatsapp: { sent: true } }, { send_email: true, send_whatsapp: true });
+    expect(one).toContain('WhatsApp sent ✓');
+    expect(one).not.toContain('first practice');
+  });
+
+  it('panel: uses the server\'s true totals and says when the list is capped', () => {
+    const rows = [{ id: '1', status: 'sent', doctor_name: 'A', practice: 'P', expires_at: new Date(Date.now() + 86400000).toISOString() }];
+    const html = O.panelHtml({ matches: rows, counts: { total: 217, sent: 200, opened: 3, accepted: 12, declined: 5, expired: 0, cancelled: 0 }, filter: 'all' }, Date.now());
+    expect(html).toContain('All 217');
+    expect(html).toContain('Accepted 12');
+    expect(html).toContain('Declined 5');
+    expect(html).toContain('Showing the latest 1 of 217');
+    expect(html).toContain('12 accepted');
+    // Without server totals it counts what it holds, and shows no cap note.
+    const plain = O.panelHtml({ matches: rows, filter: 'all' }, Date.now());
+    expect(plain).toContain('All 1');
+    expect(plain).not.toContain('Showing the latest');
+  });
+
+  it('source: the pop-up fits a phone, the footer stays visible, and the panel refetches after every action', () => {
+    expect(offappSrc).toContain('max-width:calc(100vw - 40px)');
+    expect(offappSrc).toContain('.ats-offapp-modal .ats-modal-body{flex:1 1 auto;min-height:0;overflow-y:auto;');
+    expect(offappSrc).toContain('var PANEL_STALE_MS = 4000;');
+    const action = offappSrc.slice(offappSrc.indexOf('function onRowAction'), offappSrc.indexOf('LEAD DRAWER SECTION'));
+    expect(action.match(/refreshAll\(\);/g).length).toBe(2); // on failure AND on success
+    // A lead-prefilled pop-up whose email was changed no longer belongs to that lead.
+    expect(offappSrc).toContain("enquiry_id: sameLead ? modal.prefill.enquiry_id : ''");
+    // Closing a pop-up opened from a lead puts the lead drawer back.
+    expect(offappSrc).toContain('window.CeoLeads.open(backTo);');
+  });
+
   it('channel lines: sent, not sent with the reason, and WhatsApp only when it was attempted', () => {
     expect({ ...O.channelLine('Email', { sent: true }, true) }).toEqual({ ok: true, text: 'Email sent ✓' });
-    expect(O.channelLine('Email', { sent: false, reason: 'Mailbox rejected the address' }, true).text).toBe('Email not sent: Mailbox rejected the address');
-    expect(O.channelLine('Email', { sent: false, reason: 'some_new_code' }, true).text).toBe('Email not sent: some new code');
+    // A raw error from the mail / WhatsApp service is never shown to staff.
+    const friendly = 'the send failed. Copy the link or the message and send it yourself';
+    expect(O.channelLine('Email', { sent: false, reason: 'Resend API error: 500 {"message":"boom"}' }, true).text).toBe('Email not sent: ' + friendly);
+    expect(O.channelLine('Email', { sent: false, reason: 'some_new_code' }, true).text).toBe('Email not sent: ' + friendly);
+    expect(O.channelLine('WhatsApp', { sent: false, reason: 'bad_phone' }, true).text).toBe('WhatsApp not sent: the phone number does not look right');
     expect(O.channelLine('Email', { sent: false }, false).text).toBe('Email not sent: you chose not to send one');
     const quiet = O.modalResultHtml({ matches: [], email: { sent: true }, whatsapp: { sent: false } }, { send_email: true, send_whatsapp: false });
     expect(quiet).not.toContain('WhatsApp not sent');
@@ -600,7 +639,7 @@ describe('listeners are wired once', () => {
 
 describe('dashboard wiring', () => {
   it('loads the new script with its buster, after shared and before the modules that call it', () => {
-    const tag = '<script src="/js/ceo-ats-offapp.js?v=20261214a"></script>';
+    const tag = '<script src="/js/ceo-ats-offapp.js?v=20261218a"></script>';
     expect(ceoHtml).toContain(tag);
     expect((ceoHtml.match(/\/js\/ceo-ats-offapp\.js/g) || []).length).toBe(1);
     const at = ceoHtml.indexOf(tag);
@@ -633,7 +672,23 @@ describe('dashboard wiring', () => {
     expect(read('css/ceo-ats.css')).not.toContain('ats-offapp-');
   });
 
-  it('dates are viewer-local: no timeZone option anywhere in the module', () => {
-    expect(offappSrc).not.toMatch(/timeZone\s*:/);
+  it('dates are viewer-local, with ONE exception: the day a link closes is shown in UTC, the same date the doctor reads', () => {
+    expect(offappSrc.match(/timeZone\s*:/g).length).toBe(1);
+    expect(offappSrc).toContain("return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });");
+    expect(offappSrc).toContain("' · held until ' + A.esc(fmtExpiryDate(m.expires_at))");
+    expect(offappSrc).toContain("A.esc(fmtExpiryDate(m.expires_at) || '—')");
+    expect(offappSrc).not.toContain('fmtDate(m.expires_at)');
+  });
+  it('accepted rows carry a CV tag in the panel and in the lead section', () => {
+    expect(offappSrc).toContain("if (m.cvOnFile !== true) return '<div class=\"ats-offapp-cv ats-offapp-cv-none\">No CV yet</div>';");
+    expect(offappSrc).toContain('CV not checked</div>');
+    expect(offappSrc).toContain('CV on file</div>');
+    expect(offappSrc.match(/cvTagHtml\(m\)/g).length).toBe(3); // definition + panel pill + lead row
+  });
+  it('a number with no country code says so, the empty state names the real button, and Escape waits a tick', () => {
+    expect(offappSrc).toContain("no_country_code: 'add the country code to the phone number (for example +44…)'");
+    expect(offappSrc).toContain('They tap "Yes, put me forward" or "Not for me"');
+    expect(offappSrc).not.toContain('They tap Accept');
+    expect(offappSrc).toContain('setTimeout(closeModal, 0);');
   });
 });

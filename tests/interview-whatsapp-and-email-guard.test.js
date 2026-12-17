@@ -37,7 +37,7 @@ describe('interview WhatsApp templates', () => {
     expect(s.split("'confirmed_gp'").length - 1).toBe(2);
     const resend = s.indexOf('async function resendInterviewConfirmation(');
     expect(resend).toBeGreaterThan(0);
-    expect(s.slice(resend, resend + 9000)).toContain("'confirmed_gp', [gpFirst, practiceLabel, gpWhen, waJoin]");
+    expect(s.slice(resend, resend + 9000)).toContain("'confirmed_gp', [gpFirst, rlWaLabel, gpWhen, waJoin]"); // rlWaLabel = the practice name, or "the practice" for a doctor with no ID check yet
   });
   it("main's WhatsApp helper is guarded by the test allowlist and treats a FAILED row as a failure", () => {
     const h = s.slice(s.indexOf('async function sendInterviewWhatsappTemplate('), s.indexOf('async function sendInterviewWhatsappTemplate(') + 3000);

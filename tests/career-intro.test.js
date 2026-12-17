@@ -72,3 +72,15 @@ describe('buildCandidateIntro', () => {
     expect(out.paragraph).not.toContain('holding the  ');
   });
 });
+
+describe('buildCandidateIntro: a doctor we know nothing about yet', () => {
+  it('claims no pathway and no training country for an empty profile (off-app match)', () => {
+    const intro = buildCandidateIntro({ gpName: 'Amina Khan' });
+    expect(intro.paragraph).toBe('Dr Amina Khan is a GP who would like to work in Australia. GP Link will confirm their qualifications and registration pathway with you.');
+    expect(intro.paragraph).not.toMatch(/Expedited|Specialist Pathway|internationally trained|PEP/);
+    expect(intro.pathwayLabel).toBe('');
+    expect(intro.facts).toEqual([]);
+    // A known profile is unchanged.
+    expect(buildCandidateIntro({ gpName: 'Amina Khan', countryCode: 'GB' }).paragraph).toContain('Expedited Specialist Pathway');
+  });
+});

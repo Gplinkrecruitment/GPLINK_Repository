@@ -662,9 +662,9 @@ describe('accept WITH the agreed interview time — books it, skips the availabi
     // Both scripts changed → both cache keys bumped (and the CSS key may never
     // fall behind the candidates key — see tests/ats-endpoints.test.js).
     const html = read('pages/ceo-dashboard.html');
-    expect(html).toContain('/js/ceo-ats-candidates.js?v=20261129a');
+    expect(html).toContain('/js/ceo-ats-candidates.js?v=20261218a');
     expect(html).toContain('/js/ceo-ats-jobs.js?v=20261218a');
-    expect(html).toContain('/css/ceo-ats.css?v=20261129a');
+    expect(html).toContain('/css/ceo-ats.css?v=20261218a');
   });
 });
 
@@ -731,8 +731,8 @@ describe('two accepts for the same interview at the same instant book ONCE and m
     // No other bare delegated listener on the panel is added per render.
     expect(cand.match(/host\.addEventListener\('(click|change)', function/g)).toBeNull();
     const html = read('pages/ceo-dashboard.html');
-    expect(html).toContain('/js/ceo-ats-candidates.js?v=20261129a');
-    expect(html).toContain('/css/ceo-ats.css?v=20261129a');
+    expect(html).toContain('/js/ceo-ats-candidates.js?v=20261218a');
+    expect(html).toContain('/css/ceo-ats.css?v=20261218a');
   });
 
   it('the booking write is conditional and every booking caller handles the loser', () => {
@@ -835,7 +835,7 @@ describe('ops: re-send the interview link (POST /api/admin/ops/resend-interview-
     const prMail = sends.find((b) => [].concat(b.to).includes('anna@greenslopes-test.local'));
     expect(gpMail).toBeTruthy();
     expect(prMail).toBeTruthy();
-    expect(gpMail.subject).toBe('Your interview link — please use this one');
+    expect(gpMail.subject).toBe('Your interview link: please use this one');
     expect(prMail.subject).toBe('Interview link for Manual Doctor — please use this one');
     for (const m of [gpMail, prMail]) {
       expect(String(m.html)).toContain(LINK);

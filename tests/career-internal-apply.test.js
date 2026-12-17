@@ -52,7 +52,12 @@ const db = {
     // that key so these apply-mechanics tests aren't blocked by the gate
     // they don't intend to exercise.
     { id: 'doc-cv-gp', user_id: GP.userId, document_key: 'career_cv', status: 'uploaded', updated_at: NOW },
-    { id: 'doc-cv-placed', user_id: PLACED.userId, document_key: 'career_cv', status: 'uploaded', updated_at: NOW }
+    { id: 'doc-cv-placed', user_id: PLACED.userId, document_key: 'career_cv', status: 'uploaded', updated_at: NOW },
+    // The ID check PASSED for these doctors: the identity document row carries
+    // the server-only marker (see gpIdCheckDone). Without it a CV alone never
+    // names a practice (owner rule: the ID check can never be skipped).
+    { id: 'doc-id-gp', user_id: GP.userId, document_key: 'identity', status: 'uploaded', ai_review_state: 'id_verified', created_at: NOW, updated_at: NOW },
+    { id: 'doc-id-placed', user_id: PLACED.userId, document_key: 'identity', status: 'uploaded', ai_review_state: 'id_verified', created_at: NOW, updated_at: NOW }
   ],
   user_roles: [],
   career_roles: [

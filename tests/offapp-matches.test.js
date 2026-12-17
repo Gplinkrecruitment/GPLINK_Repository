@@ -11,7 +11,7 @@
 // The owner rule these tests exist to hold: the doctor NEVER sees the real
 // practice name (not in the page JSON, not in either email, not in the share
 // text), and the application is never inserted in a way that reveals it.
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -47,7 +47,7 @@ function role(id, extra) {
 
 const db = {
   user_profiles: [
-    { user_id: 'u-existing-1', email: 'has.account@example.com', first_name: 'Hasan', last_name: 'Account' },
+    { user_id: 'u-existing-1', email: 'has.account@example.com', first_name: 'Hasan', last_name: 'Account', onboarding_completed_at: '2026-10-01T00:00:00.000Z' },
     { user_id: 'u-capped-2', email: 'capped@example.com', first_name: 'Cap', last_name: 'Ped' },
     { user_id: 'u-closed-3', email: 'closed@example.com', first_name: 'Clo', last_name: 'Sed' }
   ],
@@ -152,6 +152,18 @@ function startSupabaseEmulator() {
         send(200, user);
         return;
       }
+      // GET one auth user / list by email (used for "have they ever signed in?"
+      // and for the concurrent-create fallback).
+      const oneUser = u.pathname.match(/^\/auth\/v1\/admin\/users\/([^/]+)$/);
+      if (oneUser && req.method === 'GET') {
+        const found = authUsers.find((x) => x.id === decodeURIComponent(oneUser[1]));
+        if (!found) { send(404, { message: 'User not found' }); return; }
+        send(200, found); return;
+      }
+      if (u.pathname === '/auth/v1/admin/users' && req.method === 'GET') {
+        const want = String(u.searchParams.get('email') || '').toLowerCase();
+        send(200, { users: authUsers.filter((x) => !want || x.email === want) }); return;
+      }
       // Storage stub: remembers what was uploaded (path + size), can be made to fail.
       if (u.pathname.startsWith('/storage/v1/')) {
         const chunks = []; for await (const c of req) chunks.push(c);
@@ -206,17 +218,19 @@ let storageMode = 'ok'; // 'ok' | 'fail'
 // The CV check (Anthropic) stub. 'down' is the default so every other test in
 // this file runs exactly as it did with no AI: the call fails, and the CV
 // route's "never block on our own outage" rule applies.
-let aiMode = 'down'; // 'down' | 'cv' | 'wrong_name' | 'not_cv'
+let aiMode = 'down'; // 'down' | 'cv' | 'wrong_name' | 'not_cv' | 'no_name'
 let aiCalls = 0;
+let lastAiBody = '';
 function startAiServer() {
   return new Promise((resolve) => {
     aiServer = http.createServer(async (req, res) => {
-      await readBody(req);
+      const aiRaw = await readBody(req);
+      lastAiBody = typeof aiRaw === 'string' ? aiRaw : JSON.stringify(aiRaw || '');
       aiCalls += 1;
       if (aiMode === 'down') { res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end('simulated AI outage'); return; }
       const out = aiMode === 'not_cv'
         ? { isCv: false, nameFound: null, reason: 'This appears to be an employment contract — not a CV' }
-        : { isCv: true, nameFound: aiMode === 'wrong_name' ? 'Sana Ahsan' : 'Priya Sharma', reason: 'Curriculum vitae' };
+        : { isCv: true, nameFound: aiMode === 'wrong_name' ? 'Sana Ahsan' : (aiMode === 'no_name' ? null : 'Priya Sharma'), reason: 'Curriculum vitae' };
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(out) }], usage: { input_tokens: 10, output_tokens: 10 } }));
     });
@@ -370,6 +384,18 @@ describe('staff: POST /api/ats/offapp-matches', () => {
     expect(emails.length).toBe(0);
   });
 
+  it('an account that never finished onboarding (one we made on an earlier yes) does NOT block another link', async () => {
+    db.user_profiles.push({ user_id: 'u-made-for-them', email: 'made.forthem@example.com', first_name: 'Made', last_name: 'Forthem', onboarding_completed_at: null });
+    try {
+      const res = await staff('POST', '/api/ats/offapp-matches', { doctor: { name: 'Made Forthem', email: 'made.forthem@example.com' }, career_role_ids: [101], send_email: false });
+      expect(res.status).toBe(200);
+      expect(res.body.matches.length).toBe(1);
+    } finally {
+      db.offapp_matches = db.offapp_matches.filter((m) => m.doctor_email !== 'made.forthem@example.com');
+      db.user_profiles = db.user_profiles.filter((p) => p.user_id !== 'u-made-for-them');
+    }
+  });
+
   it('refuses a role that is not open (422 role_not_open) and writes nothing', async () => {
     const res = await staff('POST', '/api/ats/offapp-matches', { doctor: { name: 'New Doc', email: 'new.doc@example.com' }, career_role_ids: [101, 103], send_email: true });
     expect(res.status).toBe(422);
@@ -428,8 +454,10 @@ describe('staff: POST /api/ats/offapp-matches', () => {
     expect(r1.email_sent_at).toBeTruthy();
     expect(r2.email_sent_at).toBeTruthy();
     const days = (Date.parse(r1.expires_at) - Date.now()) / DAY;
+    // Open to the END of the 7th day (UTC): between 7 and 8 days from now.
     expect(days).toBeGreaterThan(6.9);
-    expect(days).toBeLessThan(7.1);
+    expect(days).toBeLessThanOrEqual(8);
+    expect(r1.expires_at.slice(11)).toBe('23:59:59.000Z');
     // The practice name staff typed into the note never reaches the doctor.
     expectDoctorSafe(r1.note);
     expect(r1.note).toContain('the practice');
@@ -469,7 +497,10 @@ describe('staff: POST /api/ats/offapp-matches', () => {
     expect(fresh.reused).toBe(false);
     expect(db.offapp_matches.filter((r) => String(r.career_role_id) === '101').length).toBe(1);
     expect(db.offapp_matches.length).toBe(3);
-    expect(Date.parse(matchRow(m101.id).expires_at)).toBeGreaterThan(Date.parse(before));
+    // Fresh window: the end of the 7th day from now (the same instant when the
+    // reuse happens on the day the link was made).
+    expect(Date.parse(matchRow(m101.id).expires_at)).toBeGreaterThanOrEqual(Date.parse(before));
+    expect(matchRow(m101.id).expires_at.slice(11)).toBe('23:59:59.000Z');
     expect(res.body.email).toEqual({ sent: false, reason: 'not_requested' });
     expect(emailsTo(LEAD_EMAIL).length).toBe(1);
   });
@@ -815,7 +846,10 @@ describe('doctor: POST /api/public/practice-match/respond', () => {
     expect(res.status).toBe(409);
     expect(res.body.ok).toBe(false);
     expect(res.body.code).toBe('cap');
-    expect(res.body.message).toMatch(/2 live applications/);
+    // Our own words: an off-app doctor has no screen to "withdraw" from.
+    expect(res.body.message).toMatch(/already said yes to 2 practices/);
+    expect(res.body.message).toMatch(/reply to our email/i);
+    expect(res.body.message).not.toMatch(/withdraw/i);
     expect(db.gp_applications.length).toBe(apps);
     expect(db.registration_tasks.length).toBe(tasks);
     expect(authUsers.length).toBe(users);
@@ -964,7 +998,9 @@ describe('doctor: POST /api/public/practice-match/cv', () => {
       file(PDF, 'cv.docx', DOCX_MIME),                                          // says Word, is a PDF
       file(DOCX, 'cv.pdf', PDF_MIME),                                           // says PDF, is a zip
       file(PDF, 'cv.txt', ''),                                                  // no type, wrong extension
-      file(OLD_DOC, 'cv.doc', 'application/msword')                             // legacy Word: cannot be name-checked
+      file(PDF, 'cv.doc', 'application/msword'),                                // says old Word, is a PDF
+      file(Buffer.from('Dr Priya Sharma, curriculum vitae. '.repeat(40)), 'cv.doc', ''), // .doc name, plain text inside
+      file(OLD_DOC, 'cv.pdf', PDF_MIME)                                         // says PDF, is old Word
     ];
     for (const c of cases) {
       const res = await d.cv(Object.assign({ t: m101.token }, c));
@@ -1143,11 +1179,359 @@ describe('doctor: POST /api/public/practice-match/cv', () => {
     expect(emailText(sent[0])).toMatch(/check was unavailable/);
   });
 
+  // ── Old-style Word (.doc), owner request 2026-12-17 ────────────────────────
+  // A second accepted doctor, so these do not eat m101's daily check budget.
+  // No profile row: the name check falls back to the name staff matched them under.
+  describe('old-style Word (.doc)', () => {
+    const DOC_MIME = 'application/msword';
+    const REAL_DOC = fs.readFileSync(path.join(__dirname, 'fixtures', 'sample-cv-legacy.doc'));
+    const NO_TEXT_DOC = fs.readFileSync(path.join(__dirname, 'fixtures', 'sample-no-text-legacy.doc'));
+    let legacy;
+    const legacyRows = () => db.user_documents.filter((r) => r.user_id === 'u-legacy-doc' && r.document_key === 'career_cv');
+    beforeAll(() => {
+      legacy = seedMatch({ career_role_id: 101, status: 'accepted', user_id: 'u-legacy-doc', doctor_name: 'Dr Priya Sharma', doctor_email: 'legacy.doc@example.com' });
+    });
+
+    it('a readable .doc is read, checked like any other CV, and saved as scanned', async () => {
+      expect(REAL_DOC.subarray(0, 4).toString('hex')).toBe('d0cf11e0');
+      aiMode = 'cv';
+      const before = snapshot();
+      const aiBefore = aiCalls;
+      const res = await doctor('203.0.113.90').cv(Object.assign({ t: legacy.token }, file(REAL_DOC, 'Old Word CV.doc', DOC_MIME)));
+      aiMode = 'down';
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ ok: true, cvOnFile: true, fileName: 'Old Word CV.doc' });
+      expectDoctorSafe(res.raw);
+      // The model was sent the WORDS from the file, not the binary.
+      expect(aiCalls).toBe(aiBefore + 1);
+      expect(lastAiBody).toContain('Amara Okafor');
+      expect(lastAiBody).toContain('Curriculum Vitae');
+      expect(lastAiBody).not.toContain('"type":"document"');
+      const rows = legacyRows();
+      expect(rows.length).toBe(1);
+      expect(rows[0].mime_type).toBe(DOC_MIME);
+      expect(rows[0].file_name).toBe('Old Word CV.doc');
+      expect(rows[0].status).toBe('uploaded');
+      expect(rows[0].file_size).toBe(REAL_DOC.length);
+      const meta = matchRow(legacy.id).metadata;
+      expect(meta.cv_scanned).toBe(true);
+      expect(meta.cv_kind).toBe('doc');
+      const sent = emails.slice(before.mails);
+      expect(sent.length).toBe(1);
+      expect(emailText(sent[0])).toMatch(/reads as a CV and the name matches/);
+    });
+
+    it('a .doc in somebody else\'s name is still refused, and the file on record is untouched', async () => {
+      aiMode = 'wrong_name';
+      const before = snapshot();
+      const res = await doctor('203.0.113.91').cv(Object.assign({ t: legacy.token }, file(REAL_DOC, 'Someone else.doc', DOC_MIME)));
+      aiMode = 'down';
+      expect(res.status).toBe(422);
+      expect(res.body.code).toBe('identity_mismatch');
+      expect(res.raw).not.toContain('Sana');
+      expect(db.user_documents.length).toBe(before.docs);
+      expect(storageObjects.length).toBe(before.stored);
+      expect(legacyRows()[0].file_name).toBe('Old Word CV.doc');
+      const sent = emails.slice(before.mails);
+      expect(sent.length).toBe(1);
+      expect(emailText(sent[0])).toMatch(/Nothing was saved/);
+    });
+
+    it('a .doc that is not a CV is refused', async () => {
+      aiMode = 'not_cv';
+      const before = snapshot();
+      const res = await doctor('203.0.113.92').cv(Object.assign({ t: legacy.token }, file(REAL_DOC, 'contract.doc', DOC_MIME)));
+      aiMode = 'down';
+      expect(res.status).toBe(422);
+      expect(res.body.code).toBe('not_a_cv');
+      expect(snapshot()).toEqual(before);
+    });
+
+    it('a .doc we cannot read is still saved, marked unchecked, and staff are told to read it and confirm the name', async () => {
+      aiMode = 'wrong_name'; // would block if the check ran: it must not run on a file with no words
+      const before = snapshot();
+      const aiBefore = aiCalls;
+      const res = await doctor('203.0.113.93').cv(Object.assign({ t: legacy.token }, file(NO_TEXT_DOC, 'Scanned CV.doc', DOC_MIME)));
+      aiMode = 'down';
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ ok: true, cvOnFile: true, fileName: 'Scanned CV.doc' });
+      expect(aiCalls).toBe(aiBefore);
+      const rows = legacyRows();
+      expect(rows.length).toBe(1);
+      expect(rows[0].file_name).toBe('Scanned CV.doc');
+      expect(rows[0].mime_type).toBe(DOC_MIME);
+      expect(matchRow(legacy.id).metadata.cv_scanned).toBe(false);
+      const sent = emails.slice(before.mails);
+      expect(sent.length).toBe(1);
+      const text = emailText(sent[0]);
+      expect(text).toMatch(/old-style Word \(\.doc\) file that we could not check automatically/);
+      expect(text).toMatch(/confirm the name on it is Dr Priya Sharma/);
+      expect(text).not.toMatch(/reads as a CV and the name matches/);
+    });
+  });
+
+  // ── Fixes from the 2026-12-18 end-to-end test round ────────────────────────
+  describe('hardening after the end-to-end test round', () => {
+    const DOC_MIME = 'application/msword';
+    const REAL_DOC = fs.readFileSync(path.join(__dirname, 'fixtures', 'sample-cv-legacy.doc'));
+    const NO_TEXT_DOC = fs.readFileSync(path.join(__dirname, 'fixtures', 'sample-no-text-legacy.doc'));
+    // A doctor of their own per test: each has their own daily check allowance.
+    let hard;
+    let hardN = 0;
+    const hardRows = () => db.user_documents.filter((r) => r.user_id === hard.user_id && r.document_key === 'career_cv');
+    beforeEach(() => {
+      hardN += 1;
+      hard = seedMatch({ career_role_id: 101, status: 'accepted', user_id: 'u-hardening-' + hardN, doctor_name: 'Dr Priya Sharma', doctor_email: 'hardening' + hardN + '@example.com' });
+    });
+
+    it('the Word signature alone is not a CV: junk behind it is refused and nothing is stored', async () => {
+      aiMode = 'cv';
+      const before = snapshot();
+      const aiBefore = aiCalls;
+      const junk = [
+        Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
+        OLD_DOC,
+        Buffer.concat([OLD_DOC.subarray(0, 8), Buffer.alloc(60000, 0xff)]),
+        REAL_DOC.subarray(0, 600)
+      ];
+      for (const j of junk) {
+        const res = await doctor('203.0.113.110').cv(Object.assign({ t: hard.token }, file(j, 'cv.doc', DOC_MIME)));
+        expect(res.status).toBe(422);
+        expect(res.body.code).toBe('unreadable_file');
+        expect(res.body.message).toMatch(/could not read that Word file/);
+        expect(res.body.message).toContain('hello@mygplink.com.au');
+        expect(res.body.message).not.toMatch(/\u2014/);
+      }
+      aiMode = 'down';
+      expect(snapshot()).toEqual(before);
+      expect(aiCalls).toBe(aiBefore);
+      expect(hardRows().length).toBe(0);
+    });
+
+    it('a hostile Word-shaped file cannot hold the server', async () => {
+      const spaces = Buffer.concat([OLD_DOC.subarray(0, 8), Buffer.alloc(504), Buffer.from('abcd'), Buffer.alloc(160000, 0x20), Buffer.from('efgh')]);
+      const t = Date.now();
+      const res = await doctor('203.0.113.111').cv(Object.assign({ t: hard.token }, file(spaces, 'cv.doc', DOC_MIME)));
+      expect(res.status).toBe(422);
+      expect(Date.now() - t).toBeLessThan(2000);
+    });
+
+    it('a Word file saved under the other Word extension is taken for what it really is', async () => {
+      aiMode = 'cv';
+      const res = await doctor('203.0.113.112').cv(Object.assign({ t: hard.token }, file(REAL_DOC, 'My CV.docx', DOCX_MIME)));
+      expect(res.status).toBe(200);
+      expect(res.body.fileName).toBe('My CV.doc');
+      expect(hardRows()[0].mime_type).toBe(DOC_MIME);
+      expect(lastAiBody).toContain('Amara Okafor'); // read as old Word, not handed to the .docx reader
+      // A minimal but genuine .docx, so the server can read its text.
+      const { default: JSZip } = await import('jszip');
+      const zip = new JSZip();
+      zip.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+      zip.file('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+      zip.file('word/document.xml', '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Dr Priya Sharma. Curriculum Vitae. General Practitioner, MRCGP. Career history and education.</w:t></w:r></w:p></w:body></w:document>');
+      const REAL_DOCX = await zip.generateAsync({ type: 'nodebuffer' });
+      const res2 = await doctor('203.0.113.112').cv(Object.assign({ t: hard.token }, file(REAL_DOCX, 'My CV.doc', DOC_MIME)));
+      aiMode = 'down';
+      expect(res2.status).toBe(200);
+      expect(res2.body.fileName).toBe('My CV.docx');
+      expect(hardRows().length).toBe(1);
+      expect(hardRows()[0].mime_type).toBe(DOCX_MIME);
+    });
+
+    it('keeps the doctor\'s own file name in any script, and always ends it with the real type', async () => {
+      const cases = [
+        ['Zo\u00eb M\u00fcller \u7b80\u5386.pdf', 'Zo\u00eb M\u00fcller \u7b80\u5386.pdf'],
+        ['cv.pdf.exe', 'cv.pdf.exe.pdf'],
+        ['', 'cv.pdf'],
+        ['C:\\Users\\me\\..\\cv final.PDF', 'cv final.pdf'],
+        ['x'.repeat(400) + '.pdf', 'x'.repeat(156) + '.pdf'],
+        ['a\r\nBcc: evil@example.com.pdf', 'aBcc_ evil_example.com.pdf']
+      ];
+      for (const [given, stored] of cases) {
+        const res = await doctor('203.0.113.113').cv(Object.assign({ t: hard.token }, file(PDF, given, PDF_MIME)));
+        expect(res.status).toBe(200);
+        expect(res.body.fileName).toBe(stored);
+        expect(hardRows()[0].file_name).toBe(stored);
+      }
+    });
+
+    it('says "the name matches" only when a name was read, and tells staff to confirm when it was not', async () => {
+      aiMode = 'no_name';
+      const before = snapshot();
+      const res = await doctor('203.0.113.114').cv(Object.assign({ t: hard.token }, file(PDF, 'cv.pdf', PDF_MIME)));
+      aiMode = 'down';
+      expect(res.status).toBe(200);
+      const text = emailText(emails.slice(before.mails)[0]);
+      expect(text).not.toMatch(/the name matches/);
+      expect(text).toMatch(/could not read a name on it, so please confirm it is theirs/);
+      expect(matchRow(hard.id).metadata.cv_scanned).toBe(true);
+      expect(matchRow(hard.id).metadata.cv_name_checked).toBe(false);
+    });
+
+    it('staff see on the match whether the CV was checked', async () => {
+      const list = async () => (await staff('GET', '/api/ats/offapp-matches?email=' + encodeURIComponent(hard.doctor_email))).body.matches.find((m) => m.id === hard.id);
+      expect(await list()).toMatchObject({ cvOnFile: false, cvChecked: null });
+      aiMode = 'cv';
+      await doctor('203.0.113.115').cv(Object.assign({ t: hard.token }, file(PDF, 'cv.pdf', PDF_MIME)));
+      aiMode = 'wrong_name'; // must not run on a file with no words
+      expect(await list()).toMatchObject({ cvOnFile: true, cvChecked: true });
+      const res = await doctor('203.0.113.115').cv(Object.assign({ t: hard.token }, file(NO_TEXT_DOC, 'scan.doc', DOC_MIME)));
+      aiMode = 'down';
+      expect(res.status).toBe(200);
+      expect(await list()).toMatchObject({ cvOnFile: true, cvChecked: false });
+    });
+
+    it('a doctor retrying a wrong-name file is one email to staff, not one per try', async () => {
+      aiMode = 'wrong_name';
+      const before = snapshot();
+      for (let i = 0; i < 3; i++) {
+        const res = await doctor('203.0.113.116').cv(Object.assign({ t: hard.token }, file(PDF, 'cv.pdf', PDF_MIME)));
+        expect(res.status).toBe(422);
+        expect(res.body.code).toBe('identity_mismatch');
+      }
+      aiMode = 'down';
+      expect(emails.slice(before.mails).length).toBe(1);
+      expect(db.user_documents.length).toBe(before.docs);
+    });
+
+    it('files we refuse for type or size never spend the doctor\'s daily check allowance', async () => {
+      const d = doctor('203.0.113.117');
+      const m = seedMatch({ career_role_id: 101, status: 'accepted', user_id: 'u-hardening-x', doctor_name: 'Dr Priya Sharma', doctor_email: 'hardeningx@example.com' });
+      for (let i = 0; i < 12; i++) {
+        const res = await d.cv(Object.assign({ t: m.token }, file(Buffer.from('MZ' + 'x'.repeat(200)), 'cv.pdf', PDF_MIME)));
+        expect(res.status).toBe(422);
+      }
+      aiMode = 'cv';
+      const ok = await d.cv(Object.assign({ t: m.token }, file(PDF, 'cv.pdf', PDF_MIME)));
+      aiMode = 'down';
+      expect(ok.status).toBe(200);
+    });
+  });
+
   it('is rate limited per connection', async () => {
     const d = doctor('203.0.113.81');
     let last;
-    for (let i = 0; i < 11; i++) last = await d.cv({ t: 'nope' });
+    for (let i = 0; i < 31; i++) last = await d.cv({ t: 'nope' });
     expect(last.status).toBe(429);
     expect(last.body.code).toBe('rate_limited');
+  });
+});
+
+// ── Fixes from the end-to-end test pass (2026-12-18) ────────────────────────
+describe('end-to-end test pass fixes', () => {
+  it('the note is scrubbed of ANY practice we hold, not just the ticked ones, and staff are told', async () => {
+    const res = await staff('POST', '/api/ats/offapp-matches', {
+      doctor: { name: 'Nina Note', email: 'nina.note@example.com' }, career_role_ids: [101], send_email: true,
+      note: 'This one is a short drive from ' + REAL_PRACTICE_2 + ', which you liked.'
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.note_scrubbed).toBe(true);
+    expect(res.body.warnings.length).toBe(1);
+    expect(res.body.warnings[0]).toMatch(/removed a practice name/i);
+    const row = matchRow(res.body.matches[0].id);
+    expect(row.note).not.toContain(REAL_PRACTICE_2);
+    expect(row.note).toContain('the practice');
+    const mail = emailsTo('nina.note@example.com')[0];
+    expectDoctorSafe(emailText(mail));
+    const view = await doctor('203.0.113.61').get(row.token);
+    expectDoctorSafe(JSON.stringify(view.body));
+    // A clean note carries no warning.
+    const clean = await staff('POST', '/api/ats/offapp-matches', { doctor: { name: 'Nina Note', email: 'nina.clean@example.com' }, career_role_ids: [101], send_email: false, note: 'Lovely beach town.' });
+    expect(clean.body.note_scrubbed).toBe(false);
+    expect(clean.body.warnings).toEqual([]);
+  });
+
+  it('WhatsApp: a UK local number becomes +44, and an implausible number is not sent (and says why)', async () => {
+    const before = whatsapps.length;
+    const uk = await staff('POST', '/api/ats/offapp-matches', { doctor: { name: 'Una Kay', email: 'una.kay@example.com', phone: '07700 900123' }, career_role_ids: [101], send_email: false, send_whatsapp: true });
+    expect(uk.status).toBe(200);
+    expect(uk.body.doctor.phone).toBe('+447700900123');
+    expect(uk.body.whatsapp.sent).toBe(true);
+    expect(whatsapps.length).toBe(before + 1);
+    expect(JSON.stringify(whatsapps[whatsapps.length - 1].body)).toContain('447700900123');
+
+    const bad = await staff('POST', '/api/ats/offapp-matches', { doctor: { name: 'Bad Phone', email: 'bad.phone@example.com', phone: '12' }, career_role_ids: [101], send_email: false, send_whatsapp: true });
+    expect(bad.status).toBe(200);
+    expect(bad.body.whatsapp).toEqual({ sent: false, reason: 'no_country_code' });
+    expect(whatsapps.length).toBe(before + 1);
+    expect(matchRow(bad.body.matches[0].id).whatsapp_sent_at || null).toBe(null);
+
+    // A number typed with no + and no leading 0 is NEVER sent: we do not guess a country,
+    // and it is stored as typed (not turned into "+7700900123" by the shared normaliser).
+    const guess = await staff('POST', '/api/ats/offapp-matches', { doctor: { name: 'No Code', email: 'no.code@example.com', phone: '7700 900123' }, career_role_ids: [101], send_email: false, send_whatsapp: true });
+    expect(guess.status).toBe(200);
+    expect(guess.body.whatsapp).toEqual({ sent: false, reason: 'no_country_code' });
+    expect(guess.body.doctor.phone).toBe('7700 900123');
+    expect(matchRow(guess.body.matches[0].id).doctor_phone).toBe('7700 900123');
+    const ext = await staff('POST', '/api/ats/offapp-matches', { doctor: { name: 'Has Ext', email: 'has.ext@example.com', phone: '+447700900123 ext 5' }, career_role_ids: [101], send_email: false, send_whatsapp: true });
+    expect(ext.body.whatsapp).toEqual({ sent: false, reason: 'bad_phone' });
+    expect(whatsapps.length).toBe(before + 1);
+    // Resend does not send it either.
+    const again = await staff('POST', '/api/ats/offapp-matches/action', { id: guess.body.matches[0].id, action: 'resend', send_email: false, send_whatsapp: true });
+    expect(whatsapps.length).toBe(before + 1);
+    expect(again.status).toBe(200);
+  });
+
+  it('a "Not for me" while a yes is still being saved is told to wait, never "accepted"', async () => {
+    const d = doctor('203.0.113.62');
+    const seeded = seedMatch({ doctor_name: 'In Flight', doctor_email: 'in.flight@example.com', career_role_id: 106, accept_claimed_at: new Date().toISOString() });
+    const res = await d.respond({ t: seeded.token, action: 'decline' });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('in_progress');
+    expect(res.body.status).toBeUndefined();
+    expect(res.body.message).toMatch(/still saving your answer/i);
+    expect(matchRow(seeded.id).status).toBe('sent');
+  });
+
+  it('the staff list carries true totals per status, over every row', async () => {
+    const res = await staff('GET', '/api/ats/offapp-matches?limit=1');
+    expect(res.status).toBe(200);
+    expect(res.body.matches.length).toBe(1);
+    const c = res.body.counts;
+    expect(c.total).toBe(db.offapp_matches.length);
+    expect(c.total).toBeGreaterThan(1);
+    expect(c.accepted).toBe(db.offapp_matches.filter((r) => r.status === 'accepted').length);
+    expect(c.declined).toBe(db.offapp_matches.filter((r) => r.status === 'declined').length);
+    expect(c.sent + c.expired + c.accepted + c.declined + c.cancelled).toBe(c.total);
+  });
+
+  it('a second yes from a doctor who has never signed in gets a fresh set-password button, not "sign in"', async () => {
+    const d = doctor('203.0.113.63');
+    const email = 'second.yes@example.com';
+    const a = seedMatch({ doctor_name: 'Sec Ond', doctor_email: email, career_role_id: 110 });
+    const b = seedMatch({ doctor_name: 'Sec Ond', doctor_email: email, career_role_id: 111 });
+    const first = await d.respond({ t: a.token, action: 'accept' });
+    expect(first.status).toBe(200);
+    expect(first.body.accountCreated).toBe(true);
+    const tokensAfterFirst = db.password_setup_tokens.filter((t) => t.email === email).length;
+    expect(tokensAfterFirst).toBe(1);
+    const second = await d.respond({ t: b.token, action: 'accept' });
+    expect(second.status).toBe(200);
+    expect(second.body.accountCreated).toBe(false);
+    expect(db.password_setup_tokens.filter((t) => t.email === email).length).toBe(2);
+    const mails = emailsTo(email);
+    const last = emailText(mails[mails.length - 1]);
+    expect(last).toContain('/api/auth/welcome-setup?token=');
+    expect(last).toMatch(/set your password/i);
+    expect(last).not.toMatch(/You can sign in to your GP Link account/);
+    expectDoctorSafe(last);
+
+    // Once they HAVE signed in, a later yes just says "sign in".
+    const user = authUsers.find((x) => x.email === email);
+    user.last_sign_in_at = new Date().toISOString();
+    db.gp_applications.filter((r) => r.user_id === user.id).forEach((r) => { r.ats_stage = 'not_proceeding'; }); // free the cap
+    const c = seedMatch({ doctor_name: 'Sec Ond', doctor_email: email, career_role_id: 109 });
+    const third = await d.respond({ t: c.token, action: 'accept' });
+    expect(third.status).toBe(200);
+    expect(db.password_setup_tokens.filter((t) => t.email === email).length).toBe(2);
+    const mails3 = emailsTo(email);
+    expect(emailText(mails3[mails3.length - 1])).toMatch(/You can sign in to your GP Link account/);
+  });
+
+  it('accepting stops the "you signed up but have not finished onboarding" WhatsApp for that lead', async () => {
+    const lead = db.site_enquiries.find((l) => l.id === LEAD_ID);
+    expect(lead.status).toBe('converted');
+    expect(lead.metadata.consult.stopped).toBe('signed_up');
+    expect(lead.metadata.consult.wa.onboarding_incomplete.resolved).toBe('offapp_match');
   });
 });

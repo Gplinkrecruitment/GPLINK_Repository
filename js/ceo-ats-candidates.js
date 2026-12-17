@@ -429,7 +429,7 @@
     if (!window.confirm('Submit this candidate to the practice? They’ll be introduced by email with the candidate’s CV.')) return;
     if (btn) { btn.disabled = true; btn.textContent = 'Submitting…'; }
     ATS.api('/api/admin/career/application/submit-to-practice', { method: 'POST', body: { applicationId: String(appId) } }).then(function (res) {
-      if (res && res.ok) { ATS.toast('Submitted — the practice has been introduced to this candidate.'); afterQueueAction(); }
+      if (res && res.ok) { if (res.cv_attached === false && res.cv_note) ATS.toast('Submitted, but the CV was NOT attached. ' + String(res.cv_note), 'error'); else ATS.toast('Submitted — the practice has been introduced to this candidate.'); afterQueueAction(); }
       else { ATS.toast((res && (res.error || res.message)) || 'Could not submit to the practice.'); if (btn) { btn.disabled = false; btn.textContent = 'Submit to practice'; } }
     });
   }
@@ -1590,7 +1590,7 @@
     if (btn) { btn.disabled = true; btn.textContent = 'Submitting…'; }
     ATS.api('/api/admin/career/application/submit-to-practice', { method: 'POST', body: { applicationId: String(appId) } }).then(function (res) {
       if (res && res.ok) {
-        ATS.toast('Submitted — the practice has been introduced to this candidate.');
+        if (res.cv_attached === false && res.cv_note) ATS.toast('Submitted, but the CV was NOT attached. ' + String(res.cv_note), 'error'); else ATS.toast('Submitted — the practice has been introduced to this candidate.');
         if (window.refreshPipelineWidget) window.refreshPipelineWidget();
         refreshAfterAppAction(c); // reload so the practice line + stage refresh
       } else {

@@ -30,7 +30,10 @@ describe('tokens, links, expiry', () => {
     expect(lib.windowDays({ OFFAPP_MATCH_WINDOW_DAYS: '10' })).toBe(10);
     expect(lib.windowDays({ OFFAPP_MATCH_WINDOW_DAYS: '0' })).toBe(7);
     expect(lib.windowDays({ OFFAPP_MATCH_WINDOW_DAYS: 'lots' })).toBe(7);
-    expect(lib.expiryIso(NOW, 7)).toBe(new Date(NOW + 7 * DAY).toISOString());
+    // Open to the END of the 7th day (UTC), so "open until <that date>" is true all day.
+    expect(lib.expiryIso(NOW, 7)).toBe('2026-12-21T23:59:59.000Z');
+    expect(lib.expiryIso(Date.parse('2026-12-14T23:59:59.500Z'), 1)).toBe('2026-12-15T23:59:59.000Z');
+    expect(lib.formatExpiryDate(lib.expiryIso(NOW, 7))).toBe('Monday 21 December 2026');
   });
 
   it('effectiveStatus: expired is derived from the clock, only for sent rows', () => {
@@ -81,6 +84,100 @@ describe('input', () => {
     expect(lib.splitName('Cher')).toEqual({ firstName: 'Cher', lastName: '' });
     expect(lib.firstNameOf('')).toBe('');
     expect(lib.firstNameOf('Drew Barry')).toBe('Drew'); // "Dr" only as a whole word
+  });
+
+  it('greets by a real first name: titles, "Last, First", ALL CAPS and markup are handled', () => {
+    expect(lib.firstNameOf('Dr')).toBe('');
+    expect(lib.firstNameOf('Prof. Li')).toBe('Li');
+    expect(lib.firstNameOf('Prof Sir Amina Khan')).toBe('Amina');
+    expect(lib.splitName('Khan, Amina')).toEqual({ firstName: 'Amina', lastName: 'Khan' });
+    expect(lib.splitName('DR JOHN SMITH')).toEqual({ firstName: 'John', lastName: 'Smith' });
+    expect(lib.splitName('amina khan')).toEqual({ firstName: 'Amina', lastName: 'Khan' });
+    expect(lib.splitName('Ronald McDonald')).toEqual({ firstName: 'Ronald', lastName: 'McDonald' }); // mixed case kept
+    expect(lib.firstNameOf('<img src=x> Bob')).toBe('Bob');
+    expect(lib.firstNameOf('<img')).toBe('');
+    expect(lib.firstNameOf('Siobh\u00e1n O\u2019Neill')).toBe('Siobh\u00e1n');
+    // The subject line can never start with markup.
+    const mail = lib.buildInviteEmail({ doctorName: '<img src=x onerror=alert(1)>', items: [{ headline: 'GP role', link: 'https://x/pages/practice-match?t=A' }], expiresAt: '2026-12-21T23:59:59.000Z' });
+    expect(mail.subject).not.toMatch(/[<>]/);
+    expect(mail.subject).toBe('We have a practice in Australia for you to look at');
+    expect(mail.text).toMatch(/^Hi there,/);
+  });
+
+  it('doctor phone: UK local and 0044 forms become +44; implausible numbers are refused', () => {
+    expect(lib.normaliseDoctorPhone('07700 900123')).toMatchObject({ e164: '+447700900123', ok: true });
+    expect(lib.normaliseDoctorPhone('00447700900123')).toMatchObject({ e164: '+447700900123', ok: true });
+    expect(lib.normaliseDoctorPhone('+44 (0)7700 900123')).toMatchObject({ e164: '+447700900123', ok: true });
+    expect(lib.normaliseDoctorPhone('0412 345 678')).toMatchObject({ e164: '+61412345678', ok: true });
+    expect(lib.normaliseDoctorPhone('+61412345678').ok).toBe(true);
+    expect(lib.normaliseDoctorPhone('12').ok).toBe(false);
+    expect(lib.normaliseDoctorPhone('1'.repeat(40)).ok).toBe(false);
+    expect(lib.normaliseDoctorPhone('020 7946 0000').ok).toBe(false); // local landline: country unknown
+    expect(lib.normaliseDoctorPhone('').ok).toBe(false);
+  });
+
+  it('doctor phone: a country is never guessed (2026-12-18: "7700 900123" went to a stranger)', () => {
+    for (const p of ['7700 900123', '415 555 2671', '020 7946 0018', '12']) {
+      expect(lib.normaliseDoctorPhone(p)).toEqual({ e164: '', ok: false, reason: 'no_country_code' });
+    }
+    // An extension can never be dialled on WhatsApp, and its digits must not run into the number.
+    for (const p of ['+447700900123 ext 5', '+44 7700 900123 x12', '+447700900123;5', '+44 7700 900123 or +44 7700 900124', '+07700900123', 'call me']) {
+      expect(lib.normaliseDoctorPhone(p)).toEqual({ e164: '', ok: false, reason: 'bad_phone' });
+    }
+    expect(lib.normaliseDoctorPhone('+1 415 555 2671')).toEqual({ e164: '+14155552671', ok: true, reason: '' });
+    expect(lib.normaliseDoctorPhone('+61 412 345 678')).toEqual({ e164: '+61412345678', ok: true, reason: '' });
+    expect(lib.normaliseDoctorPhone('0044 7700 900123')).toEqual({ e164: '+447700900123', ok: true, reason: '' });
+  });
+
+  it('scrubNames matches whole words only and leaves ordinary prose alone', () => {
+    const names = ['Mudgee', 'The Doctors', 'Kookaburra Family Medical Centre'];
+    expect(lib.scrubNames('I live in Mudgeeraba, near Mudgee.', names)).toBe('I live in Mudgeeraba, near the practice.');
+    // A generic name is matched only with its own capitals.
+    expect(lib.scrubNames('The doctors there are friendly. Ask The Doctors.', names)).toBe('The doctors there are friendly. Ask the practice.');
+    // A distinctive name is matched whatever the case, with its leading "the".
+    expect(lib.scrubNames('near the kookaburra family medical centre!', names)).toBe('near the practice!');
+    expect(lib.isGenericName('The Doctors')).toBe(true);
+    expect(lib.isGenericName('Kookaburra Family Medical Centre')).toBe(false);
+  });
+
+  it('findPracticeWordMentions flags a distinctive practice word without touching the text, and ignores the allowed suburbs', () => {
+    const names = ['Kookaburra Family Medical Centre', 'Wattle Grove Surgery', 'Mudgee'];
+    expect(lib.findPracticeWordMentions('The Kookaburra clinic is lovely', names, [])).toEqual(['kookaburra']);
+    expect(lib.findPracticeWordMentions('Kookaburra Medical has a nurse', names, [])).toEqual(['kookaburra']);
+    expect(lib.findPracticeWordMentions('A lovely family practice near the centre', names, [])).toEqual([]); // everyday words only
+    expect(lib.findPracticeWordMentions('It is in Wattle Grove', names, ['Wattle Grove'])).toEqual([]);      // the suburb is fine
+    expect(lib.findPracticeWordMentions('I live in Mudgeeraba', names, [])).toEqual([]);                      // whole words only
+  });
+
+  it('scrubContacts keeps the punctuation after a website or phone and never matches inside a longer number', () => {
+    const out = lib.scrubContacts('See kookaburramedical.com.au/about. Call (07) 3372 0000, ref 2026 3720000 or 0733720000!', ['kookaburramedical.com.au'], ['07 3372 0000']);
+    expect(out).toBe('See the practice website. Call the practice phone number, ref 2026 3720000 or the practice phone number!');
+  });
+
+  it('names: qualifications, bracketed titles, glued dots and single initials (2026-12-18)', () => {
+    expect(lib.splitName('Amina Khan, MRCGP')).toEqual({ firstName: 'Amina', lastName: 'Khan' });
+    expect(lib.splitName('Khan, Amina, MBBS')).toEqual({ firstName: 'Amina', lastName: 'Khan' });
+    expect(lib.splitName('Amina Khan MRCGP MBBS')).toEqual({ firstName: 'Amina', lastName: 'Khan' });
+    expect(lib.splitName('Dr (Mrs) Ngozi Okonkwo')).toEqual({ firstName: 'Ngozi', lastName: 'Okonkwo' });
+    expect(lib.splitName('Dr.Amina Khan')).toEqual({ firstName: 'Amina', lastName: 'Khan' });
+    expect(lib.firstNameOf('Dr A Khan')).toBe('Dr Khan');
+    expect(lib.firstNameOf('Dr')).toBe('');
+    for (const [typed, greet] of [['Siobhan McDonald', 'Siobhan'], ['Maria de Souza', 'Maria'], ['Sean O Brien', 'Sean'], ['Pieter van der Merwe', 'Pieter'], ['Cher', 'Cher'], ['Mary-Jane Watson', 'Mary-Jane'], ['PROF SIR JOHN SMITH', 'John']]) {
+      expect(lib.firstNameOf(typed)).toBe(greet);
+    }
+    expect(lib.splitName('Pieter van der Merwe').lastName).toBe('van der Merwe');
+  });
+
+  it('scrubNames swallows a leading "the" so the note never reads "the the practice"', () => {
+    expect(lib.scrubNames('Near the Banksia Bay Health Hub and Ironbark Ridge Clinic.', ['Banksia Bay Health Hub', 'Ironbark Ridge Clinic'])).toBe('Near the practice and the practice.');
+  });
+
+  it('scrubContacts removes a practice website, its email domain and its phone number', () => {
+    const out = lib.scrubContacts('See www.kookaburramedical.com.au/about, mail reception@kookaburramedical.com.au or ring +61 2 9555 1234.',
+      ['https://www.kookaburramedical.com.au/'], ['(02) 9555 1234']);
+    expect(out.toLowerCase()).not.toContain('kookaburra');
+    expect(out).not.toMatch(/9555/);
+    expect(lib.scrubContacts('Nothing to hide here.', ['https://x.com.au'], ['02 9555 1234'])).toBe('Nothing to hide here.');
   });
 
   it('cleans a decline reason and caps it at 500', () => {
@@ -177,6 +274,31 @@ describe('doctor-facing copy', () => {
     banned(noLink.subject + noLink.bodyHtml + noLink.text);
   });
 
+  it('invitation email names the real button and does not promise more than two at a time', () => {
+    const one = lib.buildInviteEmail({ doctorName: 'Amina Khan', items: [{ headline: 'GP role', link: 'https://x/a' }], expiresAt: '2026-12-21T23:59:59.000Z' });
+    expect(one.text).toContain('tap "Yes, put me forward"');
+    expect(one.text).not.toMatch(/tap Accept/);
+    const many = lib.buildInviteEmail({ doctorName: 'Amina Khan', items: [{ headline: 'A', link: 'https://x/a' }, { headline: 'B', link: 'https://x/b' }, { headline: 'C', link: 'https://x/c' }], expiresAt: '2026-12-21T23:59:59.000Z' });
+    expect(many.text).toContain('two practices at a time');
+    expect(many.text).not.toMatch(/tap Accept/);
+    expect(many.text).not.toContain('\u2014');
+  });
+
+  it('accept email: no CV request when we already hold one; a never-signed-in doctor gets a set-password button', () => {
+    const held = lib.buildAcceptEmail({ doctorName: 'Amina Khan', headline: 'GP role', accountCreated: false, cvOnFile: true, cvUrl: 'https://x/pages/practice-match?t=A', signinUrl: 'https://x/pages/signin' });
+    expect(held.text).toContain('We already have your CV on file');
+    expect(held.text).not.toMatch(/reply to this email with your CV|Add your CV/i);
+    expect(held.bodyHtml).not.toContain('Add your CV');
+    const again = lib.buildAcceptEmail({ doctorName: 'Amina Khan', headline: 'GP role', accountCreated: false, needsPassword: true, setPasswordUrl: 'https://x/api/auth/welcome-setup?token=T', signinUrl: 'https://x/pages/signin' });
+    expect(again.ctaText).toBe('Set your password');
+    expect(again.ctaUrl).toContain('welcome-setup');
+    expect(again.text).toContain('Your GP Link account is ready');
+    expect(again.text).not.toMatch(/You can sign in to your GP Link account/);
+    expect(again.text).not.toMatch(/We have also set up/);
+    const signedIn = lib.buildAcceptEmail({ doctorName: 'Amina Khan', headline: 'GP role', accountCreated: false, signinUrl: 'https://x/pages/signin' });
+    expect(signedIn.text).toMatch(/You can sign in to your GP Link account/);
+  });
+
   it('accept email with the private page link: offers upload on the page OR reply, link in html and text', () => {
     const cvUrl = 'https://app.mygplink.com.au/pages/practice-match?t=abcDEF123';
     const mail = lib.buildAcceptEmail({ doctorName: 'Priya Sharma', headline: 'GP role', accountCreated: true, setPasswordUrl: 'https://app.mygplink.com.au/api/auth/welcome-setup?token=abc', signinUrl: 'https://app.mygplink.com.au/pages/signin', cvUrl });
@@ -216,8 +338,11 @@ describe('doctor-facing copy', () => {
     expect(lib.resolveCvType(pdf, 'image/png', 'cv.pdf').kind).toBe('');
     expect(lib.resolveCvType(pdf, '', 'cv.exe').kind).toBe('');
     expect(lib.resolveCvType(Buffer.from('MZ\u0000\u0000'), 'application/pdf', 'cv.pdf').kind).toBe('');
-    // Legacy Word is recognised (so the message can say so) but is not pdf/docx.
-    expect(lib.resolveCvType(ole, 'application/msword', 'cv.doc')).toMatchObject({ kind: 'doc', sniffed: 'doc' });
+    // Old-style Word is an accepted kind, when the label and the bytes agree.
+    expect(lib.resolveCvType(ole, 'application/msword', 'cv.doc')).toMatchObject({ kind: 'doc', mime: 'application/msword', sniffed: 'doc' });
+    expect(lib.resolveCvType(ole, '', 'cv.doc').kind).toBe('doc');
+    expect(lib.resolveCvType(ole, 'application/pdf', 'cv.pdf').kind).toBe('');
+    expect(lib.resolveCvType(pdf, 'application/msword', 'cv.doc').kind).toBe('');
   });
 
   it('splitDataUrl strips a data: prefix and leaves bare base64 alone', () => {

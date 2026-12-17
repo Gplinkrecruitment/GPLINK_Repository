@@ -120,7 +120,10 @@ describe('/api/career/role wiring', () => {
     );
     expect(wrapper).toContain('resolveCareerRoleRevealContext');
     expect(wrapper).toContain('return revealCtx.revealed;');
-    expect(serverSrc).toContain('revealed: practicePipeline.canRevealPracticeIdentityCore({ application, offer })');
+    expect(serverSrc).toContain('let revealedCore = practicePipeline.canRevealPracticeIdentityCore({ application, offer });');
+    // ...held for an off-app doctor with no ID check, from the same single read.
+    expect(serverSrc).toContain('if (revealedCore && (await gpPracticeNameHeld(uid))) revealedCore = false;');
+    expect(serverSrc).toContain('revealed: revealedCore');
   });
 
   it('`applied` deliberately does NOT flip the HTTP payload to no-store', () => {

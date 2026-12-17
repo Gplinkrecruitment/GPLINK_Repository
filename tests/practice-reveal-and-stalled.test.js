@@ -16,6 +16,23 @@ describe('server: named reveal tier', () => {
     expect(fn).toContain('document_key=in.(career_cv,cv_signed_dated)');
     expect(fn).toContain('status=in.(uploaded,approved)');
   });
+  it('a CV alone never unlocks the named tier: onboarding (the ID check) must be finished too (owner rule 2026-12-12)', () => {
+    const gate = between(server, 'async function gpNamedTierUnlocked(userId)', 'function resolveNamedPracticeWebsite');
+    expect(gate).toContain('if (!(await gpHasVerifiedCareerCv(userId))) return false;');
+    expect(gate).toContain('if (!(await gpHasCompletedOnboardingById(userId))) return false;');
+    // ...and "onboarding complete" comes from the browser, so REAL ID evidence is needed too.
+    expect(gate).toContain('return gpIdCheckDone(userId);');
+    const done = between(server, 'async function gpHasCompletedOnboardingById(userId)', 'async function gpNamedTierUnlocked');
+    expect(done).toContain('onboarding_completed_at');
+    expect(done).toContain('gp_onboarding_complete');
+    expect(done).toContain('catch (e) { return false; }'); // fails closed
+    // Every place that REVEALS a practice name on the CV tier goes through the gate...
+    expect(server.match(/await gpNamedTierUnlocked\(/g).length).toBe(4);
+    // ...and the bare CV check is left only where it means "has a CV" (the gate itself).
+    const attach = between(server, 'async function attachNamedPracticeToClientRoles', 'async function findPracticeFacingCvRow');
+    expect(attach).not.toContain('gpHasVerifiedCareerCv(');
+    expect(attach).toContain('gpNamedTierUnlocked(userId)');
+  });
   it('the roles LIST enriches after the DPA gate on both the Supabase and local branches, skipping blurred stubs', () => {
     const handler = between(server, "pathname === '/api/career/roles' && req.method === 'GET'", "pathname === '/api/career/role' && req.method === 'GET'");
     expect(handler.match(/attachNamedPracticeToClientRoles\(/g).length).toBe(2);
@@ -26,7 +43,7 @@ describe('server: named reveal tier', () => {
   });
   it('the job page sets nameRevealed only for a doctor with a CV and never flips `revealed`', () => {
     const block = between(server, 'const revealed = roleRevealCtx.revealed;', 'if (revealed) {');
-    expect(block).toContain('!revealed && roleDetailUserId && await gpHasVerifiedCareerCv(roleDetailUserId)');
+    expect(block).toContain('!revealed && roleDetailUserId && await gpNamedTierUnlocked(roleDetailUserId)');
     expect(block).toContain('roleClientPayload.nameRevealed = true;');
     expect(block).not.toContain('roleClientPayload.revealed = true');
     expect(block).not.toContain('practiceAddress');
@@ -146,7 +163,7 @@ describe('CEO board: gone-quiet tile and tracker', () => {
     expect(js.match(/state\.waiting = false; state\.stalled = (false|true);/g).length).toBe(resets);
   });
   it('the dashboard ships the bumped buster', () => {
-    expect(read('pages/ceo-dashboard.html')).toContain('/js/ceo-ats-candidates.js?v=20261129a');
+    expect(read('pages/ceo-dashboard.html')).toContain('/js/ceo-ats-candidates.js?v=20261218a');
   });
 });
 
@@ -284,7 +301,7 @@ describe('matches are matches — not applications, not offers (owner 2026-09-07
   });
   it('the application detail endpoint names the practice on the named tier, and every location is suburb-first', () => {
     const detail = between(srv, "pathname === '/api/career/application' && req.method === 'GET'", '// Build placement payload if status warrants it');
-    expect(detail).toContain('gpHasVerifiedCareerCv(userId)');
+    expect(detail).toContain('gpNamedTierUnlocked(userId)');
     expect(detail).toContain('roleClient.nameRevealed = true;');
     expect(srv).toContain('buildLocationLabel([row.suburb || row.location_city, row.location_state])');
     expect(srv).toContain("const suburbText = String(suburb || (row && row.suburb) || '').trim();");
@@ -381,5 +398,88 @@ describe('named headline everywhere + Under Review after applying', () => {
   it('server: named application rows and the detail carry realPracticeName too', () => {
     expect(server).toContain('roleClient.realPracticeName = namedAppName;');
     expect(server).toContain('roleClient.realPracticeName = detailNamedName;');
+  });
+});
+
+// Owner rule 2026-12-12 (the ID check can never be skipped) applied to doctors
+// who came in through an off-app practice match (2026-12-18).
+describe('server: practice approval never names the practice to an un-ID\'d off-app doctor', () => {
+  it('the hold is narrow: an off-app match account that has not finished onboarding', () => {
+    const fn = between(server, 'async function gpIsUnverifiedOffappDoctor(userId)', 'async function revealHeldApplicationsAfterOnboarding');
+    expect(fn).toContain('if ((await gpHasCompletedOnboardingById(uid)) && (await gpIdCheckDone(uid))) return false;');
+    expect(fn).toContain("'select=id&user_id=eq.' + encodeURIComponent(uid) + '&status=eq.accepted&limit=1'");
+    expect(fn).toContain('catch (e) { return false; }'); // unknown = normal flow, never a stranded doctor
+  });
+  it('ID evidence is server-written, never the browser-set "onboarding complete" flag (2026-12-18)', () => {
+    const fn = between(server, 'async function gpIdCheckDone(userId)', 'async function markIdentityDocumentChecked');
+    expect(fn).toContain("'&document_key=eq.identity&limit=5'");
+    expect(fn).toContain("'select=ai_review_state,created_at&user_id=eq.'");
+    expect(fn).toContain("GP_ID_EVIDENCE_MARKERS.indexOf(String(r.ai_review_state || '')) !== -1");
+    expect(fn).toContain('if (Number.isFinite(t) && t < GP_ID_EVIDENCE_SINCE) return true; // grandfathered');
+    expect(fn).not.toContain('gp_onboarding_complete');
+    expect(fn).toContain('} catch (e) { return false; }'); // fails closed
+    expect(server).toContain("const GP_ID_EVIDENCE_SINCE = Date.parse('2026-12-17T12:00:00Z');");
+    expect(server).toContain("const GP_ID_MARKER_LIVE_BY = Date.parse('2026-12-19T00:00:00Z');");
+    expect(fn).toContain('c < GP_ID_MARKER_LIVE_BY; })) return true; // pre-marker era');
+    // The marker is stamped where the check really passes, and cleared when staff refuse the ID.
+    expect(server).toContain("await markIdentityDocumentChecked(idUserId, 'id_verified');");
+    expect(server).toContain("await markIdentityDocumentChecked(arUserId, 'id_staff_approved');");
+    expect(server).toContain('await markIdentityDocumentChecked(arUserId, null);');
+    const verify = between(server, "pathname === '/api/ai/verify-identity' && req.method === 'POST'", "pathname === '/api/support/qualification-help'");
+    expect(verify).toContain('if (verification.verified) {\n            await markIdentityDocumentChecked(idUserId, \'id_verified\');');
+    // The release needs the evidence too: an empty POST /api/onboarding/complete releases nothing.
+    const release = between(server, 'async function revealHeldApplicationsAfterOnboarding(userId)', "// The clinic's own website first");
+    expect(release).toContain('if (!(await gpIdCheckDone(uid))) return 0;');
+  });
+  it('the name hold covers every stage and every doctor-facing surface, including after staff book the interview', () => {
+    const ctx = between(server, 'async function resolveCareerRoleRevealContext(userId, careerRoleId)', 'async function canRevealPracticeIdentity');
+    expect(ctx).toContain('if (revealedCore && (await gpPracticeNameHeld(uid))) revealedCore = false;');
+    expect(server).toContain('const miNameHeld = await gpPracticeNameHeld(miUserId);');
+    expect(server).toContain('const revealed = !!app && !miNameHeld && (');
+    expect(server).toContain('const appsNameHeld = await gpPracticeNameHeld(userId);');
+    expect(server).toContain('const appRevealed = !appsNameHeld && (');
+    expect(server).toContain('const mmFilledRevealed = !mmNameHeld && ');
+    expect(server).toContain('if (detailRevealed && (await gpPracticeNameHeld(userId))) detailRevealed = false;');
+    // A stored revealed flag no longer overrides the hold.
+    const told = between(server, 'async function gpMayBeToldPracticeName(app, userId)', 'async function gpIsUnverifiedOffappDoctor');
+    expect(told).not.toContain('app.revealed === true');
+    // Reminder, cancellation and link-correction messages.
+    expect(server).toContain("const practiceName = (await gpPracticeNameHeld(userId)) ? 'the practice' : opts.practiceName;");
+    expect(server).toContain("(cxGpHeld ? 'the practice' : cxPracticeName) + ' has been cancelled.'");
+    expect(server).toContain('attachments: (cxIcsAttachment && !cxGpHeld) ? [cxIcsAttachment] : undefined');
+    expect(server).toContain("var gpPracticeWhere = rlGpHeld ? 'the practice' : practiceWhere;");
+    expect(server).toContain('attachments: (ics && !rlGpHeld) ? [ics] : undefined');
+    // No em dash in the doctor's calendar link title.
+    expect(server).toContain("summary: 'GP Link interview: ' + gpPracticeName, description: gpCalDesc");
+  });
+  it('a turned-down off-app doctor gets plain words with no app link, and their link stops saying "You are in"', () => {
+    expect(server).toContain("tdBody = 'Thank you for putting yourself forward. The practice has decided to go with another doctor this time.");
+    expect(server).toContain("{ noCta: true }).catch(() => {});");
+    expect(server).toContain("if (pmEnded) { pmStatus = 'ended'; pmCvOnFile = false; pmJob = null; }");
+  });
+  it('approval is recorded but the reveal is held, and released when onboarding completes', () => {
+    const reveal = between(server, 'async function revealApplicationAndEnsureOffer(appId, ctx, opts)', '// findInterviewForApplication (Supabase branch)');
+    expect(reveal).toContain('if (rvUid && (await gpIsUnverifiedOffappDoctor(rvUid))) { revealHeld = true; delete patchBody.revealed; }');
+    expect(reveal).toContain("return { status: 'ok', offer: offer, revealHeld: revealHeld };");
+    const release = between(server, 'async function revealHeldApplicationsAfterOnboarding(userId)', "// The clinic's own website first");
+    expect(release).toContain("'&practice_submission_status=eq.client_approved&revealed=is.false'");
+    expect(server).toContain('try { await revealHeldApplicationsAfterOnboarding(userId); } catch (e) {}');
+  });
+  it('the doctor gets a name-free notice (email only) and staff are told to arrange it', () => {
+    const invite = between(server, 'async function maybeSendInterviewBookingInvite(applicationId)', 'async function sendHeldRevealInterviewNotice');
+    expect(invite).toContain('return sendHeldRevealInterviewNotice(id, ctx);');
+    const notice = between(server, 'async function sendHeldRevealInterviewNotice(applicationId, ctx)', '// G6: congratulate the GP');
+    const doctorCopy = notice.slice(0, notice.indexOf('var hrPractice'));
+    expect(doctorCopy).not.toContain('practiceName');
+    expect(doctorCopy).toContain('quick ID check');
+    expect(doctorCopy).not.toContain('\u2014');
+    expect(doctorCopy).not.toContain('sendInterviewWhatsappTemplate');
+    expect(notice).toContain('claimApplicationBookingInviteStamp(id, stampIso)'); // still one-shot
+    expect(notice).toContain('WITHOUT naming the practice');
+  });
+  it('a staff-booked interview confirmation says "the practice" and carries no shared calendar file for that doctor', () => {
+    expect(server).toContain("var gpPracticeName = gpToldPractice ? (appCtx.practiceName || 'the practice') : 'the practice';");
+    expect(server).toContain('attachments: (bookIcsAttachment && gpToldPractice) ? [bookIcsAttachment] : undefined');
+    expect(server).toContain('var waPractice = gpPracticeName;');
   });
 });

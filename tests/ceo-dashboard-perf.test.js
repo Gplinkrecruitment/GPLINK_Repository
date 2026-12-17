@@ -470,7 +470,7 @@ describe('after-action refreshes repaint in place', () => {
     // ceo-ats-contracts moved on alone (2026-12-09, closed contracts fold).
     expect(html).toContain('<script src="/js/ceo-ats-contracts.js?v=20261209a"></script>');
     // ceo-ats-candidates moved on alone (2026-11-27, "Release · ID to follow").
-    expect(html).toContain('<script src="/js/ceo-ats-candidates.js?v=20261129a"></script>');
+    expect(html).toContain('<script src="/js/ceo-ats-candidates.js?v=20261218a"></script>');
     // The Leads tab was rebuilt on 2026-10-30 (around Hazel) and keeps being
     // bumped by that work, so pin "at or after", not one stamp (it was
     // 20261031a by 2 Nov and this pin went red on main).

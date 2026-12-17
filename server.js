@@ -281,6 +281,7 @@ var leadCalls = require('./lib/lead-calls.js');
 // Off-app practice matches (2026-12-14): name-hidden practice links for doctors
 // with no app account. Pure rules + doctor-facing copy.
 var offappMatches = require('./lib/offapp-matches.js');
+var legacyDocText = require('./lib/legacy-doc-text.js');
 var matchWhatsapp = require('./lib/match-whatsapp.js');
 var bookerNudgeEmail = require('./lib/booker-nudge-email.js');
 // apex/www (mygplink.com.au) still serve the LEGACY site until the DNS cutover — only
@@ -11430,6 +11431,186 @@ async function gpHasVerifiedCareerCv(userId) {
     && (d.status === 'uploaded' || d.status === 'approved'));
 }
 
+// "Has this doctor finished onboarding?" by user id. Onboarding contains the
+// mandatory ID check (owner rule 2026-12-12: the ID step can never be skipped,
+// it is what stops a rival recruiter opening an account to read practice
+// names). Same two markers the rest of the server trusts: the profile stamp
+// user_profiles.onboarding_completed_at (written once, never cleared) or the
+// wizard's own state. Fails CLOSED: an unreadable answer is "no".
+async function gpHasCompletedOnboardingById(userId) {
+  const uid = String(userId || '').trim();
+  if (!uid) return false;
+  if (isSupabaseDbConfigured()) {
+    try {
+      const p = await supabaseDbRequest('user_profiles', 'select=onboarding_completed_at&user_id=eq.' + encodeURIComponent(uid) + '&limit=1');
+      if (p.ok && Array.isArray(p.data) && p.data[0] && p.data[0].onboarding_completed_at) return true;
+      const st = await supabaseDbRequest('user_state', 'select=state&user_id=eq.' + encodeURIComponent(uid) + '&limit=1');
+      let state = (st.ok && Array.isArray(st.data) && st.data[0]) ? st.data[0].state : null;
+      if (typeof state === 'string') { try { state = JSON.parse(state); } catch (e) { state = null; } }
+      if (state && typeof state === 'object') {
+        if (_stateFlag(state.gp_onboarding_complete)) return true;
+        const ob = _parseStateVal(state.gp_onboarding);
+        if (ob && ob.completedAt) return true;
+      }
+    } catch (e) { return false; }
+    return false;
+  }
+  const profs = dbState.userProfiles && typeof dbState.userProfiles === 'object' ? dbState.userProfiles : {};
+  for (const em of Object.keys(profs)) {
+    const p = profs[em];
+    if (p && String(p.user_id || p.userId || '') === uid && (p.onboarding_completed_at || p.onboardingComplete)) return true;
+  }
+  const users = dbState.users && typeof dbState.users === 'object' ? dbState.users : {};
+  for (const em of Object.keys(users)) {
+    const u = users[em];
+    if (u && String(u.id || u.user_id || '') === uid && (u.onboarding_completed_at || u.onboardingComplete)) return true;
+  }
+  return false;
+}
+
+// The NAMED practice reveal tier (name + website before applying) needs BOTH:
+// a careers CV on file AND a finished onboarding (so the ID check is done).
+// A CV alone is not enough: the off-app practice-match page lets a doctor who
+// has never opened the app file a CV (2026-12-17), and that must not unlock
+// practice names. gpHasVerifiedCareerCv keeps its own meaning (the CV gate for
+// the matching board and for applying).
+async function gpNamedTierUnlocked(userId) {
+  if (!(await gpHasVerifiedCareerCv(userId))) return false;
+  if (!(await gpHasCompletedOnboardingById(userId))) return false;
+  return gpIdCheckDone(userId);
+}
+
+// REAL evidence that the ID check was done (owner rule 2026-12-12: it can
+// never be skipped). "Onboarding complete" is NOT that evidence on its own:
+// POST /api/onboarding/complete and PUT /api/state both take the flag from the
+// browser (found by the 2026-12-18 end-to-end test: one request with an empty
+// body unlocked practice names). The evidence is the identity document row,
+// which only the SERVER writes, carrying a marker the server sets when
+//   - the ID scan PASSED (/api/ai/verify-identity)      -> 'id_verified'
+//   - staff approved the ID on the review screen         -> 'id_staff_approved'
+// Grandfathered, so no doctor already in the system loses anything:
+//   - onboarding stamped before GP_ID_EVIDENCE_SINCE (23 accounts when this
+//     shipped; 5 of them have no ID document row at all), or
+//   - an ID document filed before GP_ID_MARKER_LIVE_BY: the marker did not
+//     exist yet, so the document itself is the evidence for that era.
+// The narrow test-account scan bypass (ID_CHECK_BYPASS_EMAILS) is honoured.
+// Fails CLOSED.
+const GP_ID_EVIDENCE_SINCE = Date.parse('2026-12-17T12:00:00Z');
+const GP_ID_MARKER_LIVE_BY = Date.parse('2026-12-19T00:00:00Z');
+const GP_ID_EVIDENCE_MARKERS = ['id_verified', 'id_staff_approved'];
+async function gpIdCheckDone(userId) {
+  const uid = String(userId || '').trim();
+  if (!uid) return false;
+  if (!isSupabaseDbConfigured()) {
+    // Local JSON mode has no user_documents markers: use the wizard's own
+    // verified status (dev only; never the production path).
+    try {
+      const st = dbState.userState || {};
+      const users = dbState.users || {};
+      for (const em of Object.keys(st)) {
+        const u = users[em] || {};
+        const p = (dbState.userProfiles || {})[em] || {};
+        if (String(u.id || u.user_id || p.user_id || '') !== uid) continue;
+        const ob = _parseStateVal(st[em] && st[em].gp_onboarding) || {};
+        return !!(ob.idVerification && (ob.idVerification.status === 'verified' || ob.idVerification.status === 'approved'));
+      }
+    } catch (e) {}
+    return false;
+  }
+  try {
+    const d = await supabaseDbRequest('user_documents',
+      'select=ai_review_state,created_at&user_id=eq.' + encodeURIComponent(uid) + '&document_key=eq.identity&limit=5');
+    const rows = (d.ok && Array.isArray(d.data)) ? d.data : [];
+    if (rows.some((r) => r && GP_ID_EVIDENCE_MARKERS.indexOf(String(r.ai_review_state || '')) !== -1)) return true;
+    if (rows.some((r) => { const c = r && r.created_at ? Date.parse(r.created_at) : NaN; return Number.isFinite(c) && c < GP_ID_MARKER_LIVE_BY; })) return true; // pre-marker era
+    const p = await supabaseDbRequest('user_profiles', 'select=email,onboarding_completed_at&user_id=eq.' + encodeURIComponent(uid) + '&limit=1');
+    const prof = (p.ok && Array.isArray(p.data) && p.data[0]) ? p.data[0] : null;
+    if (prof && prof.onboarding_completed_at) {
+      const t = Date.parse(prof.onboarding_completed_at);
+      if (Number.isFinite(t) && t < GP_ID_EVIDENCE_SINCE) return true; // grandfathered
+    }
+    if (prof && prof.email) {
+      const bypass = String(process.env.ID_CHECK_BYPASS_EMAILS == null ? 'smithmiller1234@gmail.com' : process.env.ID_CHECK_BYPASS_EMAILS)
+        .split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
+      if (bypass.includes(String(prof.email).trim().toLowerCase())) return true;
+    }
+    return false;
+  } catch (e) { return false; }
+}
+
+// Stamp the server-only "ID check passed" marker on the identity document row.
+// Best-effort; a missing marker only ever means "not yet", never a false yes.
+async function markIdentityDocumentChecked(userId, marker) {
+  const uid = String(userId || '').trim();
+  if (!uid || !isSupabaseDbConfigured()) return;
+  try {
+    await supabaseDbRequest('user_documents', 'user_id=eq.' + encodeURIComponent(uid) + '&document_key=eq.identity', {
+      method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: { ai_review_state: marker || null, updated_at: new Date().toISOString() }
+    });
+  } catch (e) { console.warn('[id-evidence] marker write failed for', uid, ':', e && e.message); }
+}
+
+// ONE question for every doctor-facing surface: "is the practice name held
+// back from this doctor?" Yes for a doctor who came in through an off-app
+// practice match and has not done the ID check. It holds for EVERY stage,
+// including after staff book the interview (2026-12-18 test: booking flipped
+// the offer to accepted and five endpoints named the practice).
+async function gpPracticeNameHeld(userId) {
+  try { return await gpIsUnverifiedOffappDoctor(userId); } catch (e) { return false; }
+}
+
+// May this doctor be TOLD which practice an application is with? Yes once the
+// application is revealed, or once they have finished onboarding (ID done).
+// A doctor who has done neither is told "a practice" and nothing more: this is
+// the off-app practice-match doctor whose account was made for them and who
+// has never been through the ID step (owner rule 2026-12-12).
+async function gpMayBeToldPracticeName(app, userId) {
+  const uid = String(userId || (app && app.user_id) || '').trim();
+  if (!uid) return true; // no doctor to protect against (legacy rows): unchanged behaviour
+  return !(await gpPracticeNameHeld(uid));
+}
+
+// "Did this account come from an off-app practice match, and has its owner
+// still not finished onboarding (so no ID check)?" These are the doctors whose
+// practice reveal is HELD at practice approval. Deliberately narrow: a doctor
+// who signed up in the app themselves is untouched by the hold (their flow is
+// unchanged), so nothing already in flight can be stranded by it.
+async function gpIsUnverifiedOffappDoctor(userId) {
+  const uid = String(userId || '').trim();
+  if (!uid) return false;
+  try {
+    // Cheapest question first: almost no account has an off-app match.
+    let viaOffapp = false;
+    if (isSupabaseDbConfigured()) {
+      const r = await supabaseDbRequest('offapp_matches', 'select=id&user_id=eq.' + encodeURIComponent(uid) + '&status=eq.accepted&limit=1');
+      viaOffapp = !!(r.ok && Array.isArray(r.data) && r.data.length);
+    } else {
+      viaOffapp = (Array.isArray(dbState.offappMatches) ? dbState.offappMatches : []).some((m) => m && String(m.user_id) === uid && m.status === 'accepted');
+    }
+    if (!viaOffapp) return false;
+    // Verified = finished onboarding AND real ID evidence (gpIdCheckDone).
+    if ((await gpHasCompletedOnboardingById(uid)) && (await gpIdCheckDone(uid))) return false;
+    return true;
+  } catch (e) { return false; }
+}
+
+// Once a doctor finishes onboarding (so the ID check is done), reveal every
+// application a practice had ALREADY approved while they were still un-ID'd.
+// Those were held back by revealApplicationAndEnsureOffer. Best-effort.
+async function revealHeldApplicationsAfterOnboarding(userId) {
+  const uid = String(userId || '').trim();
+  if (!uid || !isSupabaseDbConfigured()) return 0;
+  try {
+    // Only with real ID evidence: "onboarding complete" comes from the browser.
+    if (!(await gpIdCheckDone(uid))) return 0;
+    const r = await supabaseDbRequest('gp_applications',
+      'user_id=eq.' + encodeURIComponent(uid) + '&practice_submission_status=eq.client_approved&revealed=is.false', {
+        method: 'PATCH', headers: { Prefer: 'return=representation' }, body: { revealed: true, updated_at: new Date().toISOString() }
+      });
+    return (r.ok && Array.isArray(r.data)) ? r.data.length : 0;
+  } catch (e) { console.warn('[reveal-held] failed for', uid, ':', e && e.message); return 0; }
+}
+
 // The clinic's own website first (career_roles.source_payload — per-clinic even
 // under a corporate group), then the practices row (the OWNER's site). http(s)
 // only, or '' — the client renders nothing for ''.
@@ -11454,7 +11635,7 @@ async function attachNamedPracticeToClientRoles(clientRoles, rowsByClientId, use
   const list = Array.isArray(clientRoles) ? clientRoles : [];
   if (!list.length || !userId) return list;
   let named = false;
-  try { named = await gpHasVerifiedCareerCv(userId); } catch (e) { named = false; }
+  try { named = await gpNamedTierUnlocked(userId); } catch (e) { named = false; }
   if (!named) return list;
   const rows = rowsByClientId && typeof rowsByClientId === 'object' ? rowsByClientId : {};
   const practiceIds = [];
@@ -33695,10 +33876,13 @@ async function resolveCareerRoleRevealContext(userId, careerRoleId) {
     offer = null;
   }
 
+  let revealedCore = practicePipeline.canRevealPracticeIdentityCore({ application, offer });
+  // Held for an off-app doctor with no ID check, at every stage.
+  if (revealedCore && (await gpPracticeNameHeld(uid))) revealedCore = false;
   return {
     application,
     offer,
-    revealed: practicePipeline.canRevealPracticeIdentityCore({ application, offer })
+    revealed: revealedCore
   };
 }
 
@@ -41521,7 +41705,7 @@ async function extractDocxTextWithMammoth(buffer) {
 // budget/erroring — the caller decides the fallback (accept unscanned rather
 // than block a GP on our outage). Otherwise returns
 // { ok:true, isCv:boolean, reason:string }.
-async function verifyCareerCvWithAI(buffer, mimeType, fileName) {
+async function verifyCareerCvWithAI(buffer, mimeType, fileName, opts) {
   if (!ANTHROPIC_API_KEY) return { ok: false, reason: 'ai_unconfigured' };
   if (!(await checkAnthropicBudget())) return { ok: false, reason: 'ai_budget' };
 
@@ -41531,10 +41715,20 @@ async function verifyCareerCvWithAI(buffer, mimeType, fileName) {
     blocks.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: buffer.toString('base64') } });
   } else if (/^image\/(png|jpe?g|webp)$/.test(mime)) {
     blocks.push({ type: 'image', source: { type: 'base64', media_type: mime === 'image/jpg' ? 'image/jpeg' : mime, data: buffer.toString('base64') } });
+  } else if (mime === 'application/msword' && opts && typeof opts.extractedText === 'string' && opts.extractedText.trim()) {
+    // Old-style Word (.doc) whose words the caller already pulled out
+    // (lib/legacy-doc-text.js). Checked BEFORE the .docx branch: a .doc that
+    // was named "cv.docx" must not be handed to the .docx reader.
+    blocks.push({ type: 'text', text: 'DOCUMENT TEXT (extracted from an old-style Word file, layout lost):\n\n' + opts.extractedText.slice(0, 30000) });
   } else if (mime.includes('wordprocessingml') || /\.docx$/i.test(String(fileName || ''))) {
     var text = await extractDocxTextWithMammoth(buffer);
     if (!text) return { ok: true, isCv: false, reason: 'We could not read this Word file — please export your CV as a PDF and try again.' };
     blocks.push({ type: 'text', text: 'DOCUMENT TEXT (extracted from Word file):\n\n' + text.slice(0, 30000) });
+  } else if (opts && typeof opts.extractedText === 'string' && opts.extractedText.trim()) {
+    // Old-style Word (.doc): the caller has already pulled the words out
+    // (lib/legacy-doc-text.js). Only the off-app practice-match upload passes
+    // this; every other caller still gets "unsupported" for a .doc.
+    blocks.push({ type: 'text', text: 'DOCUMENT TEXT (extracted from an old-style Word file, layout lost):\n\n' + opts.extractedText.slice(0, 30000) });
   } else {
     return { ok: true, isCv: false, reason: 'Unsupported file type — please upload a PDF or Word document.' };
   }
@@ -44206,8 +44400,9 @@ async function sendGpNotificationEmail(userId, subject, title, body, ctaText, ct
     html: buildCareerEmailHtml({
       title: personalTitle,
       body: personalBody,
-      ctaText: ctaText || 'Go to Dashboard',
-      ctaUrl: ctaUrl || APP_BASE_URL + '/pages/index.html',
+      // opts.noCta: no button at all (a doctor with no app account yet).
+      ctaText: opts.noCta ? '' : (ctaText || 'Go to Dashboard'),
+      ctaUrl: opts.noCta ? '' : (ctaUrl || APP_BASE_URL + '/pages/index.html'),
       footer: footer || ''
     })
   }).catch((e) => { console.error('[email-notify] Send failed:', e && e.error); return { ok: false }; });
@@ -44472,7 +44667,8 @@ async function sendAhpraDocsCompleteEmail(userId) {
 // 10. Interview Reminder — 24h before scheduled interview
 async function sendInterviewReminderEmail(userId, opts) {
   opts = opts || {};
-  const practiceName = opts.practiceName;
+  // Off-app doctor with no ID check yet: never name the practice (2026-12-18).
+  const practiceName = (await gpPracticeNameHeld(userId)) ? 'the practice' : opts.practiceName;
   const scheduledAt = opts.scheduledAt;
   const format = opts.format;
   // Only ever surface an https Zoom link (never a tel:/javascript:/http: value).
@@ -49304,7 +49500,16 @@ async function maybeSendInterviewBookingInvite(applicationId) {
   if (app.booking_invite_sent_at) return { ok: false, skipped: 'already_sent' };
   // Identity must be revealed (my-offer + booking surface unmasked) before we
   // send a congratulations that names the practice.
-  if (app.revealed !== true) return { ok: false, skipped: 'not_revealed' };
+  if (app.revealed !== true) {
+    // Approved by the practice, but the reveal is held because this doctor has
+    // not done the ID check yet: tell them a practice wants to interview them,
+    // with no name, and tell staff to arrange it. One-shot on the same stamp.
+    if (String(app.practice_submission_status || '') === 'client_approved'
+        && (await gpIsUnverifiedOffappDoctor((ctx && ctx.userId) || app.user_id))) {
+      return sendHeldRevealInterviewNotice(id, ctx);
+    }
+    return { ok: false, skipped: 'not_revealed' };
+  }
 
   // The practice's interview availability must actually exist — resolve the
   // interview row exactly the way POST .../availability resolves interviewRef
@@ -49362,6 +49567,50 @@ async function maybeSendInterviewBookingInvite(applicationId) {
   } catch (waErr) { console.warn('[booking-invite] WA nudge error (ignored):', waErr && waErr.message); }
 
   return { ok: true };
+}
+
+// The name-free version of the congratulations, for a doctor whose reveal is
+// held until their ID check (see revealApplicationAndEnsureOffer). Email only:
+// the WhatsApp template has a fixed "practice" placeholder. Staff are told so
+// they can arrange the interview and the ID check. Same one-shot stamp.
+async function sendHeldRevealInterviewNotice(applicationId, ctx) {
+  var id = String(applicationId || '');
+  var stampIso = new Date().toISOString();
+  var stamped = await claimApplicationBookingInviteStamp(id, stampIso);
+  if (stamped === 'already_sent') return { ok: false, skipped: 'already_sent' };
+  if (!stamped) return { ok: false, skipped: 'stamp_failed' };
+  var first = (ctx && ctx.gpFirstName) || String((ctx && ctx.gpName) || '').trim().split(/\s+/)[0] || 'there';
+  var title = 'Good news: a practice would like to interview you';
+  var body = 'Hi ' + first + ', the practice we put you forward to has read your profile and would like to interview you. '
+    + 'The GP Link team will be in touch shortly to arrange a time that suits you. Before the interview we will also complete a quick ID check with you, '
+    + 'and once that is done we will share the practice details. If you have any questions in the meantime, just reply to this email.';
+  try {
+    var hrTo = String((ctx && ctx.gpEmail) || '').trim();
+    if (hrTo && isEmailConfigured()) {
+      await sendEmail({
+        to: hrTo,
+        subject: title,
+        replyTo: OFFAPP_OPS_EMAIL,
+        html: buildCareerEmailHtml({ title: title, body: body, footer: 'You are receiving this because you asked GP Link to put you forward to a practice.' }),
+        text: body
+      });
+    }
+  } catch (sendErr) {
+    console.warn('[booking-invite] held-reveal notice failed, rolling back stamp for app', id, ':', sendErr && sendErr.message);
+    await patchApplicationDecisionFields(id, { booking_invite_sent_at: null }).catch(function () {});
+    return { ok: false, skipped: 'send_failed' };
+  }
+  try {
+    var hrPractice = (ctx && ctx.practiceName) || 'the practice';
+    await offappOpsEmail(
+      'Practice approved ' + ((ctx && ctx.gpName) || 'a doctor') + ': arrange the interview and ID check',
+      hrPractice + ' has approved ' + ((ctx && ctx.gpName) || 'this doctor') + ' for interview.\n\n'
+      + 'This doctor has not finished onboarding, so they have NOT done the ID check. We have told them a practice wants to interview them, WITHOUT naming the practice. '
+      + 'Please contact them to book the interview (you can book it for them from their candidate card) and to get their ID check done. '
+      + 'The practice name is released to them automatically once their onboarding is complete.\n\nApplication: ' + id
+    );
+  } catch (e) { console.warn('[booking-invite] held-reveal ops email failed:', e && e.message); }
+  return { ok: true, masked: true };
 }
 
 // G6: congratulate the GP on their OWN in-app acceptance (self-accept via
@@ -50443,6 +50692,15 @@ async function revealApplicationAndEnsureOffer(appId, ctx, opts) {
 
   // PATCH gp_applications {revealed:true, practice_submission_status:'client_approved'}.
   var patchBody = { revealed: true, practice_submission_status: 'client_approved' };
+  // Owner rule 2026-12-12: no practice name before the ID check. A doctor who
+  // came in through an off-app practice match and has not finished onboarding
+  // has the approval RECORDED but the reveal HELD; it is released the moment
+  // their onboarding completes (revealHeldApplicationsAfterOnboarding).
+  var revealHeld = false;
+  try {
+    var rvUid = (ctx && ctx.userId) || (app && app.user_id) || '';
+    if (rvUid && (await gpIsUnverifiedOffappDoctor(rvUid))) { revealHeld = true; delete patchBody.revealed; }
+  } catch (e) { revealHeld = false; }
   if (isSupabaseDbConfigured()) {
     if (_gpApplicationsRevealedMissing) {
       console.error('[reveal-offer] gp_applications.revealed column missing — run migration 20260705100000. Refusing to reveal (the GP would be congratulated while still seeing a masked practice).');
@@ -50505,7 +50763,7 @@ async function revealApplicationAndEnsureOffer(appId, ctx, opts) {
     });
     if (!offer) return { status: 'error' };
   }
-  return { status: 'ok', offer: offer };
+  return { status: 'ok', offer: offer, revealHeld: revealHeld };
 }
 
 // findInterviewForApplication (Supabase branch) only selects id,status for
@@ -51529,6 +51787,60 @@ function offappPublicJob(jobRow, practiceRow) {
   return job;
 }
 
+// EVERY practice name we hold (all roles + the practices table), for scrubbing
+// the free-text note: staff may mention a practice that is not one of the
+// ticked ones ("this is near the Kookaburra clinic"). Cached for 10 minutes.
+// Names under 6 characters are left out so a short generic name cannot mangle
+// ordinary words. On any read failure the caller still scrubs the ticked ones.
+var _offappAllNamesCache = { at: 0, names: [] };
+async function offappAllPracticeNames() {
+  if (_offappAllNamesCache.at && (Date.now() - _offappAllNamesCache.at) < 10 * 60 * 1000) return _offappAllNamesCache.names;
+  var seen = {}, out = [];
+  var add = function (n) {
+    n = String(n == null ? '' : n).trim();
+    if (n.length < 6 || seen[n.toLowerCase()]) return;
+    seen[n.toLowerCase()] = true; out.push(n);
+  };
+  try {
+    if (isSupabaseDbConfigured()) {
+      var rr = await supabaseDbRequest('career_roles', 'select=practice_name&limit=5000');
+      if (rr.ok && Array.isArray(rr.data)) rr.data.forEach(function (r) { add(r && r.practice_name); });
+      var pr = await supabaseDbRequest('practices', 'select=name&limit=5000');
+      if (pr.ok && Array.isArray(pr.data)) pr.data.forEach(function (p) { add(p && p.name); });
+      if (!rr.ok && !pr.ok) return [];
+    } else {
+      (dbState.atsJobs || []).forEach(function (j) { add(j && j.practice_name); });
+      (dbState.atsPractices || []).forEach(function (p) { add(p && p.name); });
+    }
+  } catch (e) { return []; }
+  _offappAllNamesCache = { at: Date.now(), names: out };
+  return out;
+}
+
+// Website domains and phone numbers we hold for these roles' practices.
+function offappPracticeContacts(jobCtxList) {
+  var domains = [], phones = [];
+  (jobCtxList || []).forEach(function (c) {
+    if (!c) return;
+    var site = '';
+    try { site = resolveCareerRoleWebsiteUrl(c.job) || ''; } catch (e) { site = ''; }
+    [site, c.practice && c.practice.website].forEach(function (u) { if (u) domains.push(String(u)); });
+    [c.practice && c.practice.phone, c.practice && c.practice.contact_phone, c.job && c.job.practice_phone].forEach(function (p) { if (p) phones.push(String(p)); });
+  });
+  return { domains: domains, phones: phones };
+}
+
+// Has this account EVER signed in? false = we made it and they have not yet
+// set a password, so "sign in" is no use to them. null = could not find out.
+async function offappAccountHasSignedIn(userId) {
+  try {
+    var one = await supabaseAuthAdminRequest('admin/users/' + encodeURIComponent(String(userId)));
+    if (!one.ok || !one.data) return null;
+    var u = one.data.user || one.data;
+    return !!u.last_sign_in_at;
+  } catch (e) { return null; }
+}
+
 function offappHeadline(jobRow, practiceRow) {
   return offappMatches.maskedHeadline(offappPublicJob(jobRow, practiceRow));
 }
@@ -51567,6 +51879,28 @@ async function offappFindRows(where, limit) {
     .filter(function (row) { return cols.every(function (k) { return String(row[k]) === String(where[k]); }); })
     .sort(function (a, b) { return String(b.created_at || '').localeCompare(String(a.created_at || '')); })
     .slice(0, max);
+}
+// How many rows there are in each status for a filter, counted over every row
+// (status and expiry only, so it stays cheap). 'opened' = still waiting but the
+// doctor has looked. null when the read failed.
+async function offappCountByStatus(where, nowMs) {
+  var cols = Object.keys(where || {}).filter(function (k) { return where[k] !== undefined && where[k] !== null && where[k] !== ''; });
+  var rows;
+  if (isSupabaseDbConfigured()) {
+    var q = 'select=status,expires_at,first_viewed_at' + cols.map(function (k) { return '&' + k + '=eq.' + encodeURIComponent(String(where[k])); }).join('') + '&limit=20000';
+    var r = await supabaseDbRequest('offapp_matches', q);
+    if (!r.ok || !Array.isArray(r.data)) return null;
+    rows = r.data;
+  } else {
+    rows = offappLocalRows().filter(function (row) { return cols.every(function (k) { return String(row[k]) === String(where[k]); }); });
+  }
+  var counts = { total: rows.length, sent: 0, opened: 0, accepted: 0, declined: 0, expired: 0, cancelled: 0 };
+  rows.forEach(function (row) {
+    var st = offappMatches.effectiveStatus(row, nowMs);
+    if (counts[st] != null) counts[st]++;
+    if (st === 'sent' && row.first_viewed_at) counts.opened++;
+  });
+  return counts;
 }
 async function offappFindById(id) {
   var key = String(id || '').trim();
@@ -51646,7 +51980,11 @@ function offappStaffView(row, jobCtx) {
     responded_at: row.responded_at || null,
     decline_reason: row.decline_reason || '',
     user_id: row.user_id || null,
-    application_id: row.application_id || null
+    application_id: row.application_id || null,
+    // CV added from the doctor's page. cvChecked false = it was saved without
+    // the automatic "is it a CV / is it theirs" check: read it before sending.
+    cvOnFile: !!(row.metadata && row.metadata.cv_uploaded_at),
+    cvChecked: (row.metadata && row.metadata.cv_uploaded_at) ? (row.metadata.cv_scanned === true && row.metadata.cv_name_checked !== false) : null
   };
 }
 
@@ -51686,8 +52024,13 @@ async function offappSendInviteEmail(doctor, rows, jobCtx, note) {
 // one URL button whose dynamic part is the link token) may not exist or be
 // approved yet: DoubleTick then reports a failure and we pass that on.
 async function offappSendInviteWhatsApp(doctor, row, jobCtx) {
-  var phone = normalizePhone(String(doctor.phone || ''));
-  if (!phone) return { sent: false, reason: 'no_phone' };
+  if (!String(doctor.phone || '').trim()) return { sent: false, reason: 'no_phone' };
+  // Off-app doctors are mostly UK numbers: local "07..." and "0044..." forms
+  // become +44, and anything that is not a plausible international number is
+  // not sent at all (a "sent" tick for an undeliverable number misleads staff).
+  var phoneCheck = offappMatches.normaliseDoctorPhone(doctor.phone);
+  if (!phoneCheck.ok) return { sent: false, reason: phoneCheck.reason === 'no_country_code' ? 'no_country_code' : 'bad_phone' };
+  var phone = phoneCheck.e164;
   if (!DOUBLETICK_API_KEY) return { sent: false, reason: 'whatsapp_not_configured' };
   var c = jobCtx[String(row.career_role_id)] || {};
   try {
@@ -51726,8 +52069,15 @@ async function offappConvertLead(match) {
     if (!lead || lead.kind !== 'gp') return false;
     var md = (lead.metadata && typeof lead.metadata === 'object') ? lead.metadata : {};
     var consult = (md.consult && typeof md.consult === 'object') ? md.consult : {};
+    // The hourly "you signed up but have not finished onboarding" WhatsApp
+    // looks at stopped:'signed_up' leads with no onboarding_incomplete marker.
+    // This doctor did not sign up, so that nudge is wrong for them: mark it
+    // resolved here (an existing marker is kept).
+    var consultWa = (consult.wa && typeof consult.wa === 'object') ? consult.wa : {};
+    var nextWa = consultWa.onboarding_incomplete ? consultWa
+      : Object.assign({}, consultWa, { onboarding_incomplete: { resolved: 'offapp_match', resolved_at: atsNowIso() } });
     var nextMd = Object.assign({}, md, {
-      consult: Object.assign({}, consult, { stopped: consult.stopped || 'signed_up' }),
+      consult: Object.assign({}, consult, { stopped: consult.stopped || 'signed_up', wa: nextWa }),
       offapp_match: { match_id: match.id, accepted_at: atsNowIso() }
     });
     return !!(await updateSiteEnquiryRow(lead.id, { status: 'converted', metadata: nextMd }));
@@ -51762,8 +52112,23 @@ async function offappFindOrCreateAccount(match) {
   if (!create.ok) {
     var msg = String((create.data && (create.data.msg || create.data.message)) || '');
     if (create.status === 422 || /already (registered|exists)|duplicate/i.test(msg)) {
-      var racedId = await getSupabaseUserIdByEmail(email);
-      if (racedId) return { ok: true, userId: racedId, created: false };
+      // Another request (the same doctor confirming a second link at the same
+      // moment) is creating this account right now. Its profile row may be a
+      // beat behind the auth user, so look a few times, then ask auth itself.
+      for (var raceI = 0; raceI < 6; raceI++) {
+        var racedId = await getSupabaseUserIdByEmail(email);
+        if (racedId) return { ok: true, userId: racedId, created: false };
+        await new Promise(function (resolve) { setTimeout(resolve, 350); });
+      }
+      try {
+        var raceList = await supabaseAuthAdminRequest('admin/users?email=' + encodeURIComponent(email));
+        var raceUsers = (raceList.ok && raceList.data && Array.isArray(raceList.data.users)) ? raceList.data.users : [];
+        var raceUser = raceUsers.find(function (u) { return String((u && u.email) || '').trim().toLowerCase() === email; });
+        if (raceUser && raceUser.id) {
+          try { await ensureSupabaseUserProfile(raceUser); } catch (e) {}
+          return { ok: true, userId: String(raceUser.id), created: false };
+        }
+      } catch (e) {}
     }
     console.error('[offapp-match] account create failed:', create.status, msg.slice(0, 200));
     return { ok: false };
@@ -51827,7 +52192,7 @@ async function offappAcceptMatch(match, jobRow) {
     if (fresh && fresh.status === 'accepted') return { status: 200, body: { ok: true, status: 'accepted', already: true } };
     if (fresh && fresh.status === 'declined') return { status: 409, body: { ok: false, code: 'already_responded', status: 'declined' } };
     if (fresh && fresh.status === 'cancelled') return { status: 410, body: { ok: false, code: 'cancelled' } };
-    return { status: 409, body: { ok: false, code: 'in_progress', message: 'We are already recording your answer. Please refresh this page in a moment.' } };
+    return { status: 409, body: { ok: false, code: 'in_progress', message: 'We are still saving your answer. Please try again in a minute.' } };
   }
   var release = async function () {
     try { await offappPatchWhere(match.id, { accept_claimed_at: null }, 'status=eq.sent'); } catch (e) {}
@@ -51859,7 +52224,7 @@ async function offappAcceptMatch(match, jobRow) {
     var exRows = Array.isArray(exRes.data) ? exRes.data : [];
     var liveRow = exRows.find(function (r) { return !offappApplicationIsClosed(r); }) || null;
     if (exRows.length && !liveRow) {
-      return await failed(409, { ok: false, code: 'closed', message: 'An earlier application for this position was closed, so it cannot be reopened from this link. Reply to our email and we will help.' });
+      return await failed(409, { ok: false, code: 'closed', message: 'This one is no longer available for you. Reply to our email and we will look at it.' });
     }
 
     var appRow = null, linkedExisting = false, caseId = null;
@@ -51872,7 +52237,11 @@ async function offappAcceptMatch(match, jobRow) {
       if (!acct.created) {
         var capBlock = await careerApplicationCapBlock(userId, { context: 'match' });
         if (capBlock) {
-          return await failed(capBlock.status, { ok: false, code: 'cap', error: capBlock.body.error, message: capBlock.body.message });
+          // Our own words: this doctor has no app screen to "withdraw" from.
+          var capMsg = capBlock.body.error === 'active_cap'
+            ? 'You have already said yes to ' + ACTIVE_APPLICATION_CAP + ' practices, which is the most we can put you forward to at one time. If you would rather swap one of them for this practice, reply to our email and we will sort it out.'
+            : 'We cannot put you forward to another practice just yet. Reply to our email and we will sort it out.';
+          return await failed(capBlock.status, { ok: false, code: 'cap', error: capBlock.body.error, message: capMsg });
         }
       }
       var pendingRow = liveRow;
@@ -51939,8 +52308,12 @@ async function offappAfterAccept(match, jobRow, practiceRow, done) {
   var doctorLabel = [done.profile.first_name || '', done.profile.last_name || ''].join(' ').trim() || match.doctor_name || match.doctor_email;
 
   var hasCv = false;
+  // An account we made on an earlier yes may never have been signed in to:
+  // then "sign in" is no use, and they need a fresh set-password button.
+  var needsPassword = false;
   if (!done.accountCreated) {
     try { hasCv = !!(await atsGetDocFlagsProd(done.userId)).cv; } catch (e) { hasCv = false; }
+    try { needsPassword = (await offappAccountHasSignedIn(done.userId)) === false; } catch (e) { needsPassword = false; }
   }
   try {
     await offappOpsEmail(
@@ -51956,18 +52329,20 @@ async function offappAfterAccept(match, jobRow, practiceRow, done) {
       + (done.accountCreated
         ? 'Account: created just now. They have been emailed a button to set their password.'
         : 'Account: they already had a GP Link account under this email.') + '\n'
-      + 'The practice name is still hidden from this doctor (no ID check yet).\n\n'
+      + 'The practice name stays hidden from this doctor until they finish onboarding, which includes the ID check. If the practice approves them before that, they are told a practice wants to interview them, without the name, and you are emailed to arrange it.\n\n'
       + 'Application: ' + done.application.id + '\nMatched by: ' + (match.created_by || 'unknown')
     );
   } catch (e) {}
 
   if (isEmailConfigured()) {
     try {
-      var setUrl = done.accountCreated ? await offappMintPasswordSetupUrl(done.userId, match.doctor_email) : '';
+      var setUrl = (done.accountCreated || needsPassword) ? await offappMintPasswordSetupUrl(done.userId, match.doctor_email) : '';
       var parts = offappMatches.buildAcceptEmail({
         doctorName: match.doctor_name,
         headline: offappHeadline(jobRow, practiceRow),
         accountCreated: done.accountCreated,
+        needsPassword: needsPassword,
+        cvOnFile: hasCv,
         setPasswordUrl: setUrl,
         signinUrl: APP_BASE_URL + '/pages/signin',
         // Their own private page, where they can add their CV. Not offered
@@ -53139,7 +53514,7 @@ async function handleApi(req, res, pathname) {
             try {
               var irScGpPhone = await getGpWhatsAppPhone(irScUserId);
               if (irScGpPhone) {
-                await sendWhatsappText(irScGpPhone, 'GP Link: your interview with ' + (irScPractice || 'the practice') + ' is ' + irScPhrase + '.' + (irScJoin ? ' Join: ' + irScJoin : ' We\'ll send the link shortly.'));
+                await sendWhatsappText(irScGpPhone, 'GP Link: your interview with ' + ((await gpPracticeNameHeld(irScUserId)) ? 'the practice' : (irScPractice || 'the practice')) + ' is ' + irScPhrase + '.' + (irScJoin ? ' Join: ' + irScJoin : ' We\'ll send the link shortly.'));
               }
             } catch (irScGpWaErr) { /* WhatsApp best-effort */ }
             irScRem[irScWindow] = new Date().toISOString();
@@ -58556,7 +58931,7 @@ async function handleApi(req, res, pathname) {
     // The practice details are shown while the role is open, and afterwards
     // only to a doctor who accepted it. Never on a cancelled link.
     const pmShowJob = !!pmCtx.job && pmStatus !== 'cancelled' && (pmOpen || pmStatus === 'accepted');
-    const pmJob = pmShowJob ? offappPublicJob(pmCtx.job, pmCtx.practice) : null;
+    let pmJob = pmShowJob ? offappPublicJob(pmCtx.job, pmCtx.practice) : null;
 
     // Staff see "viewed" on the lead: stamp the first open once, the latest
     // open every time, and count them. Awaited (a write fired after the
@@ -58572,7 +58947,19 @@ async function handleApi(req, res, pathname) {
 
     // A yes/no only: the page shows "CV received" instead of the upload
     // button. Never the file or its name (the link is a bearer token).
-    const pmCvOnFile = (pmStatus === 'accepted' && pmRow.user_id) ? await offappCvOnFile(pmRow.user_id) : false;
+    let pmCvOnFile = (pmStatus === 'accepted' && pmRow.user_id) ? await offappCvOnFile(pmRow.user_id) : false;
+    // They said yes, and the practice (or the team) has since closed that
+    // application: the page must stop saying "You are in." A yes/no only.
+    let pmEnded = false;
+    if (pmStatus === 'accepted' && pmRow.application_id) {
+      try {
+        const pmAppRes = await supabaseDbRequest('gp_applications',
+          'select=status,ats_stage,withdrawn_at&id=eq.' + encodeURIComponent(String(pmRow.application_id)) + '&limit=1');
+        const pmApp = (pmAppRes.ok && Array.isArray(pmAppRes.data) && pmAppRes.data[0]) ? pmAppRes.data[0] : null;
+        pmEnded = !!pmApp && careerApplicationHasEnded(pmApp);
+      } catch (e) { pmEnded = false; }
+    }
+    if (pmEnded) { pmStatus = 'ended'; pmCvOnFile = false; pmJob = null; }
 
     sendJson(res, 200, {
       ok: true,
@@ -58637,8 +59024,14 @@ async function handleApi(req, res, pathname) {
         const prNow = await offappFindById(prRow.id);
         const prNowStatus = prNow ? offappMatches.effectiveStatus(prNow, Date.now()) : '';
         if (prNowStatus === 'declined') { sendJson(res, 200, { ok: true, status: 'declined', already: true }); return; }
-        if (prNowStatus === 'accepted' || (prNowStatus === 'sent' && prNow.accept_claimed_at)) {
+        if (prNowStatus === 'accepted') {
           sendJson(res, 409, { ok: false, code: 'already_responded', status: 'accepted', message: 'You have already answered this one. Reply to our email if you would like to change your answer.' });
+          return;
+        }
+        // A yes is being saved for this link right now (or one hung part-way).
+        // It is NOT accepted yet, so never say it is.
+        if (prNowStatus === 'sent' && prNow.accept_claimed_at) {
+          sendJson(res, 409, { ok: false, code: 'in_progress', message: 'We are still saving your answer. Please try again in a minute.' });
           return;
         }
         // Never report ok for a decline that was not recorded.
@@ -58685,13 +59078,16 @@ async function handleApi(req, res, pathname) {
   // card, the matching board's hasCv and Submit to practice all see it with
   // no special case. The same two checks run first: "is this a CV?" and the
   // name check (a CV filed under the wrong doctor is a PII breach the moment
-  // it is emailed to a practice). PDF and .docx only: the checks cannot read
-  // legacy .doc, so accepting it would skip the name check.
+  // it is emailed to a practice). PDF, .docx and old-style .doc (owner request
+  // 2026-12-17). The checks cannot open a .doc themselves, so its words are
+  // pulled out first (lib/legacy-doc-text.js) and checked the same way. If too
+  // few words come out, the CV is still filed but marked unchecked and staff
+  // are told to read it and confirm the name before it goes anywhere.
   if (pathname === '/api/public/practice-match/cv' && req.method === 'POST') {
     const pcNoStore = { 'Cache-Control': 'no-store' };
     const pcHelp = ' You can also email it to ' + OFFAPP_OPS_EMAIL + '.';
     const pcIp = getClientIp(req);
-    const pcAllowed = await checkRateLimitWindow('practice-match-cv-ip:' + pcIp, 10, 60 * 60 * 1000);
+    const pcAllowed = await checkRateLimitWindow('practice-match-cv-ip:' + pcIp, 30, 60 * 60 * 1000);
     if (!pcAllowed) { sendJson(res, 429, { ok: false, code: 'rate_limited', message: 'Too many tries just now. Please wait a little and try again.' + pcHelp }, pcNoStore); return; }
     let pcBody;
     try { pcBody = await readJsonBody(req); } catch (e) {
@@ -58713,8 +59109,9 @@ async function handleApi(req, res, pathname) {
     const pcSplit = offappMatches.splitDataUrl(pcBody && pcBody.dataBase64);
     const pcBase64 = pcSplit.base64.replace(/\s+/g, '');
     const pcDeclaredMime = String((pcBody && pcBody.mimeType) || pcSplit.mime || '').trim().toLowerCase();
-    // File name: keep the doctor's own, minus any path and anything odd.
-    const pcFileName = (sanitizeUserString(pcBody && pcBody.fileName, 240) || 'cv').split(/[\\/]/).pop().replace(/[^\w .()\-]+/g, '_').slice(0, 160) || 'cv';
+    // The doctor's own name for the file. Made safe, and given the right
+    // extension, once we know what the file really is (pcFileName below).
+    const pcRawName = String((pcBody && typeof pcBody.fileName === 'string') ? pcBody.fileName : '').slice(0, 400);
     if (!pcBase64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(pcBase64)) {
       sendJson(res, 400, { ok: false, code: 'invalid', message: 'We could not read that file. Please try again.' + pcHelp }, pcNoStore);
       return;
@@ -58727,24 +59124,46 @@ async function handleApi(req, res, pathname) {
       return;
     }
     // Type: what the browser says AND what the first bytes say must agree.
-    const pcType = offappMatches.resolveCvType(pcBuffer, pcDeclaredMime, pcFileName);
-    if (pcType.kind !== 'pdf' && pcType.kind !== 'docx') {
-      sendJson(res, 422, {
-        ok: false,
-        code: 'unsupported_type',
-        message: (pcType.sniffed === 'doc' || pcType.declared === 'doc')
-          ? 'We cannot read older Word (.doc) files here. Please save your CV as a PDF or a .docx file and try again.' + pcHelp
-          : 'Please upload your CV as a PDF or a Word (.docx) file.' + pcHelp
-      }, pcNoStore);
+    const pcType = offappMatches.resolveCvType(pcBuffer, pcDeclaredMime, pcRawName);
+    if (pcType.kind !== 'pdf' && pcType.kind !== 'docx' && pcType.kind !== 'doc') {
+      sendJson(res, 422, { ok: false, code: 'unsupported_type', message: 'Please upload your CV as a PDF or a Word file.' + pcHelp }, pcNoStore);
       return;
     }
 
+    const pcFileName = offappMatches.safeCvFileName(pcRawName, pcType.kind);
+
+    // Old-style Word: read the words out ourselves, first. The eight signature
+    // bytes prove nothing, so a file we cannot open as a Word document is
+    // refused here (nothing stored, and no check spent on it).
+    let pcDocText = null;
+    if (pcType.kind === 'doc') {
+      pcDocText = legacyDocText.extractLegacyDocText(pcBuffer);
+      if (!pcDocText.isWord) {
+        sendJson(res, 422, { ok: false, code: 'unreadable_file', message: 'We could not read that Word file. Please save your CV as a PDF and try again.' + pcHelp }, pcNoStore);
+        return;
+      }
+    }
+    // A Word file with no readable words (a scanned page, or password
+    // protected) cannot be checked at all, so it never reaches the AI.
+    const pcWillScan = !(pcDocText && !pcDocText.usable);
+
     // Its own daily budget, keyed to the doctor: never spends the 5 daily CV
     // checks they get inside the app, and caps what a leaked link can cost us.
-    const pcScanAllowed = await checkRateLimitWindow('offapp-cv-scan:' + pcUserId, 8, CAREER_PROFILE_SCAN_WINDOW_MS);
+    // Only spent when the check will really run.
+    const pcScanAllowed = !pcWillScan || await checkRateLimitWindow('offapp-cv-scan:' + pcUserId, 8, CAREER_PROFILE_SCAN_WINDOW_MS);
     if (!pcScanAllowed) { sendJson(res, 429, { ok: false, code: 'rate_limited', message: 'That is a lot of tries for one day. Please email your CV to ' + OFFAPP_OPS_EMAIL + ' and we will add it for you.' }, pcNoStore); return; }
 
-    const pcScan = await verifyCareerCvWithAI(pcBuffer, pcType.mime, pcFileName);
+    // No readable words = we cannot check it, which is handled exactly like
+    // the AI being down: saved, flagged, and staff are told to read it.
+    let pcScan;
+    let pcLegacyUnread = false;
+    let pcNameMatched = false;
+    if (pcDocText) {
+      if (pcDocText.usable) pcScan = await verifyCareerCvWithAI(pcBuffer, pcType.mime, pcFileName, { extractedText: pcDocText.text });
+      else { pcScan = { ok: false, reason: pcDocText.encrypted ? 'legacy_doc_encrypted' : 'legacy_doc_unreadable' }; pcLegacyUnread = true; }
+    } else {
+      pcScan = await verifyCareerCvWithAI(pcBuffer, pcType.mime, pcFileName);
+    }
     if (pcScan.ok && pcScan.isCv === false) {
       sendJson(res, 422, { ok: false, code: 'not_a_cv', message: 'This does not look like a CV. Please choose your CV file and try again. If it is a Word file, saving it as a PDF often helps.' + pcHelp }, pcNoStore);
       return;
@@ -58777,12 +59196,23 @@ async function handleApi(req, res, pathname) {
       }
       if (hasUsableFullName(pcAccountName)) {
         const pcNameCheck = crossCheckDocumentName(pcScan.nameFound, pcAccountName, pcKnownNames);
+        if (pcNameCheck.match !== 'mismatch' && pcNameCheck.match !== 'unknown') pcNameMatched = true;
         if (pcNameCheck.match === 'mismatch') {
           console.warn('[offapp-match cv] IDENTITY MISMATCH, rejected: CV name "' + pcScan.nameFound + '" vs account "' + pcAccountName + '" (user ' + pcUserId + ', match ' + pcRow.id + ')');
           // Staff typed this doctor's name when they made the match, so a
           // mismatch can be our typo. Tell staff; tell the doctor nothing
           // about what name we hold.
+          // At most one of these an hour per match: a doctor retrying the same
+          // file eight times is one problem for staff, not eight emails.
+          let pcTellStaff = true;
           try {
+            const pcMmFresh = (await offappFindById(pcRow.id)) || pcRow;
+            const pcMmMeta = (pcMmFresh.metadata && typeof pcMmFresh.metadata === 'object' && !Array.isArray(pcMmFresh.metadata)) ? pcMmFresh.metadata : {};
+            const pcMmLast = Date.parse(pcMmMeta.cv_mismatch_notified_at || '');
+            if (Number.isFinite(pcMmLast) && Date.now() - pcMmLast < 60 * 60 * 1000) pcTellStaff = false;
+            else await offappPatchWhere(pcRow.id, { metadata: Object.assign({}, pcMmMeta, { cv_mismatch_notified_at: new Date().toISOString() }) });
+          } catch (e) {}
+          if (pcTellStaff) try {
             await offappOpsEmail(
               'CV upload blocked (name did not match): ' + pcDoctorLabel,
               pcDoctorLabel + ' (' + pcRow.doctor_email + ') tried to add a CV from their practice link, but the name on the CV ("' + pcScan.nameFound + '") does not match the name on their account ("' + pcAccountName + '"). Nothing was saved.\n\n'
@@ -58812,8 +59242,18 @@ async function handleApi(req, res, pathname) {
     try {
       const pcFresh = (await offappFindById(pcRow.id)) || pcRow;
       const pcMeta = (pcFresh.metadata && typeof pcFresh.metadata === 'object' && !Array.isArray(pcFresh.metadata)) ? pcFresh.metadata : {};
-      await offappPatchWhere(pcRow.id, { metadata: Object.assign({}, pcMeta, { cv_uploaded_at: pcNowIso, cv_file_name: pcFileName, cv_scanned: !!pcScan.ok }) });
+      await offappPatchWhere(pcRow.id, { metadata: Object.assign({}, pcMeta, { cv_uploaded_at: pcNowIso, cv_file_name: pcFileName, cv_scanned: !!pcScan.ok, cv_name_checked: !!pcNameMatched, cv_kind: pcType.kind }) });
     } catch (e) { console.warn('[offapp-match cv] metadata stamp failed (CV is saved):', e && e.message); }
+    // The Candidates LIST reads cached facts on the case (refreshed only when
+    // a profile is opened), so it kept showing "CV ✗". Refresh them now, the
+    // same way opening the profile does. Best-effort; never undoes the upload.
+    try {
+      const pcRegCase = await _getRegCaseForUser(pcUserId);
+      if (pcRegCase) {
+        const pcFacts = await atsProdCandidateFacts(pcRegCase);
+        if (!isCareerLocked(pcFacts.careerLock)) await atsStoreIntentForCase(pcRegCase.id, atsComputeIntent(pcFacts), pcFacts);
+      }
+    } catch (e) { console.warn('[offapp-match cv] candidate facts refresh failed (CV is saved):', e && e.message); }
     try { invalidateAdminDashboardCache(); } catch (e) {}
 
     // Awaited before responding (Vercel freezes the function once it is sent).
@@ -58825,7 +59265,13 @@ async function handleApi(req, res, pathname) {
         'CV received from ' + pcDoctorLabel + ' for ' + pcRealPractice,
         'CV received from ' + pcDoctorLabel + ' (' + pcRow.doctor_email + ') for ' + pcRealPractice + '. It is on their candidate card; you can now Submit to practice.\n\n'
         + 'File: ' + pcFileName + '\n'
-        + (pcScan.ok ? 'Checked: it reads as a CV and the name matches.' : 'Note: the automatic CV check was unavailable, so please read it before you send it on.') + '\n\n'
+        + (pcScan.ok
+          ? (pcNameMatched
+            ? 'Checked: it reads as a CV and the name matches.'
+            : 'Checked: it reads as a CV, but we could not read a name on it, so please confirm it is theirs before you send it on.')
+          : (pcLegacyUnread
+            ? 'Note: this is an old-style Word (.doc) file that we could not check automatically' + (pcDocText && pcDocText.encrypted ? ' (it is password protected)' : ' (it has no readable text, for example a scanned page)') + '. Please open it, read it and confirm the name on it is ' + pcDoctorLabel + ' before you send it on.'
+            : 'Note: the automatic CV check was unavailable, so please read it and confirm the name on it before you send it on.')) + '\n\n'
         + 'Match: ' + pcRow.id + '\nMatched by: ' + (pcRow.created_by || 'unknown')
       );
     } catch (e) { console.warn('[offapp-match cv] ops email failed (CV is saved):', e && e.message); }
@@ -60224,8 +60670,15 @@ async function handleApi(req, res, pathname) {
     try {
       if (tdGpUserId) {
         const tdTitle = 'An update on your application';
-        const tdBody = 'This practice has gone with another candidate this time. That is disappointing, and it is not a reflection on you — your profile stayed strong through every round, and the timing simply favoured someone else. Your Registration Support Officer is already looking at where you go next and will be in touch.';
-        await Promise.all([
+        let tdBody = 'This practice has gone with another candidate this time. That is disappointing, and it is not a reflection on you — your profile stayed strong through every round, and the timing simply favoured someone else. Your Registration Support Officer is already looking at where you go next and will be in touch.';
+        // A doctor who came in through an off-app practice match and has not
+        // been through the app: plain words, no app link, no "RSO".
+        let tdOffapp = false;
+        try { tdOffapp = await gpPracticeNameHeld(tdGpUserId); } catch (e) { tdOffapp = false; }
+        if (tdOffapp) {
+          tdBody = 'Thank you for putting yourself forward. The practice has decided to go with another doctor this time. That is no reflection on you. We are still looking for the right practice for you and will be in touch as soon as we have one. If you have any questions, just reply to this email.';
+          await sendGpNotificationEmail(tdGpUserId, tdTitle + ', GP Link', tdTitle, tdBody, '', '', 'Questions? Reply to this email or message us on WhatsApp at +61 494 391 968.', { noCta: true }).catch(() => {});
+        } else await Promise.all([
           pushCareerNotificationToUser(tdGpUserId, { type: 'info', title: tdTitle, body: tdBody }).catch(() => {}),
           sendPushNotification(tdGpUserId, { title: tdTitle, body: tdBody, data: { type: 'career', action: 'practice_turned_down' } }).catch(() => {}),
           sendGpNotificationEmail(tdGpUserId, tdTitle + ' — GP Link', tdTitle, tdBody, 'See my other matches', APP_BASE_URL + '/pages/career.html', 'Questions? Reply to this email or message us on WhatsApp at +61 494 391 968.').catch(() => {})
@@ -62633,7 +63086,7 @@ async function handleApi(req, res, pathname) {
     // Address, exact map and contact stay behind the identity reveal below
     // (`revealed` is deliberately NOT set here — job.html keys the map and
     // "Identity unlocked" pill on it). Admin preview has no doctor → masked.
-    if (!revealed && roleDetailUserId && await gpHasVerifiedCareerCv(roleDetailUserId)) {
+    if (!revealed && roleDetailUserId && await gpNamedTierUnlocked(roleDetailUserId)) {
       let namedPracticeRow = null;
       if (finalRoleRow.practice_id) {
         try { namedPracticeRow = await atsGetPracticeRow(finalRoleRow.practice_id); } catch (e) { namedPracticeRow = null; }
@@ -63891,6 +64344,7 @@ async function handleApi(req, res, pathname) {
     if (!mmEmail) { sendJson(res, 400, { ok: false, message: 'Session missing email.' }); return; }
     const mmUserId = getSessionSupabaseUserId(mmSession) || await getSupabaseUserIdByEmail(mmEmail);
     if (!mmUserId) { sendJson(res, 400, { ok: false, message: 'Cannot resolve user.' }); return; }
+    const mmNameHeld = await gpPracticeNameHeld(mmUserId);
 
     const mmStateResult = await getSupabaseUserStateByEmail(mmEmail);
     const mmState = (mmStateResult && mmStateResult.state && typeof mmStateResult.state === 'object') ? mmStateResult.state : {};
@@ -63989,7 +64443,7 @@ async function handleApi(req, res, pathname) {
       // centralized rule as /api/career/role (canRevealPracticeIdentityCore);
       // offer:null is exact for a not_proceeding row (an accepted offer would
       // have made them the hire, not a redirect) and fail-closed regardless.
-      const mmFilledRevealed = practicePipeline.canRevealPracticeIdentityCore({ application: r, offer: null });
+      const mmFilledRevealed = !mmNameHeld && practicePipeline.canRevealPracticeIdentityCore({ application: r, offer: null });
       // No practices row is loaded on this branch, so the owner is whatever
       // career_roles.practice_name holds. jobTitle goes through the same split
       // because an unsplit title ("General Practitioner || Greenway Medical
@@ -65203,6 +65657,8 @@ async function handleApi(req, res, pathname) {
     if (!miEmail) { sendJson(res, 400, { ok: false, message: 'Session missing email.' }); return; }
     const miUserId = getSessionSupabaseUserId(session) || await getSupabaseUserIdByEmail(miEmail);
     if (!miUserId) { sendJson(res, 400, { ok: false, message: 'Cannot resolve user.' }); return; }
+    // Off-app doctor with no ID check: every interview stays masked.
+    const miNameHeld = await gpPracticeNameHeld(miUserId);
 
     let miCallRows = [];
     let miCiRows = [];
@@ -65294,7 +65750,7 @@ async function handleApi(req, res, pathname) {
       // an interview only names the real practice once its application passes
       // it (accepted offer / admin-applied origin / explicit reveal / secured).
       const offer = app ? (miOfferMap[String(app.id)] || null) : null;
-      const revealed = !!app && (
+      const revealed = !!app && !miNameHeld && (
         practicePipeline.canRevealPracticeIdentityCore({ application: app, offer: offer })
         || isCareerPlacementSecuredStatus(app.status)
       );
@@ -65371,7 +65827,9 @@ async function handleApi(req, res, pathname) {
     // application row names its practice (+ website) even before the
     // identity reveal. One lookup per request, applied per row below.
     let appsNamedTier = false;
-    try { appsNamedTier = await gpHasVerifiedCareerCv(userId); } catch (e) { appsNamedTier = false; }
+    try { appsNamedTier = await gpNamedTierUnlocked(userId); } catch (e) { appsNamedTier = false; }
+    // Off-app doctor with no ID check: every row stays masked, at every stage.
+    const appsNameHeld = await gpPracticeNameHeld(userId);
 
     const [profile, result] = await Promise.all([
       isSupabaseDbConfigured()
@@ -65573,8 +66031,8 @@ async function handleApi(req, res, pathname) {
       // existing placement payloads — which carry the real name — coherent).
       const revealOffer = internalOffer
         || ((localApp && localApp.id !== undefined && localApp.id !== null) ? (revealOfferMap[String(localApp.id)] || null) : null);
-      const appRevealed = (!!localApp && practicePipeline.canRevealPracticeIdentityCore({ application: localApp, offer: revealOffer }))
-        || isCareerPlacementSecuredStatus(effectiveStatus);
+      const appRevealed = !appsNameHeld && ((!!localApp && practicePipeline.canRevealPracticeIdentityCore({ application: localApp, offer: revealOffer }))
+        || isCareerPlacementSecuredStatus(effectiveStatus));
 
       const jobOpeningRecord = (providerRoleId && !isInternalAtsRole) ? await getJobOpeningRecord(providerRoleId) : null;
       const clientId = getZohoApplicationClientId(liveRecord)
@@ -66693,6 +67151,7 @@ async function handleApi(req, res, pathname) {
       detailRevealed = (await canRevealPracticeIdentity(userId, appRow.career_role_id))
         || isCareerPlacementSecuredStatus(status);
     } catch (revealErr) { detailRevealed = false; }
+    if (detailRevealed && (await gpPracticeNameHeld(userId))) detailRevealed = false; // off-app doctor, no ID check yet
     if (detailRevealed) {
       let detailRevealPractice = null;
       if (roleRow && roleRow.practice_id) { try { detailRevealPractice = await atsGetPracticeRow(roleRow.practice_id); } catch (e) { detailRevealPractice = null; } }
@@ -66708,7 +67167,7 @@ async function handleApi(req, res, pathname) {
       // masked "DPA - Terrigal - Mixed Billing" while the list said the name
       // (owner report 2026-09-07: "which practice is this application for?").
       let detailNamed = false;
-      try { detailNamed = await gpHasVerifiedCareerCv(userId); } catch (e) { detailNamed = false; }
+      try { detailNamed = await gpNamedTierUnlocked(userId); } catch (e) { detailNamed = false; }
       if (detailNamed) {
         let detailPractice = null;
         if (roleRow.practice_id) { try { detailPractice = await atsGetPracticeRow(roleRow.practice_id); } catch (e) { detailPractice = null; } }
@@ -68809,6 +69268,8 @@ async function handleApi(req, res, pathname) {
     let inAppCvRow = null;
     let inAppCvBuffer = null;
     let inAppCvAttachment = null;
+    let inAppCvUncheckedDropped = '';
+    let inAppCvMismatchDropped = null;
     try {
       inAppCvRow = await getCareerProfileDocument(appRow.user_id, 'career_cv');
       if (!inAppCvRow) {
@@ -68838,7 +69299,22 @@ async function handleApi(req, res, pathname) {
     // upload-time guard is the primary protection and we never block a submission on an AI outage).
     if (inAppCvBuffer && inAppCvAttachment) {
       try {
-        const attScan = await verifyCareerCvWithAI(inAppCvBuffer, (inAppCvRow && inAppCvRow.mime_type) || 'application/pdf', (inAppCvRow && inAppCvRow.file_name) || 'cv.pdf');
+        // An old-style Word CV (taken from the off-app practice-match page) is
+        // invisible to the check unless its words are pulled out first.
+        const attMime = (inAppCvRow && inAppCvRow.mime_type) || 'application/pdf';
+        const attLegacy = (attMime === 'application/msword' && legacyDocText.isOle(inAppCvBuffer)) ? legacyDocText.extractLegacyDocText(inAppCvBuffer) : null;
+        // An old Word file with no readable words has never had its name
+        // checked by anything (it was saved unchecked, and this net cannot
+        // read it either). It is not sent to a practice on trust: the
+        // introduction goes without it and staff are told why.
+        if (attLegacy && !attLegacy.usable) {
+          inAppCvUncheckedDropped = (inAppCvRow && inAppCvRow.file_name) || 'the CV';
+          console.warn('[submit-to-practice] old-style Word CV has no readable text, not attached (user ' + appRow.user_id + ').');
+          inAppCvAttachment = null; inAppCvBuffer = null; inAppCvRow = null;
+          throw new Error('legacy_doc_unreadable');
+        }
+        const attScan = await verifyCareerCvWithAI(inAppCvBuffer, attMime, (inAppCvRow && inAppCvRow.file_name) || 'cv.pdf',
+          (attLegacy && attLegacy.usable) ? { extractedText: attLegacy.text } : undefined);
         // As at upload time: a blank profile name switched this guard off, and a
         // Google signup had one. Ask the sign-in identity before giving up.
         let attAccountName = hasUsableFullName(inAppGpName) ? inAppGpName : '';
@@ -68851,6 +69327,7 @@ async function handleApi(req, res, pathname) {
           }
           if (crossCheckDocumentName(attScan.nameFound, attAccountName, attKnown).match === 'mismatch') {
             console.error('[submit-to-practice] BLOCKED wrong-owner CV attachment — CV name "' + attScan.nameFound + '" vs candidate "' + attAccountName + '" (user ' + appRow.user_id + '). Sending the introduction WITHOUT the CV.');
+            inAppCvMismatchDropped = { file: (inAppCvRow && inAppCvRow.file_name) || 'the CV', cvName: String(attScan.nameFound || ''), account: attAccountName };
             inAppCvAttachment = null; inAppCvBuffer = null; inAppCvRow = null;
           }
         }
@@ -69127,8 +69604,18 @@ async function handleApi(req, res, pathname) {
       console.error('[admin career applications] practice submission WhatsApp error (tolerated):', waErr && waErr.message);
     }
 
+    // The one case where the CV on file was deliberately left out: tell staff
+    // in the response and by email, so it is not discovered from the practice.
+    let inAppCvNote = '';
+    if (inAppCvMismatchDropped) {
+      inAppCvNote = 'The introduction was sent WITHOUT the CV. The name on "' + inAppCvMismatchDropped.file + '" ("' + inAppCvMismatchDropped.cvName + '") does not match this candidate ("' + inAppCvMismatchDropped.account + '"). Check the CV on their card, replace it if it is the wrong one, then send it to the practice yourself.';
+    }
+    if (inAppCvUncheckedDropped) {
+      inAppCvNote = 'The introduction was sent WITHOUT the CV. "' + inAppCvUncheckedDropped + '" is an old-style Word file with no readable text, so the name on it could not be checked. Open it, and if it is ' + (inAppGpName || 'this doctor') + '\'s, save it as a PDF, replace it under Documents on file and send it to the practice.';
+      try { await offappOpsEmail('CV not attached for ' + (inAppGpName || 'a candidate') + ' (could not be checked)', inAppCvNote + '\n\nApplication: ' + applicationId + '\nSubmitted by: ' + (admin.email || 'unknown')); } catch (e) {}
+    }
     invalidateAdminDashboardCache();
-    sendJson(res, 200, { ok: true, application: inAppUpdatedApp, submission_mode: 'in_app_email' });
+    sendJson(res, 200, Object.assign({ ok: true, application: inAppUpdatedApp, submission_mode: 'in_app_email', cv_attached: !!inAppCvAttachment }, inAppCvNote ? { cv_note: inAppCvNote } : {}));
     return;
   }
 
@@ -70668,6 +71155,9 @@ async function handleApi(req, res, pathname) {
         // (keys on the stamp) and the Waitlist tab (keys on user_state).
         // Optional fields above stay conditional.
         profileUpdate.onboarding_completed_at = new Date().toISOString();
+        // ID check is now done: release any practice approval whose reveal was
+        // held while this doctor was still un-ID'd (off-app practice matches).
+        try { await revealHeldApplicationsAfterOnboarding(userId); } catch (e) {}
         await supabaseDbRequest('user_profiles', `user_id=eq.${encodeURIComponent(userId)}`, {
           method: 'PATCH',
           headers: { Prefer: 'return=minimal' },
@@ -71958,6 +72448,12 @@ Return ONLY valid JSON with no markdown formatting:
           });
           // A passing ID settles any "release now, ID to follow" to-do.
           if (verification.verified) await closeIdRequestTasks(idUserId, 'doctor_verified', 'system:id_verify');
+          // Server-only evidence that the ID check passed (see gpIdCheckDone),
+          // then release any practice approval that was held for it.
+          if (verification.verified) {
+            await markIdentityDocumentChecked(idUserId, 'id_verified');
+            try { if (await gpHasCompletedOnboardingById(idUserId)) await revealHeldApplicationsAfterOnboarding(idUserId); } catch (e) {}
+          }
         }
       } catch (idStoreErr) { console.error('[ID Verify] persist failed:', idStoreErr.message); }
 
@@ -91870,7 +92366,12 @@ Return ONLY valid JSON with no markdown formatting:
     }
     omDoctor.name = sanitizeUserString(omDoctor.name, 160);
     omDoctor.email = String(omDoctor.email || '').trim().toLowerCase();
-    omDoctor.phone = normalizePhone(String(omDoctor.phone || '')) || '';
+    // UK local and "0044" forms become +44; anything else is kept as typed (it
+    // is still useful to staff) and simply not used for WhatsApp.
+    var omPhoneCheck = offappMatches.normaliseDoctorPhone(omDoctor.phone);
+    // Not usable for WhatsApp: keep what was typed (digits, spaces, +, brackets)
+    // for staff to read, but never "normalise" it into a guessed country.
+    omDoctor.phone = omPhoneCheck.ok ? omPhoneCheck.e164 : String(omDoctor.phone || '').replace(/[^\w+\s().-]/g, '').replace(/\s+/g, ' ').trim().slice(0, 32);
     var omDoctorCheck = offappMatches.validateDoctor(omDoctor);
     if (!omDoctorCheck.ok || !isValidEmail(omDoctor.email)) {
       sendJson(res, 400, { ok: false, code: 'invalid', message: omDoctorCheck.message || 'A valid email address for the doctor is needed.' });
@@ -91879,7 +92380,10 @@ Return ONLY valid JSON with no markdown formatting:
 
     // A doctor who already has an account goes through the normal Matching
     // board, where they answer inside the app.
-    if (await getSupabaseUserIdByEmail(omDoctor.email)) {
+    // Only once they have really joined (onboarding finished): an account we
+    // made for them on an earlier yes, never opened, must not block another link.
+    var omExistingId = await getSupabaseUserIdByEmail(omDoctor.email);
+    if (omExistingId && await gpHasCompletedOnboardingById(omExistingId)) {
       sendJson(res, 409, { ok: false, code: 'has_account', message: 'This doctor already has a GP Link account. Use the Matching board or "Add candidate" on the job instead.' });
       return;
     }
@@ -91897,7 +92401,25 @@ Return ONLY valid JSON with no markdown formatting:
     // to the doctor inside it.
     var omAllNames = [];
     omIn.roleIds.forEach(function (rid) { omAllNames = omAllNames.concat(offappRealNames(omJobCtx[rid].job, omJobCtx[rid].practice)); });
-    var omNote = offappMatches.scrubNames(omIn.note, omAllNames);
+    // ...whichever practice it is: every name we hold, not just the ticked
+    // ones, plus the ticked practices' websites and phone numbers.
+    var omEveryName = omAllNames;
+    try { omEveryName = omAllNames.concat(await offappAllPracticeNames()); } catch (e) { omEveryName = omAllNames; }
+    var omContacts = offappPracticeContacts(omIn.roleIds.map(function (rid) { return omJobCtx[rid]; }));
+    var omNote = offappMatches.scrubContacts(offappMatches.scrubNames(omIn.note, omEveryName), omContacts.domains, omContacts.phones);
+    var omNoteScrubbed = omNote !== omIn.note;
+    // Variants the exact scrub cannot catch ("Kookaburra Medical", "the
+    // Kookaburra clinic"): never rewritten, staff are warned instead. The
+    // ticked practices' own suburbs, cities and states are fine to mention.
+    var omNoteMentions = [];
+    try {
+      var omPlaceWords = [];
+      omIn.roleIds.forEach(function (rid) {
+        var pj = omJobCtx[rid].job || {};
+        omPlaceWords.push(pj.location_city, pj.location_suburb, pj.location_state, pj.suburb, pj.city, pj.state, pj.location_label, pj.region);
+      });
+      omNoteMentions = offappMatches.findPracticeWordMentions(omNote, omEveryName, omPlaceWords);
+    } catch (e) { omNoteMentions = []; }
 
     var omNowMs = Date.now();
     var omNowIso = new Date(omNowMs).toISOString();
@@ -91987,7 +92509,12 @@ Return ONLY valid JSON with no markdown formatting:
         detail: { doctor_email: omDoctor.email, enquiry_id: omEnquiryId, match_ids: omRows.map(function (r) { return r.id; }), career_role_ids: omIn.roleIds, reused: Object.keys(omReused).length, email: omEmail, whatsapp: omWhatsapp }
       });
     } catch (e) {}
-    sendJson(res, 200, { ok: true, doctor: omDoctor, matches: omViews, email: omEmail, whatsapp: omWhatsapp, share_text: omShareText });
+    sendJson(res, 200, {
+      ok: true, doctor: omDoctor, matches: omViews, email: omEmail, whatsapp: omWhatsapp, share_text: omShareText,
+      note_scrubbed: omNoteScrubbed,
+      warnings: (omNoteScrubbed ? ['We removed a practice name or contact detail from your note, so the doctor will not see it.'] : [])
+        .concat(omNoteMentions.length ? ['Your note may mention a practice ("' + omNoteMentions.slice(0, 3).join('", "') + '"). Please check it before you send the link.'] : [])
+    });
     return;
   }
 
@@ -92008,7 +92535,11 @@ Return ONLY valid JSON with no markdown formatting:
     var olNowMs = Date.now();
     if (olStatus) olRows = olRows.filter(function (r) { return offappMatches.effectiveStatus(r, olNowMs) === olStatus; }).slice(0, olLimit);
     var olJobCtx = await offappLoadJobContext(olRows.map(function (r) { return r.career_role_id; }));
-    sendJson(res, 200, { ok: true, matches: olRows.map(function (r) { return offappStaffView(r, olJobCtx); }) });
+    // True totals per status across ALL rows for this filter (the list itself
+    // is capped), so the panel's counts never lie once there are many rows.
+    var olCounts = null;
+    try { olCounts = await offappCountByStatus({ enquiry_id: olEnquiry, doctor_email: olEmail }, olNowMs); } catch (e) { olCounts = null; }
+    sendJson(res, 200, { ok: true, matches: olRows.map(function (r) { return offappStaffView(r, olJobCtx); }), counts: olCounts });
     return;
   }
 
@@ -92990,6 +93521,8 @@ Return ONLY valid JSON with no markdown formatting:
         arState.gp_onboarding = arObWasString ? JSON.stringify(arOb) : arOb;
       }
       const arDeclSaved = await upsertSupabaseUserState(arUserId, arState, arNowIso);
+      // The ID on file was refused: it is no longer evidence of a passed check.
+      await markIdentityDocumentChecked(arUserId, null);
       if (arDeclSaved === false) { sendJson(res, 502, { ok: false, message: 'Could not record the decision.' }); return; }
       try {
         const arCase = await _ensureRegCase(arUserId);
@@ -93074,6 +93607,10 @@ Return ONLY valid JSON with no markdown formatting:
     arState.account_status = 'active';
     const arSaved = await upsertSupabaseUserState(arUserId, arState, arNowIso);
     if (arSaved === false) { sendJson(res, 502, { ok: false, message: 'Could not release the account.' }); return; }
+    // Staff accepted the ID on file: server-only evidence (see gpIdCheckDone),
+    // then release any practice approval that was held waiting for it.
+    await markIdentityDocumentChecked(arUserId, 'id_staff_approved');
+    try { if (await gpHasCompletedOnboardingById(arUserId)) await revealHeldApplicationsAfterOnboarding(arUserId); } catch (e) {}
     await supabaseDbRequest('user_profiles', `user_id=eq.${encodeURIComponent(arUserId)}&account_status=eq.under_review`, {
       method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: { account_status: 'active' }
     }).catch(() => {});
@@ -93958,6 +94495,10 @@ Return ONLY valid JSON with no markdown formatting:
         var cxPracticeName = (cxCtx && cxCtx.practiceName) || cxRow.practice_name || 'the practice';
         var cxPracticeEmail = (cxCtx && cxCtx.practiceEmail) || '';
         var cxReasonLine = cxReason ? (' Reason: ' + cxReason + '.') : '';
+        // Off-app doctor with no ID check yet: the doctor's copy never names
+        // the practice and carries no calendar file (its title names it).
+        var cxGpHeld = false;
+        try { cxGpHeld = await gpPracticeNameHeld(cxCtx && cxCtx.userId); } catch (e) { cxGpHeld = false; }
         // D1a: CANCEL-method .ics with the SAME UID the booking invite used
         // (keyed on the cancelled row's id) and SEQUENCE 1 (> the booking's 0)
         // so recipient calendars remove the event. Own try/catch — the plain
@@ -93987,9 +94528,9 @@ Return ONLY valid JSON with no markdown formatting:
           await sendEmail({
             to: cxGpEmail,
             subject: 'Your interview has been cancelled',
-            text: 'Hi ' + cxGpName + ', your interview with ' + cxPracticeName + ' has been cancelled.' + cxReasonLine + ' We\'ll be in touch shortly to arrange a new time, or you can pick a new slot in the app.',
+            text: 'Hi ' + cxGpName + ', your interview with ' + (cxGpHeld ? 'the practice' : cxPracticeName) + ' has been cancelled.' + cxReasonLine + ' We\'ll be in touch shortly to arrange a new time, or you can pick a new slot in the app.',
             from: { email: REGISTRATION_HUB_EMAIL || 'hello@mygplink.com.au', name: 'GP Link' },
-            attachments: cxIcsAttachment ? [cxIcsAttachment] : undefined
+            attachments: (cxIcsAttachment && !cxGpHeld) ? [cxIcsAttachment] : undefined
           });
         }
         if (cxPracticeEmail && isEmailConfigured()) {
@@ -96864,13 +97405,17 @@ async function resendInterviewConfirmation(row, ctx, opts) {
   if (includeGp) {
     if (ctx.gpEmail && isEmailConfigured()) {
       try {
-        var gpCalUrl = buildGoogleCalendarUrl({ startUtc: startUtc, durationMin: durationMin, summary: 'GP Link interview — ' + practiceLabel, description: calDesc, location: joinUrl || 'Video call' });
-        var gpBody = 'A quick correction from us. You received two confirmation emails for your interview with <strong>' + _esc(practiceWhere) + '</strong> on <strong>' + _esc(gpWhen) + '</strong>. '
+        // Off-app doctor with no ID check yet: no practice name, no calendar file.
+        var rlGpHeld = false;
+        try { rlGpHeld = await gpPracticeNameHeld(ctx.userId); } catch (e) { rlGpHeld = false; }
+        var gpPracticeWhere = rlGpHeld ? 'the practice' : practiceWhere;
+        var gpCalUrl = buildGoogleCalendarUrl({ startUtc: startUtc, durationMin: durationMin, summary: 'GP Link interview' + (rlGpHeld ? '' : ': ' + practiceLabel), description: rlGpHeld ? ('GP Link interview.' + (joinUrl ? ' Join: ' + joinUrl : '')) : calDesc, location: joinUrl || 'Video call' });
+        var gpBody = 'A quick correction from us. You received two confirmation emails for your interview with <strong>' + _esc(gpPracticeWhere) + '</strong> on <strong>' + _esc(gpWhen) + '</strong>. '
           + 'A hiccup on our side created two meeting links. Please ignore the earlier emails and use only the link in this one.<br><br>'
           + 'Everything else is unchanged: same day, same time, and your Registration Support Officer will join you. Tap Join Meeting below, and use Add to Calendar so the correct link replaces the earlier one in your calendar.';
         var gpRes = await sendEmail({
           to: ctx.gpEmail,
-          subject: 'Your interview link — please use this one',
+          subject: 'Your interview link: please use this one',
           html: buildCareerEmailHtml({
             title: 'One link for your interview, ' + _esc(gpFirst),
             body: gpBody,
@@ -96880,9 +97425,9 @@ async function resendInterviewConfirmation(row, ctx, opts) {
             secondaryCtaUrl: gpCalUrl,
             footer: footerId + 'Questions? Reply to this email or WhatsApp us on +61 494 391 968.'
           }),
-          text: 'A quick correction from GP Link: please ignore the earlier confirmation emails for your interview with ' + practiceWhere + ' on ' + gpWhen + ' and use only this link: ' + (joinUrl || gpFallbackUrl) + '. Same day and time — nothing else has changed.' + (meetingIdLabel ? ' Meeting ID ' + meetingIdLabel + '.' : ''),
+          text: 'A quick correction from GP Link: please ignore the earlier confirmation emails for your interview with ' + gpPracticeWhere + ' on ' + gpWhen + ' and use only this link: ' + (joinUrl || gpFallbackUrl) + '. Same day and time — nothing else has changed.' + (meetingIdLabel ? ' Meeting ID ' + meetingIdLabel + '.' : ''),
           from: fromAddr,
-          attachments: ics ? [ics] : undefined
+          attachments: (ics && !rlGpHeld) ? [ics] : undefined
         });
         plan.sent.gp.email = !!(gpRes && gpRes.ok);
       } catch (e) { plan.sent.gp.email = false; plan.sent.gp.email_error = String(e && e.message || ''); }
@@ -96890,9 +97435,11 @@ async function resendInterviewConfirmation(row, ctx, opts) {
       plan.sent.gp.email = false; plan.sent.gp.email_error = ctx.gpEmail ? 'email not configured' : 'no email on file';
     }
     if (withWhatsapp) {
-      var gpText = 'Hi ' + gpFirst + ', a quick correction from GP Link: please ignore the earlier messages about your interview with ' + practiceLabel
+      var rlWaLabel = practiceLabel;
+      try { if (await gpPracticeNameHeld(ctx.userId)) rlWaLabel = 'the practice'; } catch (e) {}
+      var gpText = 'Hi ' + gpFirst + ', a quick correction from GP Link: please ignore the earlier messages about your interview with ' + rlWaLabel
         + ' and use only this link for ' + gpWhen + ': ' + waJoin + '. Same day and time, nothing else has changed.';
-      plan.sent.gp.whatsapp = await sendInterviewWhatsappNoteAndTemplate(ctx.gpPhone, gpText, 'confirmed_gp', [gpFirst, practiceLabel, gpWhen, waJoin]);
+      plan.sent.gp.whatsapp = await sendInterviewWhatsappNoteAndTemplate(ctx.gpPhone, gpText, 'confirmed_gp', [gpFirst, rlWaLabel, gpWhen, waJoin]);
     }
   }
 
@@ -97150,7 +97697,14 @@ async function _bookInterviewSlot(meetingRow, appCtx, slotStartUtc, nowMs, actor
       var rsoFirst = String(bookRso.name || 'GP Link').split(' ')[0];
       // "Add to calendar" (Google render URL); the .ics below covers Apple/Outlook.
       var calDesc = 'GP Link interview: ' + appCtx.gpName + ' with ' + (appCtx.practiceName || 'the practice') + '.' + (joinUrl ? ' Join: ' + joinUrl : '');
-      var gpCalUrl = buildGoogleCalendarUrl({ startUtc: slotStartUtc, durationMin: bookDurationMin, summary: 'GP Link interview — ' + (appCtx.practiceName || 'the practice'), description: calDesc, location: joinUrl || 'Video call' });
+      // No practice name to a doctor who has not done the ID check (owner rule
+      // 2026-12-12): their copy says "the practice" and carries no .ics (the
+      // shared invite names both sides). Everyone else is unchanged.
+      var gpToldPractice = true;
+      try { gpToldPractice = await gpMayBeToldPracticeName(appCtx.app, appCtx.userId); } catch (e) { gpToldPractice = true; }
+      var gpPracticeName = gpToldPractice ? (appCtx.practiceName || 'the practice') : 'the practice';
+      var gpCalDesc = gpToldPractice ? calDesc : ('GP Link interview.' + (joinUrl ? ' Join: ' + joinUrl : ''));
+      var gpCalUrl = buildGoogleCalendarUrl({ startUtc: slotStartUtc, durationMin: bookDurationMin, summary: 'GP Link interview: ' + gpPracticeName, description: gpCalDesc, location: joinUrl || 'Video call' });
       var practiceCalUrl = buildGoogleCalendarUrl({ startUtc: slotStartUtc, durationMin: bookDurationMin, summary: 'Interview — ' + appCtx.gpName, description: calDesc, location: joinUrl || 'Video call' });
       // D1a: attach a calendar invite (METHOD:REQUEST). UID is stable per interview
       // row so a later cancellation .ics (same UID, SEQUENCE 1) removes it again.
@@ -97199,16 +97753,16 @@ async function _bookInterviewSlot(meetingRow, appCtx, slotStartUtc, nowMs, actor
           subject: 'Your interview is confirmed 🎉',
           html: buildCareerEmailHtml({
             title: 'Your interview is confirmed 🎉',
-            body: 'Your interview with ' + _esc(appCtx.practiceName || 'the practice') + ' is locked in for <strong>' + _esc(gpWhen) + '</strong>. Your Registration Support Officer will join you, so you’re never in the room alone.' + (joinUrl ? ' Join the video call from the button below when it’s time.' : ' We’ll share the video link with you before the interview.'),
+            body: 'Your interview with ' + _esc(gpPracticeName) + ' is locked in for <strong>' + _esc(gpWhen) + '</strong>. Your Registration Support Officer will join you, so you’re never in the room alone.' + (joinUrl ? ' Join the video call from the button below when it’s time.' : ' We’ll share the video link with you before the interview.'),
             ctaText: joinUrl ? 'Join Meeting' : 'View my interview',
             ctaUrl: joinUrl || (APP_BASE_URL + '/pages/application-detail?id=' + encodeURIComponent(String((appCtx.app && appCtx.app.id) || ''))),
             secondaryCtaText: 'Add to Calendar',
             secondaryCtaUrl: gpCalUrl,
             footer: 'Need to reschedule? Reply to this email or message us on WhatsApp at +61 494 391 968.'
           }),
-          text: 'Your interview with ' + (appCtx.practiceName || 'the practice') + ' is confirmed for ' + gpWhen + '.' + (joinUrl ? ' Join the meeting: ' + joinUrl : ''),
+          text: 'Your interview with ' + gpPracticeName + ' is confirmed for ' + gpWhen + '.' + (joinUrl ? ' Join the meeting: ' + joinUrl : ''),
           from: { email: REGISTRATION_HUB_EMAIL || 'hello@mygplink.com.au', name: 'GP Link' },
-          attachments: bookIcsAttachment ? [bookIcsAttachment] : undefined
+          attachments: (bookIcsAttachment && gpToldPractice) ? [bookIcsAttachment] : undefined
         });
       }
       // RSO notification — the support officer who sits in on the interview.
@@ -97262,7 +97816,7 @@ async function _bookInterviewSlot(meetingRow, appCtx, slotStartUtc, nowMs, actor
       // awaited so the serverless GP booking path cannot be frozen mid-send.
       try {
         var waGpFirst = appCtx.gpFirstName || String(appCtx.gpName || '').trim().split(/\s+/)[0] || 'there';
-        var waPractice = appCtx.practiceName || 'the practice';
+        var waPractice = gpPracticeName;
         var waJoin = joinUrl || (APP_BASE_URL + '/pages/secure-interview?applicationId=' + encodeURIComponent(String((appCtx.app && appCtx.app.id) || '')));
         await Promise.all([
           sendInterviewWhatsappTemplate(appCtx.gpPhone, 'confirmed_gp', [waGpFirst, waPractice, gpWhen, waJoin]),

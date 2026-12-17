@@ -380,9 +380,9 @@
           <span><b>CV received. Thank you.</b><span class="pm-cv-file" id="pmCvFile"></span></span>
         </div>
         <input type="file" class="pm-cv-input" id="pmCvInput" tabindex="-1" aria-hidden="true"
-          accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+          accept=".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
         <button type="button" class="pm-btn primary" id="pmCvBtn" aria-describedby="pmCvHint">Choose your CV</button>
-        <p class="pm-cv-hint" id="pmCvHint">PDF or Word (.docx), up to 3 MB.</p>
+        <p class="pm-cv-hint" id="pmCvHint">PDF or Word, up to 3 MB.</p>
         <p class="pm-msg" id="pmCvMsg" role="alert" aria-live="assertive"></p>
         <p class="pm-cv-alt" id="pmCvAlt">Or reply to our email with it attached.</p>
       </div>
@@ -774,10 +774,15 @@
       title: "This position has just been filled",
       text: "This position has just been filled. We will be in touch with other practices."
     },
+    ended: {
+      icon: "info",
+      title: "This one did not go ahead",
+      text: "This one did not go ahead. We will keep looking for you."
+    },
     closed: {
       icon: "info",
-      title: "This position is no longer open",
-      text: "The practice has closed this position. We will be in touch with other practices."
+      title: "This one is no longer available",
+      text: "This one is no longer available for you. Reply to our email and we will look at it."
     },
     not_found: {
       icon: "info",
@@ -849,15 +854,15 @@
     if (cvBusy || !file) return;
     setMsg(el.cvMsg, "");
     var kind = cvKind(file);
-    if (kind === "doc") { cvFail("We cannot read older Word (.doc) files here. Please save your CV as a PDF or a .docx file and try again." + CV_HELP); return; }
-    if (!kind) { cvFail("Please choose a PDF or a Word (.docx) file." + CV_HELP); return; }
+    if (!kind) { cvFail("Please choose a PDF or a Word file." + CV_HELP); return; }
     if (file.size > CV_MAX_BYTES) { cvFail("That file is too big. Please keep your CV under 3 MB." + CV_HELP); return; }
     if (!file.size) { cvFail("That file looks empty. Please choose your CV again."); return; }
 
     cvBusy = true;
     el.cvBtn.disabled = true;
     el.cvBtn.textContent = "Uploading\u2026";
-    var mime = kind === "pdf" ? "application/pdf" : "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    var mime = kind === "pdf" ? "application/pdf"
+      : (kind === "doc" ? "application/msword" : "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
     var reader = new FileReader();
     reader.onerror = function () { cvFail("We could not read that file. Please try again." + CV_HELP); };
     reader.onload = function () {
@@ -912,8 +917,11 @@
     el.statusIco.innerHTML = ICONS[s.icon] || ICONS.info;
     el.statusTitle.textContent = s.title;
     el.statusText.textContent = s.text;
-    el.statusText2.textContent = s.text2 || "";
-    el.statusText2.hidden = !s.text2;
+    // opts.extra: one more line under the state's own text (for example when
+    // the doctor tried to change an answer they had already given).
+    var text2 = (opts && opts.extra) || s.text2 || "";
+    el.statusText2.textContent = text2;
+    el.statusText2.hidden = !text2;
     el.retryBtn.hidden = !s.retry;
     show(el.status);
     focusTop(el.statusTitle);
@@ -945,13 +953,14 @@
     }
   }
 
-  // "21 December" in the viewer's own locale. Never "N days".
+  // "21 December". Always the UTC date, the same one our email prints, so the
+  // page and the email can never disagree. Never "N days".
   function formatHeldDate(iso) {
     if (!iso) return "";
     var d = new Date(iso);
     if (isNaN(d.getTime())) return "";
     try {
-      return d.toLocaleDateString("en-GB", { day: "numeric", month: "long" });
+      return d.toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
     } catch (e) {
       return "";
     }
@@ -1035,7 +1044,21 @@
         }
         var code = String(data.code || "");
         if (code === "already_responded") {
-          showState(data.status === "declined" ? "declined" : (data.status === "accepted" ? "accepted" : "error"));
+          // They tried to change an answer already on record: show that answer
+          // and tell them how to change it (the server's own sentence).
+          var prior = data.status === "declined" ? "declined" : (data.status === "accepted" ? "accepted" : "error");
+          var tried = action === "decline" ? "declined" : "accepted";
+          showState(prior, {
+            cvOnFile: data.cvOnFile === true,
+            extra: (prior !== "error" && prior !== tried)
+              ? (String(data.message || "").trim() || "You have already answered this one. Reply to our email if you would like to change your answer.")
+              : ""
+          });
+          return;
+        }
+        if (code === "in_progress") {
+          // A yes is still being saved for this link: nothing is final yet.
+          setMsg(msgNode, "We are still saving your answer. Please try again in a minute.");
           return;
         }
         if (code === "expired" || code === "cancelled" || code === "filled" || code === "closed") { showState(code); return; }

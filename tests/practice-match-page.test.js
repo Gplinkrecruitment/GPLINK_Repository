@@ -197,11 +197,14 @@ describe('practice-match page: CV upload on the accepted screen', () => {
     expect(html).not.toContain('reply to that email with your CV');
   });
 
-  it('uses a real file input limited to PDF and .docx, behind a real button of at least 44px', () => {
+  it('uses a real file input limited to PDF and Word (.doc and .docx), behind a real button of at least 44px', () => {
     const input = html.match(/<input type="file"[^>]*>/);
     expect(input).toBeTruthy();
-    expect(input[0]).toMatch(/accept="\.pdf,\.docx,/);
-    expect(input[0]).not.toMatch(/\.doc[",]/);
+    expect(input[0]).toMatch(/accept="\.pdf,\.doc,\.docx,/);
+    expect(input[0]).toContain('application/msword');
+    expect(html).toContain('PDF or Word, up to 3 MB.');
+    expect(html).not.toMatch(/cannot read older Word/);
+    expect(js).toMatch(/kind === "doc" \? "application\/msword"/);
     expect(input[0]).not.toMatch(/capture|multiple/);
     expect(html).toMatch(/<button type="button" class="pm-btn primary" id="pmCvBtn"/);
     expect(html).toMatch(/\.pm-cv \.pm-btn\{[^}]*min-height:50px/);
@@ -250,6 +253,26 @@ describe('practice-match page: CV upload on the accepted screen', () => {
   });
 });
 
+describe('practice-match page: answers that could not be taken as given', () => {
+  it('shows the earlier answer AND how to change it when the doctor tries to switch', () => {
+    expect(html).toContain('var tried = action === "decline" ? "declined" : "accepted";');
+    expect(html).toContain('prior !== tried');
+    expect(html).toContain('You have already answered this one. Reply to our email if you would like to change your answer.');
+    expect(html).toContain('var text2 = (opts && opts.extra) || s.text2 || "";');
+  });
+  it('a yes that is still being saved is "try again in a minute", never a false "You are in"', () => {
+    expect(html).toContain('if (code === "in_progress") {');
+    expect(html).toContain('We are still saving your answer. Please try again in a minute.');
+  });
+  it('the "held until" date is printed in UTC, the same date the email prints', () => {
+    expect(html).toContain('toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" })');
+  });
+  it('an earlier closed application gets neutral wording, not "the practice has closed this position"', () => {
+    expect(html).toContain('This one is no longer available for you. Reply to our email and we will look at it.');
+    expect(html).not.toContain('The practice has closed this position');
+  });
+});
+
 describe('practice-match page: inline JS compiles', () => {
   const scripts = inlineScripts(html);
 
@@ -259,5 +282,12 @@ describe('practice-match page: inline JS compiles', () => {
 
   it.each(scripts.map((js, i) => [i, js]))('inline script %i parses', (_i, js) => {
     expect(() => new vm.Script(js)).not.toThrow();
+  });
+});
+
+describe('ended state (the practice did not go ahead after the doctor said yes)', () => {
+  it('has its own screen', () => {
+    expect(html).toContain('title: "This one did not go ahead"');
+    expect(html).toContain('text: "This one did not go ahead. We will keep looking for you."');
   });
 });

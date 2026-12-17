@@ -57,6 +57,9 @@ const db = {
     // CV (document_key 'career_cv'), not a registration-file document.
     { id: 'doc-cv-overseas', user_id: OVERSEAS_GP.userId, document_key: 'career_cv', status: 'uploaded' },
     { id: 'doc-cv-au', user_id: AU_TRAINED_GP.userId, document_key: 'career_cv', status: 'uploaded' },
+    // The ID check PASSED for these doctors (server-only marker, see gpIdCheckDone).
+    { id: 'doc-id-overseas', user_id: OVERSEAS_GP.userId, document_key: 'identity', status: 'uploaded', ai_review_state: 'id_verified' },
+    { id: 'doc-id-au', user_id: AU_TRAINED_GP.userId, document_key: 'identity', status: 'uploaded', ai_review_state: 'id_verified' },
     // Legacy onboarding certificate rows — applying stopped requiring them
     // on 2026-09-26 (owner: GMC number + identity are the UK check).
     { id: 'doc-cert-overseas', user_id: OVERSEAS_GP.userId, document_key: 'onboarding_specialist_qualification', status: 'pending', storage_path: 'onboarding/uk/overseas/mrcgp.pdf', country_code: 'uk' },

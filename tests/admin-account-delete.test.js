@@ -231,7 +231,7 @@ describe('Candidate profile (Candidates tab): Delete account (source)', () => {
   });
 
   it('the dashboard loads the new candidates script (cache-buster bumped)', () => {
-    expect(ceoHtml).toContain('<script src="/js/ceo-ats-candidates.js?v=20261129a"></script>');
+    expect(ceoHtml).toContain('<script src="/js/ceo-ats-candidates.js?v=20261218a"></script>');
     expect(ceoHtml).not.toContain('ceo-ats-candidates.js?v=20261127a');
   });
 });

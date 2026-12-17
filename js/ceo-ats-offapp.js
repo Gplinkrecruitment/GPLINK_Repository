@@ -34,7 +34,7 @@
   var ACTION_PATH = '/api/ats/offapp-matches/action';
   var JOBS_PATH = '/api/ats/jobs?status=open';
   var COLLAPSE_KEY = 'atsOffappCollapsed';
-  var PANEL_STALE_MS = 45000;
+  var PANEL_STALE_MS = 4000;
 
   /* =====================================================================
    *  PURE HELPERS (no DOM) — exported for tests/ceo-offapp-matches-ui.test.js
@@ -53,6 +53,22 @@
     var d = new Date(iso);
     if (isNaN(d.getTime())) return '';
     return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  }
+  // The ONE exception: the day a link closes. The link closes at the end of a
+  // UTC day and the doctor's email and page both print that UTC date, so staff
+  // must read the same date the doctor does, wherever staff are.
+  function fmtExpiryDate(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
+  }
+  // "CV on file" / "CV not checked" / "No CV yet" for a doctor who said yes.
+  function cvTagHtml(m) {
+    if (!m || str(m.status) !== 'accepted') return '';
+    if (m.cvOnFile !== true) return '<div class="ats-offapp-cv ats-offapp-cv-none">No CV yet</div>';
+    if (m.cvChecked === false) return '<div class="ats-offapp-cv ats-offapp-cv-warn" title="We could not check this CV automatically. Read it before you send it on.">CV not checked</div>';
+    return '<div class="ats-offapp-cv ats-offapp-cv-ok">CV on file</div>';
   }
   function fmtWhen(iso) {
     if (!iso) return '';
@@ -200,6 +216,12 @@
     no_phone: 'no phone number for this doctor',
     missing_phone: 'no phone number for this doctor',
     invalid_phone: 'the phone number doesn’t look right',
+    bad_phone: 'the phone number does not look right',
+    no_country_code: 'add the country code to the phone number (for example +44…)',
+    blocked_practice_name: 'a practice name was found in the message, so it was held back. Check the note and try again',
+    email_not_configured: 'email isn’t set up yet',
+    whatsapp_not_configured: 'WhatsApp isn’t set up yet',
+    nothing_to_send: 'there was nothing to send',
     no_email: 'no email address for this doctor',
     not_configured: 'this channel isn’t set up yet',
     template_missing: 'the WhatsApp message template isn’t approved yet',
@@ -211,7 +233,9 @@
     var r = str(reason);
     if (!r) return '';
     if (REASON_COPY[r]) return REASON_COPY[r];
-    return /^[a-z0-9_]+$/.test(r) ? r.replace(/_/g, ' ') : r;
+    // Anything else is a raw error from the mail or WhatsApp service: never
+    // show that to staff.
+    return 'the send failed. Copy the link or the message and send it yourself';
   }
   // One clear line per channel. `attempted` = staff asked for this channel.
   function channelLine(label, res, attempted) {
@@ -318,7 +342,7 @@
       '<div class="ats-offapp-res-txt">' +
         '<div class="ats-offapp-job-name">' + A.esc(str(m.practice) || 'Practice') + '</div>' +
         '<div class="ats-offapp-job-sub">' + A.esc(str(m.role) || 'GP role') +
-          (m.expires_at ? ' · held until ' + A.esc(fmtDate(m.expires_at)) : '') +
+          (m.expires_at ? ' · held until ' + A.esc(fmtExpiryDate(m.expires_at)) : '') +
           (m.reused ? ' · already sent before, same link' : '') + '</div>' +
         '<div class="ats-offapp-link">' + A.esc(str(m.link)) + '</div>' +
       '</div>' +
@@ -331,7 +355,13 @@
     var doctor = res.doctor || {};
     var matches = res.matches || [];
     var lines = [channelLine('Email', res.email, !!sent.send_email)];
-    if (sent.send_whatsapp || (res.whatsapp && res.whatsapp.sent)) lines.push(channelLine('WhatsApp', res.whatsapp, !!sent.send_whatsapp));
+    if (sent.send_whatsapp || (res.whatsapp && res.whatsapp.sent)) {
+      var waLine = channelLine('WhatsApp', res.whatsapp, !!sent.send_whatsapp);
+      // The WhatsApp template carries ONE practice: say so when several were ticked.
+      if (waLine.ok && matches.length > 1) waLine = { ok: true, text: 'WhatsApp sent for the first practice; the email has all of them' };
+      lines.push(waLine);
+    }
+    var warns = (res.warnings && res.warnings.length) ? res.warnings : [];
     return '<div class="ats-modal-wrap" id="atsOffappModal">' +
       '<div class="ats-modal ats-offapp-modal" role="dialog" aria-modal="true" aria-label="Links created">' +
         '<div class="ats-modal-head"><h3>' + (matches.length === 1 ? 'Link' : 'Links') + ' ready for ' + A.esc(str(doctor.name) || 'the doctor') + '</h3>' +
@@ -340,6 +370,7 @@
           '<div class="ats-offapp-channels">' + lines.map(function (l) {
             return '<div class="ats-offapp-channel ' + (l.ok ? 'ok' : 'no') + '">' + A.esc(l.text) + '</div>';
           }).join('') + '</div>' +
+          warns.map(function (w) { return '<div class="ats-addcand-warn" role="status">' + A.esc(str(w)) + '</div>'; }).join('') +
           '<div class="ats-offapp-res">' + matches.map(resultRowHtml).join('') + '</div>' +
           (str(res.share_text)
             ? '<div class="ats-offapp-share">' +
@@ -362,7 +393,7 @@
   function statusPillHtml(m, nowMs) {
     var s = statusInfo(m, nowMs);
     return '<span class="ats-pill ' + A.escAttr(s.cls) + '">' + A.esc(s.label) + '</span>' +
-      (s.detail ? '<div class="ats-offapp-sub">' + A.esc(s.detail) + '</div>' : '');
+      (s.detail ? '<div class="ats-offapp-sub">' + A.esc(s.detail) + '</div>' : '') + cvTagHtml(m);
   }
   var ACTION_LABELS = { copy: 'Copy link', resend: 'Resend email', extend: 'Give more time', cancel: 'Cancel' };
   function rowActionsHtml(m, busyId, nowMs) {
@@ -384,12 +415,21 @@
         '<div class="ats-offapp-sub">' + A.esc(str(m.role)) + '</div></td>' +
       '<td>' + statusPillHtml(m, nowMs) + '</td>' +
       '<td class="ats-offapp-nowrap">' + A.esc(fmtDate(m.created_at) || '—') + '</td>' +
-      '<td class="ats-offapp-nowrap">' + A.esc(fmtDate(m.expires_at) || '—') + '</td>' +
+      '<td class="ats-offapp-nowrap">' + A.esc(fmtExpiryDate(m.expires_at) || '—') + '</td>' +
       '<td>' + rowActionsHtml(m, busyId, nowMs) + '</td>' +
     '</tr>';
   }
-  function filterChipsHtml(matches, filter, nowMs) {
-    var c = countMatches(matches, nowMs);
+  // The server's true totals (over every row) when it sent them; the list we
+  // hold is capped, so counting it would under-report once there are many.
+  function panelCounts(st, nowMs) {
+    var sc = st && st.counts;
+    if (sc && typeof sc.total === 'number') {
+      return { all: sc.total, waiting: Number(sc.sent) || 0, accepted: Number(sc.accepted) || 0, declined: Number(sc.declined) || 0 };
+    }
+    return countMatches(st && st.matches, nowMs);
+  }
+  function filterChipsHtml(matches, filter, nowMs, st) {
+    var c = st ? panelCounts(st, nowMs) : countMatches(matches, nowMs);
     return '<div class="ats-mb-chips">' + FILTERS.map(function (f) {
       return '<button type="button" class="ats-mb-chip' + (f.key === filter ? ' on' : '') + '" data-offapp-act="filter" data-id="' + f.key + '">' +
         f.label + ' ' + c[f.key] + '</button>';
@@ -398,7 +438,7 @@
   function summaryText(st, nowMs) {
     if (st.error && !st.matches) return 'Could not load';
     if (!st.matches) return 'Loading…';
-    var c = countMatches(st.matches, nowMs);
+    var c = panelCounts(st, nowMs);
     if (!c.all) return 'None yet';
     var bits = [];
     if (c.waiting) bits.push(c.waiting + ' waiting');
@@ -406,13 +446,17 @@
     if (c.declined) bits.push(c.declined + ' declined');
     return bits.join(' · ') || (c.all + ' sent');
   }
-  var EMPTY_COPY = 'Send a doctor who has no app account a private link to a practice. They tap Accept or Not for me, and anyone who accepts lands in Candidates.';
+  var EMPTY_COPY = 'Send a doctor who has no app account a private link to a practice. They tap "Yes, put me forward" or "Not for me", and anyone who says yes lands in Candidates.';
   function panelBodyHtml(st, nowMs) {
     if (st.error && !st.matches) return A.emptyHtml('Could not load these matches. Open the Matching tab again to retry.');
     if (!st.matches) return A.loadingHtml('Loading…');
     if (!st.matches.length) return A.emptyHtml(EMPTY_COPY);
     var rows = filterMatches(st.matches, st.filter, nowMs);
-    return filterChipsHtml(st.matches, st.filter, nowMs) +
+    var total = (st.counts && typeof st.counts.total === 'number') ? st.counts.total : st.matches.length;
+    var capNote = total > st.matches.length
+      ? '<div class="ats-offapp-hint">Showing the latest ' + st.matches.length + ' of ' + total + '. Open a lead to see that doctor’s older links.</div>'
+      : '';
+    return filterChipsHtml(st.matches, st.filter, nowMs, st) + capNote +
       (rows.length
         ? '<div class="ats-offapp-tablewrap"><table class="ats-offapp-table"><thead><tr>' +
             '<th>Doctor</th><th>Practice</th><th>Status</th><th>Sent</th><th>Held until</th><th></th>' +
@@ -448,6 +492,7 @@
         '<div class="ats-offapp-res-txt">' +
           '<div class="ats-offapp-main">' + A.esc(str(m.practice) || 'Practice') + '</div>' +
           '<div class="ats-offapp-sub">' + A.esc(str(m.role)) + (s.detail ? ' · ' + A.esc(s.detail) : '') + '</div>' +
+          cvTagHtml(m) +
         '</div>' +
         '<span class="ats-pill ' + A.escAttr(s.cls) + '">' + A.esc(s.label) + '</span>' +
         (canCopy ? btn('copy', 'Copy link', '', idAttr(m.id)) : '') +
@@ -513,9 +558,17 @@
     '.ats-offapp-table tr:last-child td{border-bottom:none;}',
     '.ats-offapp-main{font-size:13px;font-weight:500;color:var(--ats-text);}',
     '.ats-offapp-sub{font-size:11.5px;color:var(--ats-dim);margin-top:3px;line-height:1.4;}',
+    '.ats-offapp-cv{display:inline-block;margin-top:5px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;line-height:1.5;border:1px solid transparent;}',
+    '.ats-offapp-cv-ok{background:rgba(34,197,94,.14);color:#4ade80;border-color:rgba(34,197,94,.35);}',
+    '.ats-offapp-cv-warn{background:rgba(245,158,11,.14);color:#fbbf24;border-color:rgba(245,158,11,.4);}',
+    '.ats-offapp-cv-none{background:rgba(148,163,184,.12);color:#cbd5e1;border-color:rgba(148,163,184,.3);}',
     '.ats-offapp-nowrap{white-space:nowrap;}',
     '.ats-offapp-acts{display:flex;gap:6px;flex-wrap:wrap;}',
-    '.ats-modal.ats-offapp-modal{width:620px;}',
+    '.ats-modal.ats-offapp-modal{width:620px;max-width:calc(100vw - 40px);max-height:calc(100vh - 24px);max-height:calc(100dvh - 24px);display:flex;flex-direction:column;box-sizing:border-box;}',
+    '.ats-offapp-modal .ats-modal-head,.ats-offapp-modal .ats-modal-foot{flex:0 0 auto;}',
+    '.ats-offapp-modal .ats-modal-body{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;}',
+    '.ats-offapp-modal .ats-modal-input{max-width:100%;box-sizing:border-box;}',
+    '@media (max-width:560px){.ats-offapp-modal .ats-form-row{display:block;}.ats-offapp-modal .ats-form-row>div+div{margin-top:12px;}.ats-offapp-modal .ats-modal-foot .ats-btn{min-height:44px;}.ats-offapp-res-row{flex-wrap:wrap;}}',
     '.ats-offapp-modal .ats-form-row{margin-top:16px;}',
     '.ats-offapp-hint{font-size:11.5px;color:var(--ats-dim);margin-top:6px;line-height:1.5;}',
     '.ats-offapp-jobs{margin-top:8px;max-height:230px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;}',
@@ -602,7 +655,7 @@
     A.api(LIST_PATH + '?limit=200').then(function (d) {
       panel.loading = false;
       panel.fetchedAt = Date.now();
-      if (d && d.ok) { panel.matches = d.matches || []; panel.error = false; remember(panel.matches); }
+      if (d && d.ok) { panel.matches = d.matches || []; panel.counts = d.counts || null; panel.error = false; remember(panel.matches); }
       else panel.error = true;
       paintPanels();
     });
@@ -615,6 +668,9 @@
     wire();
     container.setAttribute('data-offapp-panel', '1');
     container.innerHTML = panelHtml(panel, Date.now());
+    // Paint from memory at once, then refetch. A short guard (not the old 45s)
+    // only stops the Matching board's back-to-back repaints from each firing a
+    // request; coming back to the tab always shows fresh answers.
     if (!panel.matches || (Date.now() - panel.fetchedAt) > PANEL_STALE_MS) fetchPanel();
   }
   function refreshAll() {
@@ -639,6 +695,8 @@
       if (!d || !d.ok) {
         A.toast((d && d.message) || 'That did not work. Please try again.', 'error');
         paintPanels();
+        // The usual reason is that the doctor answered in the meantime: show it.
+        refreshAll();
         return;
       }
       if (d.match && d.match.id != null) {
@@ -649,7 +707,7 @@
         var line = channelLine('Email', d.email, true);
         A.toast(line.ok ? 'Email sent again ✓' : line.text, line.ok ? undefined : 'error');
       } else if (act === 'extend') {
-        var until = d.match && d.match.expires_at ? fmtDate(d.match.expires_at) : '';
+        var until = d.match && d.match.expires_at ? fmtExpiryDate(d.match.expires_at) : '';
         A.toast(until ? 'More time given. Held until ' + until : 'More time given');
       } else if (act === 'cancel') {
         A.toast('Link cancelled');
@@ -703,7 +761,8 @@
     modal = {
       open: true, view: 'form',
       prefill: { name: str(prefill.name), email: str(prefill.email), phone: str(prefill.phone), enquiry_id: str(prefill.enquiry_id) },
-      jobs: null, jobsState: 'loading', selected: [], query: '', busy: false, result: null, sent: null
+      jobs: null, jobsState: 'loading', selected: [], query: '', busy: false, result: null, sent: null,
+      fromLeadId: str(prefill.enquiry_id)
     };
     A.setOverlay(modalFormHtml(modal));
     var wrap = el('atsOffappModal');
@@ -722,6 +781,23 @@
     if (!modal.open) return;
     modal.open = false;
     A.setOverlay('');
+    // Opened from a lead: the pop-up took the lead drawer's place, so put the
+    // drawer back (it reloads, so the new links show) and return focus there.
+    var backTo = modal.fromLeadId;
+    modal.fromLeadId = '';
+    if (backTo && window.CeoLeads && typeof window.CeoLeads.open === 'function') {
+      try {
+        delete leadCache[String(backTo)];
+        window.CeoLeads.open(backTo);
+        // The drawer paints after its own fetch: wait for the button, then focus it.
+        var tries = 0;
+        (function focusBack() {
+          var back = document.querySelector('[data-offapp-act="lead-match"]');
+          if (back && back.focus) { back.focus(); return; }
+          if (++tries < 25) setTimeout(focusBack, 120);
+        })();
+      } catch (e) { /* the drawer is a convenience, never an error */ }
+    }
   }
   function paintJobs() {
     var host = el('atsOffappJobs');
@@ -744,10 +820,21 @@
   }
   function val(id) { var n = el(id); return n ? n.value : ''; }
   function checked(id) { var n = el(id); return !!(n && n.checked); }
+  // A lead-prefilled pop-up whose email was changed to someone else is no
+  // longer about that lead: do not tie the new doctor to the lead (or send the
+  // lead's phone number with them unless staff typed a phone themselves).
+  function leadStillApplies() {
+    var pre = str(modal.prefill.email).toLowerCase();
+    if (!str(modal.prefill.enquiry_id)) return false;
+    return !pre || pre === str(val('atsOffappEmail')).toLowerCase();
+  }
   function readForm() {
+    var sameLead = leadStillApplies();
+    var phone = val('atsOffappPhone');
+    if (!sameLead && str(modal.prefill.enquiry_id) && str(phone) === str(modal.prefill.phone)) phone = '';
     return {
-      name: val('atsOffappName'), email: val('atsOffappEmail'), phone: val('atsOffappPhone'),
-      enquiry_id: modal.prefill.enquiry_id, job_ids: modal.selected.slice(), note: val('atsOffappNote'),
+      name: val('atsOffappName'), email: val('atsOffappEmail'), phone: phone,
+      enquiry_id: sameLead ? modal.prefill.enquiry_id : '', job_ids: modal.selected.slice(), note: val('atsOffappNote'),
       send_email: checked('atsOffappSendEmail'), send_whatsapp: checked('atsOffappSendWa')
     };
   }
@@ -849,7 +936,10 @@
     }
   }
   function onDocKeydown(e) {
-    if (e.key === 'Escape' && modal.open && !modal.busy) closeModal();
+    if (e.key !== 'Escape' || !modal.open || modal.busy) return;
+    // Other Escape handlers (the lead drawer's own) run in this same event and
+    // would close the drawer we are about to put back, so close on the next tick.
+    setTimeout(closeModal, 0);
   }
 
   var wired = false;
