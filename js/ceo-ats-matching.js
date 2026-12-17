@@ -40,6 +40,10 @@
    * Constants
    * ========================================================== */
 
+  // Mirrors SHORTLIST_MATCH_WINDOW_DAYS on the server: how long a doctor has to
+  // answer a match, and how long "Extend" adds.
+  var MATCH_WINDOW_DAYS = 14;
+
   // Legend / node styling for the non-shortlisted pipeline stages. 'shortlisted'
   // is handled separately (mbMatchSubLabel) since its sub-label comes from the
   // match{} object (expiry/nudge/more-time), not a fixed label + time-in-stage.
@@ -129,7 +133,7 @@
     return { text: 'Awaiting reply', cls: 'await' };
   }
 
-  // "Extend 5 days" visibility (spec: expiring <24h, expired, or asked-for-
+  // "Extend N days" visibility (spec: expiring <24h, expired, or asked-for-
   // more-time — never for a resolved accepted/declined match).
   function mbShouldShowExtend(match, nowMs) {
     if (!match) return false;
@@ -699,7 +703,7 @@
       ? ('<button type="button" class="ats-btn ats-btn-ghost ats-btn-sm" data-mb-open-job="' + A.escAttr(openId) + '">Open job board</button>')
       : ('<button type="button" class="ats-btn ats-btn-ghost ats-btn-sm" data-mb-open-cand="' + A.escAttr(openId) + '">Open GP file</button>');
     var extendBtn = showExtend
-      ? ('<button type="button" class="ats-btn ats-btn-ghost ats-btn-sm" data-mb-extend="' + A.escAttr(entry.application_id) + '">Extend 5 days</button>')
+      ? ('<button type="button" class="ats-btn ats-btn-ghost ats-btn-sm" data-mb-extend="' + A.escAttr(entry.application_id) + '">Extend ' + MATCH_WINDOW_DAYS + ' days</button>')
       : '';
     // Live match: let the CEO re-send the notification (first send failed, or
     // the doctor says nothing arrived).
@@ -852,7 +856,7 @@
     var bulkHtml = suggestions.length ? (
       '<div class="ats-mb-bulkbar">' +
         '<span class="ats-mb-bulk-count">' + n + ' selected</span>' +
-        '<span class="ats-mb-bulk-sub">each gets the match email + 5-day window · moves to Shortlist stage</span>' +
+        '<span class="ats-mb-bulk-sub">each gets the match email + ' + MATCH_WINDOW_DAYS + '-day window · moves to Shortlist stage</span>' +
         '<button type="button" class="ats-mb-bulkbtn" data-mb-bulk-shortlist' + (n ? '' : ' disabled') + '>Shortlist ' + n + ' &amp; notify ➜</button>' +
       '</div>'
     ) : '';
@@ -1237,7 +1241,7 @@
     if (!applicationId) return;
     A.api('/api/ats/application?id=' + encodeURIComponent(applicationId), { method: 'PATCH', body: { match_extend: true } }).then(function (d) {
       if (!d || !d.ok) { A.toast((d && d.message) || 'Could not extend the match window'); return; }
-      A.toast('Match window extended 5 days');
+      A.toast('Match window extended ' + MATCH_WINDOW_DAYS + ' days');
       fetchBoard();
     });
   }

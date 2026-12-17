@@ -7,7 +7,7 @@
  * GET /api/career/matches; if there is an unseen live match, renders a
  * full-viewport takeover per docs/mockups/matching/matching-email-popup-v3.html
  * (dark hero gradient, animated falling confetti, badge, serif headline, job
- * card, why-ticks, video card, 98% stat, 5-day reserve strip, shiny animated
+ * card, why-ticks, video card, 98% stat, reserve strip, shiny animated
  * Accept, "I'll look at this later"). Only the NEWEST unseen match is ever
  * shown — never stacks. Marks the match seen on render. Accept posts
  * /api/career/match/respond then navigates the shell to /pages/career.
@@ -240,9 +240,9 @@
 
     // Reserve strip derived from the row's REAL expiry (review minor): whole
     // days remaining while there's ≥2 of them, then the concrete end date.
-    // Falls back to the design's default 5-day wording only when expiresAt is
+    // Falls back to the default 14-day wording (SHORTLIST_MATCH_WINDOW_DAYS on the server) only when expiresAt is
     // missing/unparseable.
-    var reserveInnerHtml = 'for <span class="gpmp-cd-u">5 days</span>';
+    var reserveInnerHtml = 'for <span class="gpmp-cd-u">14 days</span>';
     var reserveMsLeft = match.expiresAt ? new Date(match.expiresAt).getTime() - Date.now() : NaN;
     if (isFinite(reserveMsLeft) && reserveMsLeft > 0) {
       var reserveDaysLeft = Math.ceil(reserveMsLeft / 86400000);

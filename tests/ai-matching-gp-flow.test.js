@@ -26,7 +26,7 @@ describe('AI Matching Task 4 — client wiring (source regex)', () => {
 
   it('pages/app-shell.html loads match-popup.js AFTER app-shell.js, with a cache buster', () => {
     const shellIdx = appShellHtml.indexOf('/js/app-shell.js?v=');
-    const popupMatch = appShellHtml.match(/<script src="\/js\/match-popup\.js\?v=20260926[a-z]" defer><\/script>/);
+    const popupMatch = appShellHtml.match(/<script src="\/js\/match-popup\.js\?v=20261218[a-z]" defer><\/script>/);
     expect(shellIdx).toBeGreaterThan(-1);
     expect(popupMatch).toBeTruthy();
     expect(appShellHtml.indexOf(popupMatch[0])).toBeGreaterThan(shellIdx);
@@ -1127,12 +1127,12 @@ describe('review fix 3b — deep link never posts an accept', () => {
 
 describe('review minor — popup reserve strip derives from expiresAt', () => {
   const popupSrc = fs.readFileSync(path.join(ROOT, 'js/match-popup.js'), 'utf8');
-  it('computes days-left / until-date from match.expiresAt instead of a static 5-days string', () => {
+  it('computes days-left / until-date from match.expiresAt instead of a static days string', () => {
     expect(popupSrc).toContain('match.expiresAt');
     expect(popupSrc).toContain('more days');
     expect(popupSrc).toMatch(/until/);
     // The static wording survives ONLY as the missing-expiry fallback.
-    expect(popupSrc).toContain("reserveInnerHtml = 'for <span class=\"gpmp-cd-u\">5 days</span>'");
+    expect(popupSrc).toContain("reserveInnerHtml = 'for <span class=\"gpmp-cd-u\">14 days</span>'");
   });
 });
 

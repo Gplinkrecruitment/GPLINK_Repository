@@ -251,7 +251,7 @@ describe('expand panel (Part D verbatim header + bulk bar)', () => {
     const html = MB.mbExpandHtml(r, { s1: true }, NOW);
     expect(html).toContain('RANKED MATCHES — review, tick, then notify. Nothing is sent until you click.');
     expect(html).toContain('1 selected');
-    expect(html).toContain('each gets the match email + 5-day window · moves to Shortlist stage');
+    expect(html).toContain('each gets the match email + 14-day window · moves to Shortlist stage');
     expect(html).toContain('Shortlist 1 &amp; notify ➜');
     expect(html).toContain('4 GPs excluded before ranking (placed, mid-interview or applications paused)');
     expect(html).toContain('ranked 3d ago');
@@ -267,7 +267,7 @@ describe('expand panel (Part D verbatim header + bulk bar)', () => {
   });
 });
 
-describe('Extend 5 days — visibility rules', () => {
+describe('Extend 14 days — visibility rules', () => {
   function expandWithMatch(match) {
     const r = row({ pipeline: [{ application_id: 'app-1', user_id: 'u1', name: 'Dr X', ats_stage: 'shortlisted', stage_updated_at: hoursAgo(1), match }] });
     return MB.mbExpandHtml(r, {}, NOW);
@@ -275,7 +275,7 @@ describe('Extend 5 days — visibility rules', () => {
   it('shown when expiring <24h', () => {
     const html = expandWithMatch({ score: 80, expires_at: hoursFromNow(10), outcome: null, more_time_requested_at: null, final_reminder_sent_at: null });
     expect(html).toContain('data-mb-extend="app-1"');
-    expect(html).toContain('Extend 5 days');
+    expect(html).toContain('Extend 14 days');
   });
   it('shown when already expired', () => {
     const html = expandWithMatch({ score: 80, expires_at: hoursAgo(2), outcome: 'expired', more_time_requested_at: null, final_reminder_sent_at: null });
@@ -921,7 +921,7 @@ describe('cache buster + dead CSS pruned', () => {
     // deployed fine without this, but browsers keep serving the copy they
     // cached under the OLD query string, so the fix was invisible in the UI
     // until the URL changed — the version token IS the delivery mechanism.
-    expect(ceoHtml).toContain('/js/ceo-ats-matching.js?v=20261214a');
+    expect(ceoHtml).toContain('/js/ceo-ats-matching.js?v=20261218a');
     expect(ceoHtml).not.toContain('/js/ceo-ats-matching.js?v=20261029b');
     expect(ceoHtml).not.toContain('/js/ceo-ats-matching.js?v=20260727a');
     expect(ceoHtml).not.toContain('/js/ceo-ats-matching.js?v=20260724b');

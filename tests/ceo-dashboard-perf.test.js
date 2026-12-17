@@ -462,10 +462,11 @@ describe('after-action refreshes repaint in place', () => {
   });
 
   it('every modified bundle carries the 20261029b buster (js/* is immutable-cached for a year)', () => {
-    ['ceo-ats-shared', 'ceo-ats-jobs', 'ceo-ats-practices', 'ceo-ats-meetings', 'ceo-review-queue']
+    ['ceo-ats-shared', 'ceo-ats-practices', 'ceo-ats-meetings', 'ceo-review-queue']
       .forEach((f) => expect(html).toContain('<script src="/js/' + f + '.js?v=20261029b"></script>'));
-    // ceo-ats-matching moved on alone (2026-12-14, the "Doctors not on the app" panel hook).
-    expect(html).toContain('<script src="/js/ceo-ats-matching.js?v=20261214a"></script>');
+    // ceo-ats-jobs + ceo-ats-matching moved on (2026-12-18, the 14-day match window).
+    expect(html).toContain('<script src="/js/ceo-ats-jobs.js?v=20261218a"></script>');
+    expect(html).toContain('<script src="/js/ceo-ats-matching.js?v=20261218a"></script>');
     // ceo-ats-contracts moved on alone (2026-12-09, closed contracts fold).
     expect(html).toContain('<script src="/js/ceo-ats-contracts.js?v=20261209a"></script>');
     // ceo-ats-candidates moved on alone (2026-11-27, "Release · ID to follow").

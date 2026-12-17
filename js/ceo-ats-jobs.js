@@ -761,7 +761,7 @@
   // language as the offer-declined flag above.
   function matchStatusHtml(c) {
     if (!c || c.ats_stage !== 'shortlisted' || !c.matched_at) return '';
-    var extendBtn = '<button class="ats-btn ats-btn-ghost ats-btn-sm" data-ats-extend="' + A.escAttr(c.id) + '" style="margin-top:5px;padding:2px 9px;font-size:10.5px">Extend 5 days</button>';
+    var extendBtn = '<button class="ats-btn ats-btn-ghost ats-btn-sm" data-ats-extend="' + A.escAttr(c.id) + '" style="margin-top:5px;padding:2px 9px;font-size:10.5px">Extend ' + ADD_CAND_INVITE_DAYS + ' days</button>';
     if (c.match_outcome === 'expired') {
       return '<div class="ats-match-status ats-match-expired">expired — no response</div>' + extendBtn;
     }
@@ -811,7 +811,7 @@
       cards[k].addEventListener('dragend', onDragEnd);
       cards[k].addEventListener('click', onCardClick);
     }
-    // "Extend 5 days" (expired Shortlist cards) — stopPropagation so the click
+    // "Extend N days" (expired Shortlist cards) — stopPropagation so the click
     // doesn't also bubble into the card's onCardClick (which opens the drawer).
     var extendBtns = board.querySelectorAll('[data-ats-extend]');
     for (var x = 0; x < extendBtns.length; x++) {
@@ -825,7 +825,7 @@
     if (!id) return;
     A.api('/api/ats/application?id=' + encodeURIComponent(id), { method: 'PATCH', body: { match_extend: true } }).then(function (d) {
       if (!d || !d.ok) { A.toast((d && d.message) || 'Could not extend the match window'); return; }
-      A.toast('Match window extended 5 days');
+      A.toast('Match window extended ' + ADD_CAND_INVITE_DAYS + ' days');
       if (currentBoardJobId) atsOpenJobBoard(currentBoardJobId, { quiet: true });
     });
   }
@@ -1202,7 +1202,7 @@
   var addCandQuery = '';
   var addCandBusy = false;
   // Mirrors SHORTLIST_MATCH_WINDOW_DAYS on the server.
-  var ADD_CAND_INVITE_DAYS = 5;
+  var ADD_CAND_INVITE_DAYS = 14;
 
   // Doctors already on this board — shown greyed out rather than hidden, so a
   // consultant searching a name they know is on the board gets an answer

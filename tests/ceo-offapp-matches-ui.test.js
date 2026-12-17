@@ -610,7 +610,7 @@ describe('dashboard wiring', () => {
   });
 
   it('the two modules that gained a hook were re-bustered (js/* is immutable-cached for a year)', () => {
-    expect(ceoHtml).toContain('<script src="/js/ceo-ats-matching.js?v=20261214a"></script>');
+    expect(ceoHtml).toContain('<script src="/js/ceo-ats-matching.js?v=20261218a"></script>');
     expect(ceoHtml).toContain('<script src="/js/ceo-ats-leads.js?v=20261214a"></script>');
   });
 

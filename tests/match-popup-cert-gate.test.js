@@ -77,11 +77,11 @@ describe('match popup: a refused accept is never silent', () => {
 
 describe('the fix is actually served', () => {
   it('app-shell.html and the service-worker precache pin the new build', () => {
-    expect(read('pages/app-shell.html')).toContain('<script src="/js/match-popup.js?v=20260926a" defer></script>');
-    expect(read('sw.js')).toContain('"/js/match-popup.js?v=20260926a"');
+    expect(read('pages/app-shell.html')).toContain('<script src="/js/match-popup.js?v=20261218a" defer></script>');
+    expect(read('sw.js')).toContain('"/js/match-popup.js?v=20261218a"');
     expect(read('pages/app-shell.html')).not.toContain('/js/match-popup.js?v=20260904c');
   });
   it('sw.js VERSION moved, or the shell is served from the old precache', () => {
-    expect(read('sw.js')).toContain('var VERSION = "20261214a"');
+    expect(read('sw.js')).toContain('var VERSION = "20261218a"');
   });
 });

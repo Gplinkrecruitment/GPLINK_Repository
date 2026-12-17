@@ -91,7 +91,7 @@
   // 20261214a: cookie consent banner (js/site-consent.js) added to every
   // site-*.html head, with the Google and Meta consent defaults. Marketing
   // pages are served stale-while-revalidate to app users, so the bump lands it.
-  var VERSION = "20261214a";
+  var VERSION = "20261218a";
   var STATIC_CACHE = "gp-link-static-" + VERSION;
   var PAGE_CACHE = "gp-link-pages-" + VERSION;
   var RUNTIME_CACHE = "gp-link-runtime-" + VERSION;
@@ -140,7 +140,7 @@
     "/js/perf-cache.js?v=20260902a",
     "/js/journey-stages.js?v=20260902a",
     "/js/native-bridge.js?v=20260707a",
-    "/js/match-popup.js?v=20260926a",
+    "/js/match-popup.js?v=20261218a",
     "/js/interview-slots-cache.js?v=20260908a",
     "/js/interview-popup.js?v=20260910a",
     "/js/contract-popup.js?v=20260910a",

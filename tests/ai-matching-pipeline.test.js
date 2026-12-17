@@ -37,7 +37,7 @@ describe('AI Matching Task 3 — client wiring (source regex)', () => {
   it('ceo-dashboard.html loads ceo-ats-matching.js with the current cache buster', () => {
     // Bumped by the Task 5 (2026-07-11) matching-board rewrite — see
     // tests/matching-board-ui.test.js for the full board-rewrite coverage.
-    expect(html).toMatch(/<script src="\/js\/ceo-ats-matching\.js\?v=20261214a"><\/script>/);
+    expect(html).toMatch(/<script src="\/js\/ceo-ats-matching\.js\?v=20261218a"><\/script>/);
   });
 
   it("js/ceo-ats-shared.js MASTER_PANELS includes 'matching'", () => {
@@ -106,7 +106,7 @@ function req(method, p, { host, cookie, body } = {}) {
 const parse = (raw) => { try { return JSON.parse(raw); } catch { return null; } };
 
 // Seeded application ids used across the pipeline + extend tests below.
-const MATCHED_ACTIVE_ID = 'ms-active';   // shortlisted, matched, still within its 5-day window
+const MATCHED_ACTIVE_ID = 'ms-active';   // shortlisted, matched, still within its match window
 const MATCHED_EXPIRED_ID = 'ms-expired'; // shortlisted, matched, window already elapsed + outcome:'expired'
 const MATCHED_SWEPT_ID = 'ms-swept';     // not_proceeding + outcome:'expired' (lifecycle-swept) — the legit reopen case
 const MATCHED_HIRED_ID = 'ms-hired';     // matched but already progressed to hired — extend must be rejected
@@ -227,7 +227,7 @@ describe('GET /api/ats/job/pipeline — match_* fields on Shortlist cards', () =
 });
 
 describe('PATCH /api/ats/application {match_extend:true}', () => {
-  it('resets an expired match: clears outcome, pushes expiry 5 days out, stage back to shortlisted', async () => {
+  it('resets an expired match: clears outcome, pushes expiry 14 days out, stage back to shortlisted', async () => {
     const before = Date.now();
     const r = await req('PATCH', '/api/ats/application?id=' + MATCHED_EXPIRED_ID, { host: SUPER_HOST, cookie: superCookie(), body: { match_extend: true } });
     expect(r.status).toBe(200);
@@ -236,9 +236,9 @@ describe('PATCH /api/ats/application {match_extend:true}', () => {
     expect(b.application.ats_stage).toBe('shortlisted');
     expect(b.application.match_outcome).toBe(null);
     const expiresAt = new Date(b.application.match_expires_at).getTime();
-    // ~5 days from now, generous bounds for test-run jitter.
-    expect(expiresAt).toBeGreaterThan(before + 4.9 * 24 * 60 * 60 * 1000);
-    expect(expiresAt).toBeLessThan(before + 5.1 * 24 * 60 * 60 * 1000);
+    // ~14 days from now (SHORTLIST_MATCH_WINDOW_DAYS), generous bounds for test-run jitter.
+    expect(expiresAt).toBeGreaterThan(before + 13.9 * 24 * 60 * 60 * 1000);
+    expect(expiresAt).toBeLessThan(before + 14.1 * 24 * 60 * 60 * 1000);
 
     // Persisted, not just in the response — a fresh pipeline fetch agrees.
     const after = await req('GET', '/api/ats/job/pipeline?id=j1', { host: SUPER_HOST, cookie: superCookie() });

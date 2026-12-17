@@ -592,7 +592,7 @@ describe('POST /api/career/match/need-more-time (Task 3, 2026-07-11 nudges plan)
     const opsEmails = resendCalls.filter((c) => c.body && c.body.subject === expectedSubject);
     expect(opsEmails.length).toBe(1);
     expect(opsEmails[0].body.to).toEqual(['hello@mygplink.com.au']);
-    expect(opsEmails[0].body.text).toContain('Extend 5 days');
+    expect(opsEmails[0].body.text).toContain('Extend 14 days');
 
     // Second call on the now-stamped row: 'already', no new email.
     const second = await httpReq('POST', '/api/career/match/need-more-time', {

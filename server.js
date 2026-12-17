@@ -46554,7 +46554,7 @@ function buildMatchEmailHtml(row, job, practice, opts) {
         '</div>'
       : (expiresLabel
         ? '<div style="display:table;width:100%;background:#fdf3e1;border:1px solid #f4ddb0;border-radius:12px;padding:12px 14px;margin:16px 0;">' +
-            '<div style="display:table-cell;width:70px;font-family:\'Source Serif 4\',Georgia,serif;font-size:20px;font-weight:700;color:#92400e;white-space:nowrap;vertical-align:middle;">5 days</div>' +
+            '<div style="display:table-cell;width:86px;font-family:\'Source Serif 4\',Georgia,serif;font-size:20px;font-weight:700;color:#92400e;white-space:nowrap;vertical-align:middle;">' + SHORTLIST_MATCH_WINDOW_DAYS + ' days</div>' +
             '<div style="display:table-cell;font-size:12.5px;color:#92400e;line-height:1.45;vertical-align:middle;"><b>This match is reserved for you until ' + _matchEmailEsc(expiresLabel) + '.</b> After that we may offer the position to another GP.</div>' +
           '</div>'
         : ''));
@@ -46674,8 +46674,14 @@ async function sendMatchEmail(applicationRow, opts) {
   }
 }
 
-// How long a doctor has to answer a shortlist invitation.
-var SHORTLIST_MATCH_WINDOW_DAYS = 5;
+// How long a doctor has to answer a match / shortlist invitation, and how long
+// a staff "Extend" adds. Owner 2026-12-18: 14 days (was 5) — Dr Wakwanje's
+// matches expired unanswered while she was still interested. Every route that
+// stamps match_expires_at reads this ONE number; the 24h and 2h reminders are
+// timed off match_expires_at so they follow it. Client mirrors:
+// ADD_CAND_INVITE_DAYS (js/ceo-ats-jobs.js), MATCH_WINDOW_DAYS
+// (js/ceo-ats-matching.js) and the js/match-popup.js fallback wording.
+var SHORTLIST_MATCH_WINDOW_DAYS = 14;
 
 // How many OTHER doctors are currently sitting on a live shortlist for this same
 // position. Feeds the WhatsApp urgency line, which states a real number or says
@@ -55546,7 +55552,7 @@ async function handleApi(req, res, pathname) {
   //      pattern exactly. Deliberately does NOT require the 24h reminder to
   //      have already fired (a row extended or shortlisted with <2h left
   //      would otherwise never get a final call).
-  //  (b) expiry — 'shortlisted' rows whose 5-day window has passed ->
+  //  (b) expiry — 'shortlisted' rows whose match window (SHORTLIST_MATCH_WINDOW_DAYS) has passed ->
   //      not_proceeding + match_outcome='expired' + a stage-event row
   //      (mirrors the match_extend branch's atsRecordStageEvent call), then
   //      ONE summary ops email listing every GP swept this run (never sent
@@ -55695,7 +55701,7 @@ async function handleApi(req, res, pathname) {
             await sendEmail({
               to: GP_OWNER_EMAIL,
               subject: mlExpiredList.length + ' match' + (mlExpiredList.length === 1 ? '' : 'es') + ' expired, no GP response',
-              text: 'The following matched GPs did not respond within the 5-day window and have been returned to the team:\n\n' + mlSummaryLines,
+              text: 'The following matched GPs did not respond within the ' + SHORTLIST_MATCH_WINDOW_DAYS + '-day window and have been returned to the team:\n\n' + mlSummaryLines,
               from: { email: REGISTRATION_HUB_EMAIL || GP_OWNER_EMAIL, name: 'GP Link' }
             });
           } catch (mlSummaryErr) {
@@ -64512,7 +64518,7 @@ async function handleApi(req, res, pathname) {
         to: GP_OWNER_EMAIL,
         subject: 'GP asked for more time, ' + nmtGpDisplayName + ' × ' + nmtPracticeName,
         text: nmtGpDisplayName + ' asked for more time to decide on "' + nmtJobTitle + '" at ' + nmtPracticeName +
-          ', match expires ' + nmtExpiresAt + '. Open the Matching board and hit Extend 5 days if you agree. Application: ' + nmtRow.id,
+          ', match expires ' + nmtExpiresAt + '. Open the Matching board and hit Extend ' + SHORTLIST_MATCH_WINDOW_DAYS + ' days if you agree. Application: ' + nmtRow.id,
         from: { email: REGISTRATION_HUB_EMAIL || GP_OWNER_EMAIL, name: 'GP Link' }
       }).catch(() => {});
     }
@@ -92101,7 +92107,7 @@ Return ONLY valid JSON with no markdown formatting:
     // Server-side eligibility RE-CHECK (fail-closed, like every other gate in
     // the app): the ranked list the admin clicked can be up to 24h stale, and
     // a shortlist row reveals the practice + (Task 4) emails the GP and starts
-    // the 5-day clock — so never trust the UI's list alone. One batched
+    // the match-window clock — so never trust the UI's list alone. One batched
     // pool-assembly call covering ONLY the user_ids in this request (bounded;
     // reuses atsBuildGpMatchInputs rather than duplicating the gate logic).
     var msUserIds = Array.from(new Set(msItems.map(function (it) { return String((it && it.user_id) || '').trim(); }).filter(Boolean)));
@@ -92150,7 +92156,7 @@ Return ONLY valid JSON with no markdown formatting:
 
       var msCacheEntry = null; // resolved per-branch below (reopen vs insert), once we know which cache map key applies
       var msNowIso = atsNowIso();
-      var msExpiresAt = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString();
+      var msExpiresAt = new Date(Date.now() + SHORTLIST_MATCH_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
 
       if (msExisting) {
         // Terminal row (not_proceeding / declined / expired / position_filled) — reopen SAME row.
@@ -92233,7 +92239,7 @@ Return ONLY valid JSON with no markdown formatting:
     var apId = url.searchParams.get('id'); if (!apId) { sendJson(res, 400, { ok: false, message: 'Missing id.' }); return; }
     var bodyAP; try { bodyAP = await readJsonBody(req); } catch (e) { sendJson(res, 400, { ok: false, message: 'Invalid body.' }); return; }
 
-    // AI Matching (Task 3): "Extend 5 days" on an expired Shortlist card —
+    // AI Matching (Task 3): "Extend N days" (SHORTLIST_MATCH_WINDOW_DAYS) on an expired Shortlist card —
     // a distinct action from a plain stage move, so it's handled as its own
     // branch before the stage-validation logic below. Gated: only valid on a
     // row that was actually matched (matched_at set) — never conjures a match
@@ -92265,7 +92271,7 @@ Return ONLY valid JSON with no markdown formatting:
       }
       var meNowIso = atsNowIso();
       var mePatch = {
-        match_expires_at: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString(),
+        match_expires_at: new Date(Date.now() + SHORTLIST_MATCH_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString(),
         match_outcome: null,
         // Task 2 (2026-07-11 nudges plan): a fresh window resets every nudge stamp.
         match_reminder_sent_at: null,
