@@ -248,6 +248,43 @@ describe('doctor-facing copy', () => {
     banned(one);
   });
 
+  // Owner 2026-12-18: a doctor we match is told the practice name and website.
+  it('a named practice: the email and the WhatsApp text carry its name, and the email its website', () => {
+    const named = [
+      { headline: items[0].headline, link: items[0].link, practiceName: 'Riverside <Family> Practice', website: 'https://riverside.example.au/about?x=1&y=2' },
+      { headline: items[1].headline, link: items[1].link, practiceName: 'Harbour Medical', website: 'javascript:alert(1)' }
+    ];
+    const e = lib.buildInviteEmail({ doctorName: 'Dr Priya Sharma', items: named, expiresAt });
+    expect(e.bodyHtml).toContain('Riverside &lt;Family&gt; Practice'); // escaped
+    expect(e.bodyHtml).not.toContain('<Family>');
+    expect(e.bodyHtml).toContain('Harbour Medical');
+    expect(e.bodyHtml).toContain('href="https://riverside.example.au/about?x=1&amp;y=2"');
+    expect(e.bodyHtml).not.toContain('javascript:');
+    expect(e.text).toContain('Riverside <Family> Practice');
+    expect(e.text).toContain('Practice website: https://riverside.example.au/about?x=1&y=2');
+    expect(e.text).not.toContain('javascript:');
+    expect(e.bodyHtml.match(/View this practice/g).length).toBe(2);
+    expect(e.bodyHtml + e.text).not.toMatch(/name private/i);
+    expect(e.bodyHtml).toMatch(/Saying yes does not commit you to anything/);
+    banned(e.subject + e.bodyHtml + e.text);
+
+    const t = lib.buildShareText({ doctorName: 'Priya Sharma', items: named, expiresAt });
+    expect(t).toContain('1. Riverside <Family> Practice (DPA GP role, mixed billing, Terrigal)\n' + items[0].link);
+    expect(t).toContain('2. Harbour Medical (VR GP, private billing)\n' + items[1].link);
+    banned(t);
+  });
+
+  it('safeHttpUrl keeps only http(s) links; whatsappPracticeLabel names the practice and where it is', () => {
+    expect(lib.safeHttpUrl('https://a.example.au/x')).toBe('https://a.example.au/x');
+    expect(lib.safeHttpUrl('http://a.example.au')).toBe('http://a.example.au');
+    ['javascript:alert(1)', 'data:text/html,x', 'ftp://a.example', '//a.example', 'a.example.au', '', null, 'https://a.example/' + 'x'.repeat(400), 'https://a.example/ <b>']
+      .forEach((bad) => expect(lib.safeHttpUrl(bad), String(bad).slice(0, 30)).toBe(''));
+    expect(lib.whatsappPracticeLabel('Riverside Family Practice', 'Terrigal', 'NSW', 'masked')).toBe('Riverside Family Practice, Terrigal NSW');
+    expect(lib.whatsappPracticeLabel('Riverside Family Practice', '', '', 'masked')).toBe('Riverside Family Practice');
+    expect(lib.whatsappPracticeLabel('', 'Terrigal', 'NSW', 'DPA GP role, Terrigal')).toBe('DPA GP role, Terrigal');
+    expect(lib.whatsappPracticeLabel('A — B\nC', 'X', 'QLD', '')).not.toMatch(/[—\n]/);
+  });
+
   it('accept email: next steps, CV request, and the right account button', () => {
     const fresh = lib.buildAcceptEmail({ doctorName: 'Priya Sharma', headline: items[1].headline, accountCreated: true, setPasswordUrl: 'https://app.mygplink.com.au/api/auth/welcome-setup?token=abc', signinUrl: 'https://app.mygplink.com.au/pages/signin' });
     expect(fresh.ctaText).toBe('Set your password');

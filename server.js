@@ -11551,12 +11551,16 @@ async function markIdentityDocumentChecked(userId, marker) {
 }
 
 // ONE question for every doctor-facing surface: "is the practice name held
-// back from this doctor?" Yes for a doctor who came in through an off-app
-// practice match and has not done the ID check. It holds for EVERY stage,
-// including after staff book the interview (2026-12-18 test: booking flipped
-// the offer to accepted and five endpoints named the practice).
-async function gpPracticeNameHeld(userId) {
-  try { return await gpIsUnverifiedOffappDoctor(userId); } catch (e) { return false; }
+// back from this doctor?" NO, for everyone, since the owner's decision of
+// 2026-12-18: "make sure practice name and website is revealed to any doctor
+// we match". A doctor staff matched to a practice (on the Matching board, or by
+// an off-app practice link) is told that practice at every stage. Earlier the
+// same day this held the name from an off-app doctor until the ID check; that
+// hold is withdrawn. The call sites are kept so the rule has one switch.
+// What the ID check still gates is the job board for roles a doctor was NOT
+// matched to: gpNamedTierUnlocked, unchanged.
+async function gpPracticeNameHeld(userId) { // eslint-disable-line no-unused-vars
+  return false;
 }
 
 // May this doctor be TOLD which practice an application is with? Yes once the
@@ -11571,10 +11575,9 @@ async function gpMayBeToldPracticeName(app, userId) {
 }
 
 // "Did this account come from an off-app practice match, and has its owner
-// still not finished onboarding (so no ID check)?" These are the doctors whose
-// practice reveal is HELD at practice approval. Deliberately narrow: a doctor
-// who signed up in the app themselves is untouched by the hold (their flow is
-// unchanged), so nothing already in flight can be stranded by it.
+// still not finished onboarding?" Nothing is HELD from these doctors any more
+// (see gpPracticeNameHeld). This is now only used to pick COPY: a doctor who
+// has never used the app gets plain words with no app links.
 async function gpIsUnverifiedOffappDoctor(userId) {
   const uid = String(userId || '').trim();
   if (!uid) return false;
@@ -49501,13 +49504,6 @@ async function maybeSendInterviewBookingInvite(applicationId) {
   // Identity must be revealed (my-offer + booking surface unmasked) before we
   // send a congratulations that names the practice.
   if (app.revealed !== true) {
-    // Approved by the practice, but the reveal is held because this doctor has
-    // not done the ID check yet: tell them a practice wants to interview them,
-    // with no name, and tell staff to arrange it. One-shot on the same stamp.
-    if (String(app.practice_submission_status || '') === 'client_approved'
-        && (await gpIsUnverifiedOffappDoctor((ctx && ctx.userId) || app.user_id))) {
-      return sendHeldRevealInterviewNotice(id, ctx);
-    }
     return { ok: false, skipped: 'not_revealed' };
   }
 
@@ -49567,50 +49563,6 @@ async function maybeSendInterviewBookingInvite(applicationId) {
   } catch (waErr) { console.warn('[booking-invite] WA nudge error (ignored):', waErr && waErr.message); }
 
   return { ok: true };
-}
-
-// The name-free version of the congratulations, for a doctor whose reveal is
-// held until their ID check (see revealApplicationAndEnsureOffer). Email only:
-// the WhatsApp template has a fixed "practice" placeholder. Staff are told so
-// they can arrange the interview and the ID check. Same one-shot stamp.
-async function sendHeldRevealInterviewNotice(applicationId, ctx) {
-  var id = String(applicationId || '');
-  var stampIso = new Date().toISOString();
-  var stamped = await claimApplicationBookingInviteStamp(id, stampIso);
-  if (stamped === 'already_sent') return { ok: false, skipped: 'already_sent' };
-  if (!stamped) return { ok: false, skipped: 'stamp_failed' };
-  var first = (ctx && ctx.gpFirstName) || String((ctx && ctx.gpName) || '').trim().split(/\s+/)[0] || 'there';
-  var title = 'Good news: a practice would like to interview you';
-  var body = 'Hi ' + first + ', the practice we put you forward to has read your profile and would like to interview you. '
-    + 'The GP Link team will be in touch shortly to arrange a time that suits you. Before the interview we will also complete a quick ID check with you, '
-    + 'and once that is done we will share the practice details. If you have any questions in the meantime, just reply to this email.';
-  try {
-    var hrTo = String((ctx && ctx.gpEmail) || '').trim();
-    if (hrTo && isEmailConfigured()) {
-      await sendEmail({
-        to: hrTo,
-        subject: title,
-        replyTo: OFFAPP_OPS_EMAIL,
-        html: buildCareerEmailHtml({ title: title, body: body, footer: 'You are receiving this because you asked GP Link to put you forward to a practice.' }),
-        text: body
-      });
-    }
-  } catch (sendErr) {
-    console.warn('[booking-invite] held-reveal notice failed, rolling back stamp for app', id, ':', sendErr && sendErr.message);
-    await patchApplicationDecisionFields(id, { booking_invite_sent_at: null }).catch(function () {});
-    return { ok: false, skipped: 'send_failed' };
-  }
-  try {
-    var hrPractice = (ctx && ctx.practiceName) || 'the practice';
-    await offappOpsEmail(
-      'Practice approved ' + ((ctx && ctx.gpName) || 'a doctor') + ': arrange the interview and ID check',
-      hrPractice + ' has approved ' + ((ctx && ctx.gpName) || 'this doctor') + ' for interview.\n\n'
-      + 'This doctor has not finished onboarding, so they have NOT done the ID check. We have told them a practice wants to interview them, WITHOUT naming the practice. '
-      + 'Please contact them to book the interview (you can book it for them from their candidate card) and to get their ID check done. '
-      + 'The practice name is released to them automatically once their onboarding is complete.\n\nApplication: ' + id
-    );
-  } catch (e) { console.warn('[booking-invite] held-reveal ops email failed:', e && e.message); }
-  return { ok: true, masked: true };
 }
 
 // G6: congratulate the GP on their OWN in-app acceptance (self-accept via
@@ -50692,15 +50644,9 @@ async function revealApplicationAndEnsureOffer(appId, ctx, opts) {
 
   // PATCH gp_applications {revealed:true, practice_submission_status:'client_approved'}.
   var patchBody = { revealed: true, practice_submission_status: 'client_approved' };
-  // Owner rule 2026-12-12: no practice name before the ID check. A doctor who
-  // came in through an off-app practice match and has not finished onboarding
-  // has the approval RECORDED but the reveal HELD; it is released the moment
-  // their onboarding completes (revealHeldApplicationsAfterOnboarding).
+  // Nothing is held any more (owner 2026-12-18: a matched doctor is told the
+  // practice). revealHeld stays false; the name is released for every doctor.
   var revealHeld = false;
-  try {
-    var rvUid = (ctx && ctx.userId) || (app && app.user_id) || '';
-    if (rvUid && (await gpIsUnverifiedOffappDoctor(rvUid))) { revealHeld = true; delete patchBody.revealed; }
-  } catch (e) { revealHeld = false; }
   if (isSupabaseDbConfigured()) {
     if (_gpApplicationsRevealedMissing) {
       console.error('[reveal-offer] gp_applications.revealed column missing — run migration 20260705100000. Refusing to reveal (the GP would be congratulated while still seeing a masked practice).');
@@ -51708,21 +51654,27 @@ function atsJobEditorPayload(job) {
 //
 // Staff match a doctor who has NO app account (a lead) to one or more job
 // openings. Each match gets a private link (/pages/practice-match?t=<token>)
-// to a practice page with the practice NAME HIDDEN. The doctor taps Accept or
+// to a practice page. Owner decision 2026-12-18 (supersedes the 12 Dec hold FOR
+// MATCHED PRACTICES ONLY): "make sure practice name and website is revealed to
+// any doctor we match". So the page, the invitation email and the WhatsApp name
+// the practice and link its website; the job board for roles they were NOT
+// matched to stays gated by gpNamedTierUnlocked. The doctor taps Accept or
 // "Not for me". On Accept the server creates their account (or finds the one
 // they already have by email) and files a normal gp_applications row as an
 // ACCEPTED MATCH, so the existing staff flow ("Submit <GP> to practice" task,
 // practice decision page, interview) runs unchanged.
 //
-// OWNER RULE, load-bearing: nobody sees a practice name without the ID check,
-// and rival recruiters must not learn our practices. So:
-//   - the application is inserted origin:'ai_matched', revealed:false. Never
-//     'admin_applied' and never revealed:true here, both REVEAL the practice;
-//   - everything the doctor receives is built from the always-masked public
-//     job payload (offappPublicJob), then scrubbed again against the real
-//     practice / clinic / group names, and the invitation email is refused
-//     outright if a real name still appears in it;
+// What stays private:
+//   - the application is inserted origin:'ai_matched', revealed:true, the SAME
+//     shape the Matching board inserts for an in-app doctor (who has always
+//     seen the matched practice);
+//   - only the practice NAME and WEBSITE are added for the doctor. Never the
+//     street address, practice phone, contact people or their emails;
+//   - a link that is unknown, expired, cancelled, declined or for a filled
+//     role reveals nothing;
 //   - the public routes never return the doctor's email or phone.
+// practices.metadata.hidden_from_doctors hides a practice from LISTINGS only;
+// like the in-app match, it does not mask a practice staff matched a doctor to.
 //
 // Table: public.offapp_matches (migration 20261214120000). Pure rules, copy and
 // validation: lib/offapp-matches.js. Local JSON mode keeps rows in
@@ -51843,6 +51795,20 @@ async function offappAccountHasSignedIn(userId) {
 
 function offappHeadline(jobRow, practiceRow) {
   return offappMatches.maskedHeadline(offappPublicJob(jobRow, practiceRow));
+}
+
+// The practice a MATCHED doctor is told about: clinic name + website only.
+function offappDoctorPractice(jobRow, practiceRow) {
+  if (!jobRow) return { name: '', website: '', suburb: '', state: '' };
+  var names = atsJobDisplayNames(jobRow, practiceRow || {});
+  var website = '';
+  try { website = offappMatches.safeHttpUrl(resolveNamedPracticeWebsite(jobRow, practiceRow || null)); } catch (e) { website = ''; }
+  return {
+    name: String(names.practice || jobRow.practice_name || '').trim(),
+    website: website,
+    suburb: String(jobRow.suburb || jobRow.location_city || '').trim(),
+    state: String(jobRow.location_state || '').trim()
+  };
 }
 
 // ── store (Supabase in prod, dbState.offappMatches locally) ─────────────────
@@ -51989,28 +51955,21 @@ function offappStaffView(row, jobCtx) {
 }
 
 // ONE invitation email covering every match in `rows` (all for one doctor).
-// Refuses to send if a real practice name survived into the copy.
+// Names each practice and links its website (owner 2026-12-18).
 async function offappSendInviteEmail(doctor, rows, jobCtx, note) {
   if (!isEmailConfigured()) return { sent: false, reason: 'email_not_configured' };
   if (!rows || !rows.length) return { sent: false, reason: 'nothing_to_send' };
-  var realNames = [];
   var items = rows.map(function (row) {
     var c = jobCtx[String(row.career_role_id)] || {};
-    realNames = realNames.concat(offappRealNames(c.job, c.practice));
-    return { headline: offappHeadline(c.job, c.practice), link: offappMatches.buildMatchLink(APP_BASE_URL, row.token) };
+    var dp = offappDoctorPractice(c.job, c.practice);
+    return { headline: offappHeadline(c.job, c.practice), practiceName: dp.name, website: dp.website, link: offappMatches.buildMatchLink(APP_BASE_URL, row.token) };
   });
   var soonest = rows.map(function (r) { return r.expires_at; }).filter(Boolean).sort()[0] || '';
   var parts = offappMatches.buildInviteEmail({
     doctorName: doctor.name, items: items,
-    note: offappMatches.scrubNames(note || '', realNames), expiresAt: soonest
+    note: note || '', expiresAt: soonest
   });
   var html = buildCareerEmailHtml({ title: parts.title, bodyHtml: parts.bodyHtml });
-  var haystack = (parts.subject + '\n' + parts.text + '\n' + html).toLowerCase();
-  var leaked = realNames.filter(function (n) { return haystack.indexOf(n.toLowerCase()) !== -1; });
-  if (leaked.length) {
-    console.error('[offapp-match] invitation email NOT sent: a practice name survived the mask for role(s)', rows.map(function (r) { return r.career_role_id; }).join(','));
-    return { sent: false, reason: 'blocked_practice_name' };
-  }
   try {
     var r = await sendEmail({ to: doctor.email, subject: parts.subject, html: html, text: parts.text, replyTo: OFFAPP_OPS_EMAIL });
     if (r && r.ok) return { sent: true };
@@ -52020,9 +51979,9 @@ async function offappSendInviteEmail(doctor, rows, jobCtx, note) {
   }
 }
 
-// WhatsApp leg, fail-soft. The template (body: first name, masked headline;
-// one URL button whose dynamic part is the link token) may not exist or be
-// approved yet: DoubleTick then reports a failure and we pass that on.
+// WhatsApp leg, fail-soft, ONE practice per message (the approved template
+// gp_link_practice_match_link: body {{1}} first name, {{2}} "<Practice>,
+// <suburb> <state>"; one URL button whose dynamic part is the link token).
 async function offappSendInviteWhatsApp(doctor, row, jobCtx) {
   if (!String(doctor.phone || '').trim()) return { sent: false, reason: 'no_phone' };
   // Off-app doctors are mostly UK numbers: local "07..." and "0044..." forms
@@ -52037,7 +51996,10 @@ async function offappSendInviteWhatsApp(doctor, row, jobCtx) {
     var r = await sendConsultWhatsAppTemplate(phone, {
       templateName: OFFAPP_MATCH_WA_TEMPLATE,
       language: 'en',
-      placeholders: [offappMatches.firstNameOf(doctor.name) || 'there', offappHeadline(c.job, c.practice)],
+      placeholders: [offappMatches.firstNameOf(doctor.name) || 'there', (function () {
+        var dp = offappDoctorPractice(c.job, c.practice);
+        return offappMatches.whatsappPracticeLabel(dp.name, dp.suburb, dp.state, offappHeadline(c.job, c.practice));
+      })()],
       buttons: [{ type: 'URL', parameter: String(row.token) }]
     });
     if (r && r.ok) return { sent: true };
@@ -52046,6 +52008,38 @@ async function offappSendInviteWhatsApp(doctor, row, jobCtx) {
     return { sent: false, reason: 'send_failed' };
   }
 }
+
+// One WhatsApp PER match row (owner 2026-12-18: a doctor matched to three
+// practices got one message). Sequential with a short gap so they arrive in
+// order; each row that goes out is stamped whatsapp_sent_at.
+// -> { sent: <all went>, sent_count, total, results:[{id, career_role_id, sent, reason}], reason }
+async function offappSendInviteWhatsAppAll(doctor, rows, jobCtx) {
+  var list = (rows || []).filter(Boolean);
+  var out = { sent: false, sent_count: 0, total: list.length, results: [], reason: '' };
+  if (!list.length) { out.reason = 'nothing_to_send'; return out; }
+  for (var i = 0; i < list.length; i++) {
+    var row = list[i];
+    if (i > 0) await new Promise(function (resolve) { setTimeout(resolve, OFFAPP_WA_GAP_MS); });
+    var one;
+    try { one = await offappSendInviteWhatsApp(doctor, row, jobCtx); } catch (e) { one = { sent: false, reason: 'send_failed' }; }
+    out.results.push({ id: row.id, career_role_id: row.career_role_id, sent: !!one.sent, reason: one.sent ? '' : String(one.reason || 'send_failed') });
+    if (one.sent) {
+      out.sent_count++;
+      try { await offappPatchWhere(row.id, { whatsapp_sent_at: new Date().toISOString() }); } catch (e) {}
+    } else {
+      if (!out.reason) out.reason = String(one.reason || 'send_failed');
+      // A reason that is about the NUMBER or the setup fails every row the
+      // same way: stop instead of repeating it.
+      if (['no_phone', 'bad_phone', 'no_country_code', 'whatsapp_not_configured'].indexOf(out.reason) !== -1) {
+        for (var k = i + 1; k < list.length; k++) out.results.push({ id: list[k].id, career_role_id: list[k].career_role_id, sent: false, reason: out.reason });
+        break;
+      }
+    }
+  }
+  out.sent = out.sent_count === out.total;
+  return out;
+}
+var OFFAPP_WA_GAP_MS = Math.max(0, Math.min(3000, Number(process.env.OFFAPP_WA_GAP_MS == null ? 700 : process.env.OFFAPP_WA_GAP_MS) || 0));
 
 async function offappOpsEmail(subject, text) {
   if (!isEmailConfigured()) return false;
@@ -52247,12 +52241,12 @@ async function offappAcceptMatch(match, jobRow) {
       var pendingRow = liveRow;
       if (!pendingRow) {
         // (c, write half) the same shortlisted shape the Matching board
-        // inserts, but MASKED: origin 'ai_matched' + revealed false.
+        // inserts, revealed like it: a matched doctor is told the practice.
         pendingRow = await atsInsertApplicationRow({
           user_id: userId, career_role_id: jobRow.id,
           provider_role_id: jobRow.provider_role_id || ('ats_' + atsLocalId('')),
           status: 'shortlisted', ats_stage: 'shortlisted',
-          origin: 'ai_matched', revealed: false,
+          origin: 'ai_matched', revealed: true,
           job_title: jobRow.title, practice_name: jobRow.practice_name || '',
           match_score: null,
           match_reasons: { reasons: [], _history: [] },
@@ -52329,7 +52323,7 @@ async function offappAfterAccept(match, jobRow, practiceRow, done) {
       + (done.accountCreated
         ? 'Account: created just now. They have been emailed a button to set their password.'
         : 'Account: they already had a GP Link account under this email.') + '\n'
-      + 'The practice name stays hidden from this doctor until they finish onboarding, which includes the ID check. If the practice approves them before that, they are told a practice wants to interview them, without the name, and you are emailed to arrange it.\n\n'
+      + 'The doctor has been told the practice name and its website (we reveal the practice to a doctor we match).\n\n'
       + 'Application: ' + done.application.id + '\nMatched by: ' + (match.created_by || 'unknown')
     );
   } catch (e) {}
@@ -52339,7 +52333,11 @@ async function offappAfterAccept(match, jobRow, practiceRow, done) {
       var setUrl = (done.accountCreated || needsPassword) ? await offappMintPasswordSetupUrl(done.userId, match.doctor_email) : '';
       var parts = offappMatches.buildAcceptEmail({
         doctorName: match.doctor_name,
-        headline: offappHeadline(jobRow, practiceRow),
+        headline: (function () {
+          var dp = offappDoctorPractice(jobRow, practiceRow);
+          var hl = offappHeadline(jobRow, practiceRow);
+          return dp.name ? dp.name + ' (' + hl + ')' : hl;
+        })(),
         accountCreated: done.accountCreated,
         needsPassword: needsPassword,
         cvOnFile: hasCv,
@@ -52349,14 +52347,8 @@ async function offappAfterAccept(match, jobRow, practiceRow, done) {
         // when we already hold one.
         cvUrl: hasCv ? '' : offappMatches.buildMatchLink(APP_BASE_URL, match.token)
       });
-      var realNames = offappRealNames(jobRow, practiceRow);
       var html = buildCareerEmailHtml({ title: parts.title, bodyHtml: parts.bodyHtml, ctaText: parts.ctaText, ctaUrl: parts.ctaUrl, footer: parts.footer });
-      var hay = (parts.subject + '\n' + parts.text + '\n' + html).toLowerCase();
-      if (realNames.some(function (n) { return hay.indexOf(n.toLowerCase()) !== -1; })) {
-        console.error('[offapp-match] accept confirmation NOT sent: a practice name survived the mask for match', match.id);
-      } else {
-        await sendEmail({ to: match.doctor_email, subject: parts.subject, html: html, text: parts.text, replyTo: OFFAPP_OPS_EMAIL });
-      }
+      await sendEmail({ to: match.doctor_email, subject: parts.subject, html: html, text: parts.text, replyTo: OFFAPP_OPS_EMAIL });
     } catch (e) { console.warn('[offapp-match] accept confirmation email failed (ignored):', e && e.message); }
   }
 }
@@ -58914,7 +58906,10 @@ async function handleApi(req, res, pathname) {
   // Reached from pages/practice-match.html. No session, no account. Every miss
   // (no token, malformed, unknown) answers the SAME 404 so a near-miss token
   // can never be told apart from a wrong one. Never returns the doctor's email
-  // or phone, and never the real practice name (see offappPublicJob).
+  // or phone. The practice NAME and WEBSITE are returned for the practice this
+  // doctor was matched to (owner 2026-12-18), and only while the link is live
+  // (waiting for an answer, or accepted): an expired, declined, cancelled,
+  // ended or filled link names nothing. Never the address or contact details.
   if (pathname === '/api/public/practice-match' && req.method === 'GET') {
     const pmIp = getClientIp(req);
     const pmAllowed = await checkRateLimitWindow('practice-match-ip:' + pmIp, 60, 60 * 60 * 1000);
@@ -58960,6 +58955,11 @@ async function handleApi(req, res, pathname) {
       } catch (e) { pmEnded = false; }
     }
     if (pmEnded) { pmStatus = 'ended'; pmCvOnFile = false; pmJob = null; }
+    let pmPractice = null;
+    if (pmJob && (pmStatus === 'sent' || pmStatus === 'accepted')) {
+      const pmDp = offappDoctorPractice(pmCtx.job, pmCtx.practice);
+      if (pmDp.name) pmPractice = { name: pmDp.name, website: pmDp.website || '' };
+    }
 
     sendJson(res, 200, {
       ok: true,
@@ -58970,7 +58970,8 @@ async function handleApi(req, res, pathname) {
         expiresAt: pmRow.expires_at || null,
         cvOnFile: pmCvOnFile
       },
-      job: pmJob
+      job: pmJob,
+      practice: pmPractice
     }, { 'Cache-Control': 'no-store' });
     return;
   }
@@ -60674,7 +60675,7 @@ async function handleApi(req, res, pathname) {
         // A doctor who came in through an off-app practice match and has not
         // been through the app: plain words, no app link, no "RSO".
         let tdOffapp = false;
-        try { tdOffapp = await gpPracticeNameHeld(tdGpUserId); } catch (e) { tdOffapp = false; }
+        try { tdOffapp = await gpIsUnverifiedOffappDoctor(tdGpUserId); } catch (e) { tdOffapp = false; }
         if (tdOffapp) {
           tdBody = 'Thank you for putting yourself forward. The practice has decided to go with another doctor this time. That is no reflection on you. We are still looking for the right practice for you and will be in touch as soon as we have one. If you have any questions, just reply to this email.';
           await sendGpNotificationEmail(tdGpUserId, tdTitle + ', GP Link', tdTitle, tdBody, '', '', 'Questions? Reply to this email or message us on WhatsApp at +61 494 391 968.', { noCta: true }).catch(() => {});
@@ -92397,16 +92398,17 @@ Return ONLY valid JSON with no markdown formatting:
       }
     }
 
-    // The note is typed freely by staff; the practice name must not ride out
-    // to the doctor inside it.
-    var omAllNames = [];
-    omIn.roleIds.forEach(function (rid) { omAllNames = omAllNames.concat(offappRealNames(omJobCtx[rid].job, omJobCtx[rid].practice)); });
-    // ...whichever practice it is: every name we hold, not just the ticked
-    // ones, plus the ticked practices' websites and phone numbers.
-    var omEveryName = omAllNames;
-    try { omEveryName = omAllNames.concat(await offappAllPracticeNames()); } catch (e) { omEveryName = omAllNames; }
+    // The note is typed freely by staff. They may name the practices they
+    // TICKED (the doctor is told those anyway, owner 2026-12-18). Any OTHER
+    // practice we hold is still removed, and so is a practice phone number.
+    var omTickedNames = [];
+    omIn.roleIds.forEach(function (rid) { omTickedNames = omTickedNames.concat(offappRealNames(omJobCtx[rid].job, omJobCtx[rid].practice)); });
+    var omTickedKey = {};
+    omTickedNames.forEach(function (n) { omTickedKey[String(n).trim().toLowerCase()] = true; });
+    var omEveryName = [];
+    try { omEveryName = (await offappAllPracticeNames()).filter(function (n) { return !omTickedKey[String(n).trim().toLowerCase()]; }); } catch (e) { omEveryName = []; }
     var omContacts = offappPracticeContacts(omIn.roleIds.map(function (rid) { return omJobCtx[rid]; }));
-    var omNote = offappMatches.scrubContacts(offappMatches.scrubNames(omIn.note, omEveryName), omContacts.domains, omContacts.phones);
+    var omNote = offappMatches.scrubContacts(offappMatches.scrubNames(omIn.note, omEveryName), [], omContacts.phones);
     var omNoteScrubbed = omNote !== omIn.note;
     // Variants the exact scrub cannot catch ("Kookaburra Medical", "the
     // Kookaburra clinic"): never rewritten, staff are warned instead. The
@@ -92485,22 +92487,19 @@ Return ONLY valid JSON with no markdown formatting:
         }
       }
     }
-    // WhatsApp: one message, for the first match only (the template carries
-    // one practice and one link).
-    var omWhatsapp = { sent: false, reason: 'not_requested' };
+    // WhatsApp: one message PER practice (the template carries one practice
+    // and one link). Each row that went out is stamped by the sender.
+    var omWhatsapp = { sent: false, reason: 'not_requested', sent_count: 0, total: omRows.length, results: [] };
     if (omIn.sendWhatsapp) {
-      omWhatsapp = await offappSendInviteWhatsApp(omDoctor, omRows[0], omJobCtx);
-      if (omWhatsapp.sent) {
-        var omWaAt = atsNowIso();
-        var omWaStamped = await offappPatchWhere(omRows[0].id, { whatsapp_sent_at: omWaAt });
-        if (omWaStamped) omRows[0] = omWaStamped; else omRows[0].whatsapp_sent_at = omWaAt;
-      }
+      omWhatsapp = await offappSendInviteWhatsAppAll(omDoctor, omRows, omJobCtx);
+      var omWaAt = atsNowIso();
+      omWhatsapp.results.forEach(function (wr, wi) { if (wr.sent && omRows[wi] && !omRows[wi].whatsapp_sent_at) omRows[wi].whatsapp_sent_at = omWaAt; });
     }
 
     var omViews = omRows.map(function (r) { return Object.assign(offappStaffView(r, omJobCtx), { reused: !!omReused[r.id] }); });
     var omShareText = offappMatches.buildShareText({
       doctorName: omDoctor.name,
-      items: omViews.map(function (v) { return { headline: v.masked_title, link: v.link }; }),
+      items: omViews.map(function (v) { return { headline: v.masked_title, practiceName: v.practice, link: v.link }; }),
       expiresAt: omRows.map(function (r) { return r.expires_at; }).filter(Boolean).sort()[0] || ''
     });
     try {
@@ -92512,7 +92511,7 @@ Return ONLY valid JSON with no markdown formatting:
     sendJson(res, 200, {
       ok: true, doctor: omDoctor, matches: omViews, email: omEmail, whatsapp: omWhatsapp, share_text: omShareText,
       note_scrubbed: omNoteScrubbed,
-      warnings: (omNoteScrubbed ? ['We removed a practice name or contact detail from your note, so the doctor will not see it.'] : [])
+      warnings: (omNoteScrubbed ? ['We removed another practice\'s name or a phone number from your note, so the doctor will not see it.'] : [])
         .concat(omNoteMentions.length ? ['Your note may mention a practice ("' + omNoteMentions.slice(0, 3).join('", "') + '"). Please check it before you send the link.'] : [])
     });
     return;
@@ -92548,8 +92547,8 @@ Return ONLY valid JSON with no markdown formatting:
     var bodyOA; try { bodyOA = await readJsonBody(req); } catch (e) { sendJson(res, 400, { ok: false, code: 'invalid', message: 'Invalid body.' }); return; }
     var oaId = String((bodyOA && bodyOA.id) || '').trim();
     var oaAction = String((bodyOA && bodyOA.action) || '').trim().toLowerCase();
-    if (!oaId || ['cancel', 'resend', 'extend'].indexOf(oaAction) === -1) {
-      sendJson(res, 400, { ok: false, code: 'invalid', message: 'id and an action (cancel, resend or extend) are required.' });
+    if (!oaId || ['cancel', 'resend', 'extend', 'whatsapp'].indexOf(oaAction) === -1) {
+      sendJson(res, 400, { ok: false, code: 'invalid', message: 'id and an action (cancel, resend, extend or whatsapp) are required.' });
       return;
     }
     var oaRow = await offappFindById(oaId);
@@ -92562,6 +92561,7 @@ Return ONLY valid JSON with no markdown formatting:
     var oaJobCtx = await offappLoadJobContext([oaRow.career_role_id]);
     var oaSentOnly = function (r) { return r.status === 'sent'; };
     var oaEmail = { sent: false, reason: 'not_requested' };
+    var oaWhatsapp = { sent: false, reason: 'not_requested' };
     var oaUpdated = null;
     var oaFreshExpiry = offappMatches.expiryIso(Date.now(), offappMatches.windowDays(process.env));
 
@@ -92569,6 +92569,26 @@ Return ONLY valid JSON with no markdown formatting:
       oaUpdated = await offappPatchWhere(oaRow.id, { status: 'cancelled' }, 'status=eq.sent', oaSentOnly);
     } else if (oaAction === 'extend') {
       oaUpdated = await offappPatchWhere(oaRow.id, { expires_at: oaFreshExpiry }, 'status=eq.sent', oaSentOnly);
+    } else if (oaAction === 'whatsapp') {
+      // WhatsApp only, for ONE practice, no email. The link must still be
+      // open (not timed out) and the job still open.
+      var oaWCtx = oaJobCtx[String(oaRow.career_role_id)];
+      if (oaStatus !== 'sent') { sendJson(res, 409, { ok: false, code: 'not_open', status: oaStatus, message: 'This link has timed out. Give it more time first, then send the WhatsApp.' }); return; }
+      if (!oaWCtx || !offappRoleIsOpen(oaWCtx.job)) { sendJson(res, 422, { ok: false, code: 'role_not_open', career_role_id: oaRow.career_role_id, message: 'This job is not open any more, so nothing was sent.' }); return; }
+      var oaPhoneCheck = offappMatches.normaliseDoctorPhone(oaRow.doctor_phone || '');
+      if (!String(oaRow.doctor_phone || '').trim() || !oaPhoneCheck.ok) {
+        sendJson(res, 422, { ok: false, code: !String(oaRow.doctor_phone || '').trim() ? 'no_phone' : (oaPhoneCheck.reason === 'no_country_code' ? 'no_country_code' : 'bad_phone'),
+          message: !String(oaRow.doctor_phone || '').trim() ? 'There is no phone number on this match, so WhatsApp cannot be sent.'
+            : (oaPhoneCheck.reason === 'no_country_code' ? 'WhatsApp not sent: add the country code to the phone number (for example +44...).' : 'WhatsApp not sent: the phone number does not look right.') });
+        return;
+      }
+      oaWhatsapp = await offappSendInviteWhatsApp({ name: oaRow.doctor_name, phone: oaRow.doctor_phone }, oaRow, oaJobCtx);
+      oaUpdated = oaRow;
+      if (oaWhatsapp.sent) {
+        var oaWaAt = atsNowIso();
+        var oaWaStamped = await offappPatchWhere(oaRow.id, { whatsapp_sent_at: oaWaAt });
+        if (oaWaStamped) oaUpdated = oaWaStamped; else oaUpdated = Object.assign({}, oaRow, { whatsapp_sent_at: oaWaAt });
+      }
     } else {
       var oaCtx = oaJobCtx[String(oaRow.career_role_id)];
       if (!oaCtx || !offappRoleIsOpen(oaCtx.job)) {
@@ -92586,6 +92606,16 @@ Return ONLY valid JSON with no markdown formatting:
           var oaStamped = await offappPatchWhere(oaUpdated.id, { email_sent_at: oaStampAt });
           if (oaStamped) oaUpdated = oaStamped; else oaUpdated.email_sent_at = oaStampAt;
         }
+        // Resend goes back out on WhatsApp too when this practice was sent
+        // there before (staff chose that channel). Fail-soft.
+        if (oaUpdated.whatsapp_sent_at && String(oaUpdated.doctor_phone || '').trim()) {
+          oaWhatsapp = await offappSendInviteWhatsApp({ name: oaUpdated.doctor_name, phone: oaUpdated.doctor_phone }, oaUpdated, oaJobCtx);
+          if (oaWhatsapp.sent) {
+            var oaReWaAt = atsNowIso();
+            var oaReWa = await offappPatchWhere(oaUpdated.id, { whatsapp_sent_at: oaReWaAt });
+            if (oaReWa) oaUpdated = oaReWa; else oaUpdated.whatsapp_sent_at = oaReWaAt;
+          }
+        }
       }
     }
     if (!oaUpdated) {
@@ -92593,8 +92623,8 @@ Return ONLY valid JSON with no markdown formatting:
       sendJson(res, 409, { ok: false, code: 'not_open', message: 'This match changed while you were working on it. Refresh and try again.' });
       return;
     }
-    try { await logAdminAction(req, ctxOA, 'offapp_match_' + oaAction, { targetType: 'offapp_match', targetId: oaRow.id, detail: { doctor_email: oaRow.doctor_email, career_role_id: oaRow.career_role_id, email: oaEmail } }); } catch (e) {}
-    sendJson(res, 200, { ok: true, match: offappStaffView(oaUpdated, oaJobCtx), email: oaEmail });
+    try { await logAdminAction(req, ctxOA, 'offapp_match_' + oaAction, { targetType: 'offapp_match', targetId: oaRow.id, detail: { doctor_email: oaRow.doctor_email, career_role_id: oaRow.career_role_id, email: oaEmail, whatsapp: oaWhatsapp } }); } catch (e) {}
+    sendJson(res, 200, { ok: true, match: offappStaffView(oaUpdated, oaJobCtx), email: oaEmail, whatsapp: oaWhatsapp });
     return;
   }
 

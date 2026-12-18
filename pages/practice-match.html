@@ -93,6 +93,10 @@
     background:rgba(255,255,255,.09);border-radius:0 12px 12px 0;}
   .pm-note p{font-size:15px;line-height:1.55;color:#fff;white-space:pre-line;}
   .pm-note cite{display:block;margin-top:8px;font-style:normal;font-size:12.5px;font-weight:650;color:rgba(255,255,255,.78);}
+  .pm-practice-sub{margin:-2px 0 6px;font-size:15px;font-weight:600;color:var(--mut,#52627a);line-height:1.4;}
+  .pm-practice-site{margin:10px 0 2px;}
+  .pm-practice-site a{display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:0 2px;font-size:15px;font-weight:650;color:#1668e3;text-decoration:underline;text-underline-offset:3px;}
+  .pm-practice-site a:focus-visible{outline:3px solid #93b4ff;outline-offset:3px;border-radius:6px;}
   .pm-held{display:inline-flex;align-items:center;gap:8px;margin-top:16px;padding:8px 13px;border-radius:999px;
     background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.28);font-size:13.5px;font-weight:650;color:#fff;}
 
@@ -294,9 +298,16 @@
       <div class="job-content" id="jobContent">
         <img class="job-hero-img" id="jobHeroImg" hidden alt="">
         <h2 class="job-title" id="jobTitle"></h2>
+        <p class="pm-practice-sub" id="pmPracticeSub" hidden></p>
         <p class="job-meta-line" id="jobMeta"></p>
+        <p class="pm-practice-site" id="pmPracticeSite" hidden>
+          <a id="pmPracticeSiteLink" target="_blank" rel="noopener noreferrer">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6"/><path d="M10 14 21 3"/></svg>
+            <span>Visit the practice website</span>
+          </a>
+        </p>
 
-        <p class="pm-hidden-name">
+        <p class="pm-hidden-name" id="pmHiddenName">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
           <span>The practice name is shared once you are introduced. Everything else here is the real role.</span>
         </p>
@@ -701,8 +712,24 @@
     return "<svg " + A + '><circle cx="12" cy="12" r="4"/></svg>';
   }
 
-  function renderJob(job) {
-    titleEl.textContent = job.title || "GP role";
+  // Owner 2026-12-18: a doctor we match is told the practice name and website.
+  // `practice` is null when the server did not name it; then the masked title
+  // stays the heading, exactly as before. textContent only; http(s) links only.
+  function renderJob(job, practice) {
+    var pName = practice && typeof practice.name === "string" ? practice.name.trim().slice(0, 160) : "";
+    var pSite = practice && typeof practice.website === "string" ? practice.website.trim() : "";
+    if (!/^https?:\/\/[^\s<>"']+$/i.test(pSite) || pSite.length > 300) pSite = "";
+    var subEl = document.getElementById("pmPracticeSub");
+    var siteEl = document.getElementById("pmPracticeSite");
+    var siteLink = document.getElementById("pmPracticeSiteLink");
+    var hiddenNameEl = document.getElementById("pmHiddenName");
+    titleEl.textContent = pName || job.title || "GP role";
+    if (subEl) { subEl.textContent = pName ? (job.title || "") : ""; subEl.hidden = !(pName && job.title); }
+    if (hiddenNameEl) hiddenNameEl.hidden = !!pName;
+    if (siteEl && siteLink) {
+      if (pName && pSite) { siteLink.setAttribute("href", pSite); siteEl.hidden = false; }
+      else { siteLink.removeAttribute("href"); siteEl.hidden = true; }
+    }
 
     // Only ever an http(s) or same-origin image; anything else is dropped.
     var heroUrl = String(job.header_image_url || "").trim();
@@ -1007,7 +1034,7 @@
         if (status === "sent") {
           if (!data.job || typeof data.job !== "object") { showState("error"); return; }
           renderIntro(data.match);
-          renderJob(data.job);
+          renderJob(data.job, data.practice && typeof data.practice === "object" ? data.practice : null);
           showOffer();
           return;
         }

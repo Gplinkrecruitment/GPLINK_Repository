@@ -149,9 +149,26 @@ describe('status labels', () => {
 describe('row actions per status', () => {
   const ALL = ['copy', 'resend', 'extend', 'cancel'];
   it('a waiting or timed-out link can be copied, re-sent, extended and cancelled', () => {
-    expect(Array.from(O.rowActions(match(), NOW))).toEqual(ALL);
-    expect(Array.from(O.rowActions(match({ first_viewed_at: PAST }), NOW))).toEqual(ALL);
+    const sentWa = { whatsapp_sent_at: '2026-12-13T10:00:06Z' };
+    expect(Array.from(O.rowActions(match(sentWa), NOW))).toEqual(ALL);
+    expect(Array.from(O.rowActions(match({ first_viewed_at: PAST, ...sentWa }), NOW))).toEqual(ALL);
     expect(Array.from(O.rowActions(match({ status: 'expired' }), NOW))).toEqual(ALL);
+  });
+
+  it('"Send WhatsApp" shows only on an open link, with a phone, that has not gone out on WhatsApp', () => {
+    const WITH_WA = ['copy', 'whatsapp', 'resend', 'extend', 'cancel'];
+    expect(Array.from(O.rowActions(match(), NOW))).toEqual(WITH_WA);
+    expect(Array.from(O.rowActions(match({ first_viewed_at: PAST }), NOW))).toEqual(WITH_WA);
+    expect(O.matchRowHtml(match(), null, NOW)).toContain('data-offapp-act="whatsapp" data-id="m1"');
+    expect(O.matchRowHtml(match(), null, NOW)).toContain('>Send WhatsApp<');
+    // Already sent, no phone, or timed out: no button.
+    expect(Array.from(O.rowActions(match({ whatsapp_sent_at: '2026-12-13T10:00:06Z' }), NOW))).toEqual(ALL);
+    expect(Array.from(O.rowActions(match({ doctor_phone: '' }), NOW))).toEqual(ALL);
+    expect(Array.from(O.rowActions(match({ doctor_phone: null }), NOW))).toEqual(ALL);
+    expect(Array.from(O.rowActions(match({ status: 'expired' }), NOW))).toEqual(ALL);
+    expect(O.matchRowHtml(match({ status: 'accepted' }), null, NOW)).not.toContain('Send WhatsApp');
+    // The click is wired to the row action.
+    expect(offappSrc).toContain("if (act === 'copy' || act === 'whatsapp' || act === 'resend' || act === 'extend' || act === 'cancel') { onRowAction(act, id, hit); return; }");
   });
 
   it('accepted, declined and cancelled rows get no buttons', () => {
@@ -374,7 +391,7 @@ describe('modal', () => {
     expect(html).not.toContain('enq-1');
   });
 
-  it('result: one row per practice with the link and Copy link, the WhatsApp message, and the hidden-name note', () => {
+  it('result: one row per practice with the link and Copy link, the WhatsApp message, and the note that the doctor sees the name', () => {
     const html = O.modalResultHtml({
       ok: true, doctor: { name: 'Dr Amina Khan' },
       matches: [
@@ -393,17 +410,28 @@ describe('modal', () => {
     expect(html).toContain('WhatsApp not sent: no phone number for this doctor');
     expect(html).toContain('Copy WhatsApp message');
     expect(html).toContain('Hi Amina,\nTwo practices for you.');
-    expect(html).toContain('The doctor sees the practice with the name hidden until they are introduced.');
+    expect(html).toContain('The doctor sees each practice by name, with a link to its website.');
+    expect(html).not.toMatch(/name hidden/i);
   });
 
-  it('result screen: says WhatsApp covered only the first practice, and shows a note-scrub warning', () => {
-    const two = [{ id: 'a', practice: 'P1', role: 'GP', link: 'https://x/a' }, { id: 'b', practice: 'P2', role: 'GP', link: 'https://x/b' }];
-    const html = O.modalResultHtml({ matches: two, email: { sent: true }, whatsapp: { sent: true }, warnings: ['We removed a practice name or contact detail from your note, so the doctor will not see it.'] }, { send_email: true, send_whatsapp: true });
-    expect(html).toContain('WhatsApp sent for the first practice; the email has all of them');
-    expect(html).toContain('We removed a practice name or contact detail from your note');
-    const one = O.modalResultHtml({ matches: [two[0]], email: { sent: true }, whatsapp: { sent: true } }, { send_email: true, send_whatsapp: true });
+  it('result screen: says how many practices went out on WhatsApp, with a plain reason for any that did not', () => {
+    const three = [{ id: 'a', practice: 'P1', role: 'GP', link: 'https://x/a' }, { id: 'b', practice: 'P2', role: 'GP', link: 'https://x/b' }, { id: 'c', practice: 'P3', role: 'GP', link: 'https://x/c' }];
+    const sentOpts = { send_email: true, send_whatsapp: true };
+    const warn = "We removed another practice's name or a phone number from your note, so the doctor will not see it.";
+    const all = O.modalResultHtml({ matches: three, email: { sent: true }, whatsapp: { sent: true, sent_count: 3, total: 3, results: [] }, warnings: [warn] }, sentOpts);
+    expect(all).toContain('WhatsApp sent for all 3 practices');
+    expect(all).toContain('We removed another practice&#39;s name');
+    expect(all).not.toContain('first practice');
+    const some = O.modalResultHtml({ matches: three, email: { sent: true }, whatsapp: { sent: false, sent_count: 2, total: 3, reason: 'rate_limited', results: [] } }, sentOpts);
+    expect(some).toContain('WhatsApp sent for 2 of 3 practices');
+    expect(some).toContain('too many messages just now');
+    expect(some).toContain('Send WhatsApp');
+    const none = O.modalResultHtml({ matches: three, email: { sent: true }, whatsapp: { sent: false, sent_count: 0, total: 3, reason: 'no_country_code', results: [] } }, sentOpts);
+    expect(none).toContain('WhatsApp not sent: add the country code');
+    const one = O.modalResultHtml({ matches: [three[0]], email: { sent: true }, whatsapp: { sent: true, sent_count: 1, total: 1 } }, sentOpts);
     expect(one).toContain('WhatsApp sent ✓');
-    expect(one).not.toContain('first practice');
+    expect(one).not.toContain('practices');
+    expect(offappSrc).not.toContain("first practice");
   });
 
   it('panel: uses the server\'s true totals and says when the list is capped', () => {
@@ -639,7 +667,7 @@ describe('listeners are wired once', () => {
 
 describe('dashboard wiring', () => {
   it('loads the new script with its buster, after shared and before the modules that call it', () => {
-    const tag = '<script src="/js/ceo-ats-offapp.js?v=20261218a"></script>';
+    const tag = '<script src="/js/ceo-ats-offapp.js?v=20261218b"></script>';
     expect(ceoHtml).toContain(tag);
     expect((ceoHtml.match(/\/js\/ceo-ats-offapp\.js/g) || []).length).toBe(1);
     const at = ceoHtml.indexOf(tag);

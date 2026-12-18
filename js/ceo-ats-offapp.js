@@ -5,7 +5,7 @@
  *
  * Staff match a doctor who has NO app account (usually a lead from the ads) to
  * up to five open jobs. The server makes one private link per practice; the
- * doctor opens a name-hidden practice page and taps Accept or Not for me. On
+ * doctor opens the practice page (name and website shown) and taps Accept or Not for me. On
  * Accept the server creates their account and they join the normal pipeline.
  *
  * Three surfaces, all drawn here:
@@ -110,7 +110,14 @@
   // can be copied / re-sent / extended / cancelled.
   function rowActions(m, nowMs) {
     var k = statusInfo(m, nowMs).key;
-    if (k === 'sent' || k === 'opened' || k === 'expired') return ['copy', 'resend', 'extend', 'cancel'];
+    // "Send WhatsApp" only while the link is still open, the doctor has a
+    // phone on the match, and this practice has not gone out on WhatsApp yet.
+    if (k === 'sent' || k === 'opened') {
+      return (m && !m.whatsapp_sent_at && str(m.doctor_phone))
+        ? ['copy', 'whatsapp', 'resend', 'extend', 'cancel']
+        : ['copy', 'resend', 'extend', 'cancel'];
+    }
+    if (k === 'expired') return ['copy', 'resend', 'extend', 'cancel'];
     return [];
   }
 
@@ -218,7 +225,6 @@
     invalid_phone: 'the phone number doesn’t look right',
     bad_phone: 'the phone number does not look right',
     no_country_code: 'add the country code to the phone number (for example +44…)',
-    blocked_practice_name: 'a practice name was found in the message, so it was held back. Check the note and try again',
     email_not_configured: 'email isn’t set up yet',
     whatsapp_not_configured: 'WhatsApp isn’t set up yet',
     nothing_to_send: 'there was nothing to send',
@@ -243,6 +249,18 @@
     if (res.sent) return { ok: true, text: label + ' sent ✓' };
     var why = reasonText(res.reason) || (attempted ? 'something went wrong' : 'you chose not to send one');
     return { ok: false, text: label + ' not sent: ' + why };
+  }
+
+  // The server sends one WhatsApp per practice and reports each one.
+  function whatsappLine(res, howMany, attempted) {
+    res = res || {};
+    var total = Number(res.total || howMany || 0);
+    var count = Number(res.sent_count != null ? res.sent_count : (res.sent ? total : 0));
+    if (total <= 1) return channelLine('WhatsApp', res, attempted);
+    if (count >= total) return { ok: true, text: 'WhatsApp sent for all ' + total + ' practices ✓' };
+    var why = reasonText(res.reason) || (attempted ? 'something went wrong' : 'you chose not to send one');
+    if (count > 0) return { ok: false, text: 'WhatsApp sent for ' + count + ' of ' + total + ' practices. The rest were not sent: ' + why + '. Use "Send WhatsApp" on those rows.' };
+    return { ok: false, text: 'WhatsApp not sent: ' + why };
   }
 
   /* =====================================================================
@@ -356,10 +374,8 @@
     var matches = res.matches || [];
     var lines = [channelLine('Email', res.email, !!sent.send_email)];
     if (sent.send_whatsapp || (res.whatsapp && res.whatsapp.sent)) {
-      var waLine = channelLine('WhatsApp', res.whatsapp, !!sent.send_whatsapp);
-      // The WhatsApp template carries ONE practice: say so when several were ticked.
-      if (waLine.ok && matches.length > 1) waLine = { ok: true, text: 'WhatsApp sent for the first practice; the email has all of them' };
-      lines.push(waLine);
+      // One WhatsApp per practice: say how many went, and why any did not.
+      lines.push(whatsappLine(res.whatsapp, matches.length, !!sent.send_whatsapp));
     }
     var warns = (res.warnings && res.warnings.length) ? res.warnings : [];
     return '<div class="ats-modal-wrap" id="atsOffappModal">' +
@@ -379,7 +395,7 @@
                 '<pre class="ats-offapp-share-text">' + A.esc(res.share_text) + '</pre>' +
               '</div>'
             : '') +
-          '<div class="ats-offapp-hint">The doctor sees the practice with the name hidden until they are introduced.</div>' +
+          '<div class="ats-offapp-hint">The doctor sees each practice by name, with a link to its website.</div>' +
         '</div>' +
         '<div class="ats-modal-foot">' +
           '<button type="button" class="ats-btn ats-btn-primary" data-offapp-act="close">Done</button>' +
@@ -395,7 +411,7 @@
     return '<span class="ats-pill ' + A.escAttr(s.cls) + '">' + A.esc(s.label) + '</span>' +
       (s.detail ? '<div class="ats-offapp-sub">' + A.esc(s.detail) + '</div>' : '') + cvTagHtml(m);
   }
-  var ACTION_LABELS = { copy: 'Copy link', resend: 'Resend email', extend: 'Give more time', cancel: 'Cancel' };
+  var ACTION_LABELS = { copy: 'Copy link', whatsapp: 'Send WhatsApp', resend: 'Resend email', extend: 'Give more time', cancel: 'Cancel' };
   function rowActionsHtml(m, busyId, nowMs) {
     var info = statusInfo(m, nowMs);
     if (info.key === 'accepted') return '<span class="ats-offapp-sub">Now in Candidates. Submit to practice from their card.</span>';
@@ -513,7 +529,7 @@
       '<div class="ats-offapp-lead" data-offapp-lead="' + A.escAttr(lead.id) + '">' +
         leadMatchesHtml(Object.prototype.hasOwnProperty.call(leadCache, String(lead.id)) ? leadCache[String(lead.id)] : null) +
       '</div>' +
-      '<div class="lead-drawer-note">Sends this doctor a private link to a practice, with the practice name hidden. No app account needed.</div>' +
+      '<div class="lead-drawer-note">Sends this doctor a private link to a practice, showing its name and website. No app account needed.</div>' +
     '</div>';
   }
 
@@ -705,7 +721,11 @@
       }
       if (act === 'resend') {
         var line = channelLine('Email', d.email, true);
-        A.toast(line.ok ? 'Email sent again ✓' : line.text, line.ok ? undefined : 'error');
+        var alsoWa = d.whatsapp && d.whatsapp.sent ? ' WhatsApp sent again too ✓' : '';
+        A.toast(line.ok ? 'Email sent again ✓' + alsoWa : line.text, line.ok ? undefined : 'error');
+      } else if (act === 'whatsapp') {
+        var waOne = channelLine('WhatsApp', d.whatsapp, true);
+        A.toast(waOne.ok ? 'WhatsApp sent ✓' : waOne.text, waOne.ok ? undefined : 'error');
       } else if (act === 'extend') {
         var until = d.match && d.match.expires_at ? fmtExpiryDate(d.match.expires_at) : '';
         A.toast(until ? 'More time given. Held until ' + until : 'More time given');
@@ -921,7 +941,7 @@
     if (act === 'copy-share') { copyText(modal.result && modal.result.share_text, 'WhatsApp message copied'); return; }
     if (act === 'toggle') { panel.collapsed = !panel.collapsed; writeCollapsed(panel.collapsed); paintPanels(); return; }
     if (act === 'filter') { panel.filter = id || 'all'; paintPanels(); return; }
-    if (act === 'copy' || act === 'resend' || act === 'extend' || act === 'cancel') { onRowAction(act, id, hit); return; }
+    if (act === 'copy' || act === 'whatsapp' || act === 'resend' || act === 'extend' || act === 'cancel') { onRowAction(act, id, hit); return; }
   }
   function onDocInput(e) {
     var t = e.target;

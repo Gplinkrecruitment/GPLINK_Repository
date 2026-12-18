@@ -403,7 +403,7 @@ describe('named headline everywhere + Under Review after applying', () => {
 
 // Owner rule 2026-12-12 (the ID check can never be skipped) applied to doctors
 // who came in through an off-app practice match (2026-12-18).
-describe('server: practice approval never names the practice to an un-ID\'d off-app doctor', () => {
+describe('server: what a doctor is told about a practice (hold withdrawn 2026-12-18; the call sites remain)', () => {
   it('the hold is narrow: an off-app match account that has not finished onboarding', () => {
     const fn = between(server, 'async function gpIsUnverifiedOffappDoctor(userId)', 'async function revealHeldApplicationsAfterOnboarding');
     expect(fn).toContain('if ((await gpHasCompletedOnboardingById(uid)) && (await gpIdCheckDone(uid))) return false;');
@@ -457,25 +457,31 @@ describe('server: practice approval never names the practice to an un-ID\'d off-
     expect(server).toContain("{ noCta: true }).catch(() => {});");
     expect(server).toContain("if (pmEnded) { pmStatus = 'ended'; pmCvOnFile = false; pmJob = null; }");
   });
-  it('approval is recorded but the reveal is held, and released when onboarding completes', () => {
+  // Owner 2026-12-18: "make sure practice name and website is revealed to any
+  // doctor we match". The hold on an off-app doctor's matched practice is gone.
+  it('the name hold is withdrawn: nothing is held from a matched doctor at any stage', () => {
+    const held = between(server, 'async function gpPracticeNameHeld(userId)', 'async function gpMayBeToldPracticeName');
+    expect(held).toContain('return false;');
+    expect(held).not.toContain('gpIsUnverifiedOffappDoctor');
     const reveal = between(server, 'async function revealApplicationAndEnsureOffer(appId, ctx, opts)', '// findInterviewForApplication (Supabase branch)');
-    expect(reveal).toContain('if (rvUid && (await gpIsUnverifiedOffappDoctor(rvUid))) { revealHeld = true; delete patchBody.revealed; }');
+    expect(reveal).not.toContain('delete patchBody.revealed');
+    expect(reveal).toContain('var revealHeld = false;');
     expect(reveal).toContain("return { status: 'ok', offer: offer, revealHeld: revealHeld };");
+    // An off-app yes is stored like a Matching-board match: revealed from the start.
+    const accept = between(server, 'async function offappAcceptMatch(', 'async function offappAfterAccept(');
+    expect(accept).toContain("origin: 'ai_matched', revealed: true");
+    // The job board for roles a doctor was NOT matched to is still gated by the ID check.
+    expect(server).toContain('async function gpNamedTierUnlocked(');
     const release = between(server, 'async function revealHeldApplicationsAfterOnboarding(userId)', "// The clinic's own website first");
     expect(release).toContain("'&practice_submission_status=eq.client_approved&revealed=is.false'");
     expect(server).toContain('try { await revealHeldApplicationsAfterOnboarding(userId); } catch (e) {}');
   });
-  it('the doctor gets a name-free notice (email only) and staff are told to arrange it', () => {
-    const invite = between(server, 'async function maybeSendInterviewBookingInvite(applicationId)', 'async function sendHeldRevealInterviewNotice');
-    expect(invite).toContain('return sendHeldRevealInterviewNotice(id, ctx);');
-    const notice = between(server, 'async function sendHeldRevealInterviewNotice(applicationId, ctx)', '// G6: congratulate the GP');
-    const doctorCopy = notice.slice(0, notice.indexOf('var hrPractice'));
-    expect(doctorCopy).not.toContain('practiceName');
-    expect(doctorCopy).toContain('quick ID check');
-    expect(doctorCopy).not.toContain('\u2014');
-    expect(doctorCopy).not.toContain('sendInterviewWhatsappTemplate');
-    expect(notice).toContain('claimApplicationBookingInviteStamp(id, stampIso)'); // still one-shot
-    expect(notice).toContain('WITHOUT naming the practice');
+  it('on approval the off-app doctor gets the normal congratulations; the name-free notice and its staff email are gone', () => {
+    expect(server).not.toContain('sendHeldRevealInterviewNotice');
+    expect(server).not.toContain('WITHOUT naming the practice');
+    const invite = between(server, 'async function maybeSendInterviewBookingInvite(applicationId)', '// G6: congratulate the GP');
+    expect(invite).not.toContain('gpIsUnverifiedOffappDoctor');
+    expect(invite).toContain("return { ok: false, skipped: 'not_revealed' };");
   });
   it('a staff-booked interview confirmation says "the practice" and carries no shared calendar file for that doctor', () => {
     expect(server).toContain("var gpPracticeName = gpToldPractice ? (appCtx.practiceName || 'the practice') : 'the practice';");

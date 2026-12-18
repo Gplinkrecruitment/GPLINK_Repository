@@ -61,7 +61,7 @@ const db = {
     role(106), role(107), role(108), role(109), role(110), role(111)
   ],
   practices: [
-    { id: 'prac-1', name: REAL_PRACTICE },
+    { id: 'prac-1', name: REAL_PRACTICE, website: 'https://kookaburra.example.au/', phone: '0243 000 111', contact_email: 'reception@kookaburra.example.au', contact_name: 'Pat Manager' },
     { id: 'prac-2', name: REAL_PRACTICE_2 }
   ],
   site_enquiries: [
@@ -298,12 +298,24 @@ const matchRow = (id) => db.offapp_matches.find((r) => r.id === id);
 const emailsTo = (addr) => emails.filter((e) => e && [].concat(e.to || []).some((t) => String(t).toLowerCase().includes(addr.toLowerCase())));
 const emailText = (e) => [e.subject, e.html, e.text].map((x) => String(x || '')).join('\n');
 
-// The masking assertions, in one place. `text` is anything a doctor receives.
-function expectDoctorSafe(text) {
-  expect(text).not.toContain(REAL_PRACTICE);
-  expect(text.toLowerCase()).not.toContain('kookaburra');
-  expect(text).not.toContain(REAL_PRACTICE_2);
-  expect(text.toLowerCase()).not.toContain('wattle grove');
+// The privacy assertions, in one place. `text` is anything a doctor receives.
+// Owner 2026-12-18: a doctor is told the practice(s) they were MATCHED to, so
+// `matched` lists the practice names this text is allowed to carry. Any other
+// practice must still never appear, and with no `matched` nothing may.
+function expectDoctorSafe(text, matched) {
+  const ok = matched || [];
+  if (ok.indexOf(REAL_PRACTICE) === -1) {
+    expect(text).not.toContain(REAL_PRACTICE);
+    expect(text.toLowerCase()).not.toContain('kookaburra');
+  }
+  if (ok.indexOf(REAL_PRACTICE_2) === -1) {
+    expect(text).not.toContain(REAL_PRACTICE_2);
+    expect(text.toLowerCase()).not.toContain('wattle grove');
+  }
+  // Never, matched or not: the street address and the practice's own contacts.
+  expect(text).not.toContain('Ocean Street');
+  expect(text).not.toContain('reception@kookaburra');
+  expect(text).not.toContain('0243 000 111');
   expect(text).not.toContain('—'); // em dash (owner rule)
   expect(text).not.toMatch(/accepts first|other doctors|first to accept/i);
 }
@@ -419,7 +431,7 @@ describe('staff: POST /api/ats/offapp-matches', () => {
     expect(db.offapp_matches.length).toBe(0);
   });
 
-  it('creates one match per role from a lead, sends ONE masked email, and returns the real names to staff only', async () => {
+  it('creates one match per role from a lead and sends ONE email that names each practice and links its website', async () => {
     const res = await staff('POST', '/api/ats/offapp-matches', {
       // name / email / phone left blank on purpose: filled from the lead row.
       doctor: {}, enquiry_id: LEAD_ID, career_role_ids: [101, 102],
@@ -458,11 +470,12 @@ describe('staff: POST /api/ats/offapp-matches', () => {
     expect(days).toBeGreaterThan(6.9);
     expect(days).toBeLessThanOrEqual(8);
     expect(r1.expires_at.slice(11)).toBe('23:59:59.000Z');
-    // The practice name staff typed into the note never reaches the doctor.
-    expectDoctorSafe(r1.note);
-    expect(r1.note).toContain('the practice');
+    // Staff may name a practice they TICKED in the note (the doctor is told it).
+    expect(r1.note).toContain(REAL_PRACTICE);
+    expect(r1.note).not.toContain('—');
+    expect(res.body.note_scrubbed).toBe(false);
 
-    // ONE email, to the doctor, both links, no practice name, no em dash.
+    // ONE email, to the doctor: both links, both practice names, the website, no em dash.
     expect(res.body.email).toEqual({ sent: true });
     expect(res.body.whatsapp.sent).toBe(false);
     const sent = emailsTo(LEAD_EMAIL);
@@ -472,13 +485,19 @@ describe('staff: POST /api/ats/offapp-matches', () => {
     expect(text).toContain(m102.link);
     expect(text).toContain('Priya');
     expect(text).toContain('View this practice');
-    expectDoctorSafe(text);
+    expect(text).toContain(REAL_PRACTICE);
+    expect(text).toContain(REAL_PRACTICE_2);
+    expect(text).toContain('https://kookaburra.example.au');
+    expect(text).not.toMatch(/name private/i);
+    expectDoctorSafe(text, [REAL_PRACTICE, REAL_PRACTICE_2]);
 
     // Share text for WhatsApp copy-paste.
     expect(res.body.share_text).toContain(m101.link);
     expect(res.body.share_text).toContain(m102.link);
     expect(res.body.share_text).toContain('Hi Priya');
-    expectDoctorSafe(res.body.share_text);
+    expect(res.body.share_text).toContain(REAL_PRACTICE);
+    expect(res.body.share_text).toContain(REAL_PRACTICE_2);
+    expectDoctorSafe(res.body.share_text, [REAL_PRACTICE, REAL_PRACTICE_2]);
     expect(whatsapps.length).toBe(0);
   });
 
@@ -534,7 +553,7 @@ describe('staff: POST /api/ats/offapp-matches', () => {
     const good = await staff('POST', '/api/ats/offapp-matches', {
       doctor: { name: 'Wanda App', email: 'wanda.app@example.com', phone: '+447700900222' }, career_role_ids: [106], send_email: false, send_whatsapp: true
     });
-    expect(good.body.whatsapp).toEqual({ sent: true });
+    expect(good.body.whatsapp).toMatchObject({ sent: true, sent_count: 1, total: 1 });
     expect(good.body.matches[0].reused).toBe(true);
     expect(matchRow(good.body.matches[0].id).whatsapp_sent_at).toBeTruthy();
     const last = whatsapps[whatsapps.length - 1].body.messages[0];
@@ -542,12 +561,14 @@ describe('staff: POST /api/ats/offapp-matches', () => {
     expect(last.content.templateName).toBe('gp_link_practice_match_link');
     expect(last.content.templateData.buttons).toEqual([{ type: 'URL', parameter: good.body.matches[0].token }]);
     expect(last.content.templateData.body.placeholders[0]).toBe('Wanda');
-    expectDoctorSafe(JSON.stringify(last));
+    // {{2}} names the practice and where it is.
+    expect(last.content.templateData.body.placeholders[1]).toBe(REAL_PRACTICE + ', Terrigal NSW');
+    expectDoctorSafe(JSON.stringify(last), [REAL_PRACTICE]);
 
     const noPhone = await staff('POST', '/api/ats/offapp-matches', {
       doctor: { name: 'No Phone', email: 'no.phone@example.com' }, career_role_ids: [106], send_email: false, send_whatsapp: true
     });
-    expect(noPhone.body.whatsapp).toEqual({ sent: false, reason: 'no_phone' });
+    expect(noPhone.body.whatsapp).toMatchObject({ sent: false, reason: 'no_phone', sent_count: 0 });
   });
 });
 
@@ -562,7 +583,7 @@ describe('doctor: GET /api/public/practice-match', () => {
     }
   });
 
-  it('shows the practice with the name hidden, and never the doctor\'s email, phone or surname', async () => {
+  it('shows the matched practice by name with its website, and never the doctor\'s email, phone or surname', async () => {
     const res = await d.get(m101.token);
     expect(res.status).toBe(200);
     expect(res.headers['cache-control']).toBe('no-store');
@@ -571,7 +592,10 @@ describe('doctor: GET /api/public/practice-match', () => {
     expect(res.body.match.expiresAt).toBe(matchRow(m101.id).expires_at);
     expect(Object.keys(res.body.match).sort()).toEqual(['cvOnFile', 'expiresAt', 'firstName', 'note', 'status']);
     expect(res.body.match.cvOnFile).toBe(false);
-    expectDoctorSafe(res.raw);
+    // Name + website of the practice they were matched to. Nothing else of it.
+    expect(res.body.practice).toEqual({ name: REAL_PRACTICE, website: 'https://kookaburra.example.au' });
+    expect(res.raw).not.toContain('Pat Manager');
+    expectDoctorSafe(res.raw, [REAL_PRACTICE]);
     expect(res.raw).not.toContain('Ocean Street');
     expect(res.raw.toLowerCase()).not.toContain(LEAD_EMAIL);
     expect(res.raw).not.toContain('7700900111');
@@ -679,7 +703,7 @@ describe('doctor: POST /api/public/practice-match/respond', () => {
     const app = apps[0];
     expect(String(app.career_role_id)).toBe('101');
     expect(app.origin).toBe('ai_matched');
-    expect(app.revealed).toBe(false);
+    expect(app.revealed).toBe(true); // same as a Matching-board match: the doctor is told the practice
     expect(app.match_outcome).toBe('accepted');
     expect(app.ats_stage).toBe('applied');
     expect(app.status).toBe('applied');
@@ -728,7 +752,8 @@ describe('doctor: POST /api/public/practice-match/respond', () => {
     expect(opsText).toContain('Documents on file');
 
     const docText = emailText(toDoctor[0]);
-    expectDoctorSafe(docText);
+    expect(docText).toContain(REAL_PRACTICE);
+    expectDoctorSafe(docText, [REAL_PRACTICE]);
     // The CV ask: add it on their own private page (the link) or reply with it.
     expect(docText).toMatch(/reply to this email with it attached/i);
     expect(docText).toContain('https://app.mygplink.com.au/pages/practice-match?t=' + m101.token);
@@ -756,11 +781,12 @@ describe('doctor: POST /api/public/practice-match/respond', () => {
     const flip = await d.respond({ t: m101.token, action: 'decline' });
     expect(flip.status).toBe(409);
     expect(flip.body.status).toBe('accepted');
-    // The accepted page still shows the (masked) practice.
+    // The accepted page still shows the practice, by name.
     const view = await d.get(m101.token);
     expect(view.body.match.status).toBe('accepted');
     expect(view.body.job).toBeTruthy();
-    expectDoctorSafe(view.raw);
+    expect(view.body.practice.name).toBe(REAL_PRACTICE);
+    expectDoctorSafe(view.raw, [REAL_PRACTICE]);
   });
 
   it('a double tap (two accepts at once) creates ONE account and ONE application', async () => {
@@ -793,7 +819,11 @@ describe('doctor: POST /api/public/practice-match/respond', () => {
       expect(res.body.code).toBe('expired');
       expect(res.body.message).toBeTruthy();
     }
-    expect((await d.get(seeded.token)).body.match.status).toBe('expired');
+    const lateView = await d.get(seeded.token);
+    expect(lateView.body.match.status).toBe('expired');
+    // A link that has timed out names nothing.
+    expect(lateView.body.practice).toBeNull();
+    expectDoctorSafe(lateView.raw);
     expect(matchRow(seeded.id).status).toBe('sent'); // expired is never stored
     expect(authUsers.length).toBe(users);
     expect(db.gp_applications.length).toBe(apps);
@@ -813,6 +843,8 @@ describe('doctor: POST /api/public/practice-match/respond', () => {
     const view = await d.get(seeded.token);
     expect(view.body.match.status).toBe('cancelled');
     expect(view.body.job).toBeNull();
+    expect(view.body.practice).toBeNull();
+    expectDoctorSafe(view.raw);
     expect(view.body.match.note).toBe('');
     // Cancelled is final for staff too.
     const again = await staff('POST', '/api/ats/offapp-matches/action', { id: seeded.id, action: 'extend' });
@@ -892,7 +924,7 @@ describe('doctor: POST /api/public/practice-match/respond', () => {
     expect(retry.body.accountCreated).toBe(true);
     const user = authUsers.find((u) => u.email === 'retry@example.com');
     expect(user.user_metadata.firstName).toBe('Retry');
-    expect(db.gp_applications.filter((a) => a.user_id === user.id && a.revealed === false && a.origin === 'ai_matched').length).toBe(1);
+    expect(db.gp_applications.filter((a) => a.user_id === user.id && a.revealed === true && a.origin === 'ai_matched').length).toBe(1);
   });
 });
 
@@ -916,7 +948,10 @@ describe('staff: POST /api/ats/offapp-matches/action', () => {
     expect(sent.length).toBe(1);
     expect([].concat(sent[0].to).join(',')).toContain('ella@example.com');
     expect(emailText(sent[0])).toContain(re.body.match.link);
-    expectDoctorSafe(emailText(sent[0]));
+    expect(emailText(sent[0])).toContain(REAL_PRACTICE);
+    expectDoctorSafe(emailText(sent[0]), [REAL_PRACTICE]);
+    // This practice never went out on WhatsApp, so Resend does not start now.
+    expect(re.body.whatsapp).toEqual({ sent: false, reason: 'not_requested' });
 
     const unknown = await staff('POST', '/api/ats/offapp-matches/action', { id: crypto.randomUUID(), action: 'cancel' });
     expect(unknown.status).toBe(404);
@@ -1123,7 +1158,7 @@ describe('doctor: POST /api/public/practice-match/cv', () => {
     expect(view.raw).not.toContain('Priya Sharma CV');
     expect(view.raw).not.toContain(cvRows()[0].storage_path);
     expect(view.raw).not.toContain('user_id');
-    expectDoctorSafe(view.raw);
+    expectDoctorSafe(view.raw, [REAL_PRACTICE]);
     // Tapping Yes again on the accepted link reports it too.
     const again = await doctor('203.0.113.79').respond({ t: m101.token, action: 'accept' });
     expect(again.body).toEqual({ ok: true, status: 'accepted', already: true, cvOnFile: true });
@@ -1419,7 +1454,7 @@ describe('doctor: POST /api/public/practice-match/cv', () => {
 
 // ── Fixes from the end-to-end test pass (2026-12-18) ────────────────────────
 describe('end-to-end test pass fixes', () => {
-  it('the note is scrubbed of ANY practice we hold, not just the ticked ones, and staff are told', async () => {
+  it('the note is scrubbed of any practice that was NOT ticked, and staff are told', async () => {
     const res = await staff('POST', '/api/ats/offapp-matches', {
       doctor: { name: 'Nina Note', email: 'nina.note@example.com' }, career_role_ids: [101], send_email: true,
       note: 'This one is a short drive from ' + REAL_PRACTICE_2 + ', which you liked.'
@@ -1427,14 +1462,14 @@ describe('end-to-end test pass fixes', () => {
     expect(res.status).toBe(200);
     expect(res.body.note_scrubbed).toBe(true);
     expect(res.body.warnings.length).toBe(1);
-    expect(res.body.warnings[0]).toMatch(/removed a practice name/i);
+    expect(res.body.warnings[0]).toMatch(/removed another practice/i);
     const row = matchRow(res.body.matches[0].id);
     expect(row.note).not.toContain(REAL_PRACTICE_2);
     expect(row.note).toContain('the practice');
     const mail = emailsTo('nina.note@example.com')[0];
-    expectDoctorSafe(emailText(mail));
+    expectDoctorSafe(emailText(mail), [REAL_PRACTICE]);
     const view = await doctor('203.0.113.61').get(row.token);
-    expectDoctorSafe(JSON.stringify(view.body));
+    expectDoctorSafe(JSON.stringify(view.body), [REAL_PRACTICE]);
     // A clean note carries no warning.
     const clean = await staff('POST', '/api/ats/offapp-matches', { doctor: { name: 'Nina Note', email: 'nina.clean@example.com' }, career_role_ids: [101], send_email: false, note: 'Lovely beach town.' });
     expect(clean.body.note_scrubbed).toBe(false);
@@ -1452,7 +1487,7 @@ describe('end-to-end test pass fixes', () => {
 
     const bad = await staff('POST', '/api/ats/offapp-matches', { doctor: { name: 'Bad Phone', email: 'bad.phone@example.com', phone: '12' }, career_role_ids: [101], send_email: false, send_whatsapp: true });
     expect(bad.status).toBe(200);
-    expect(bad.body.whatsapp).toEqual({ sent: false, reason: 'no_country_code' });
+    expect(bad.body.whatsapp).toMatchObject({ sent: false, reason: 'no_country_code', sent_count: 0 });
     expect(whatsapps.length).toBe(before + 1);
     expect(matchRow(bad.body.matches[0].id).whatsapp_sent_at || null).toBe(null);
 
@@ -1460,11 +1495,11 @@ describe('end-to-end test pass fixes', () => {
     // and it is stored as typed (not turned into "+7700900123" by the shared normaliser).
     const guess = await staff('POST', '/api/ats/offapp-matches', { doctor: { name: 'No Code', email: 'no.code@example.com', phone: '7700 900123' }, career_role_ids: [101], send_email: false, send_whatsapp: true });
     expect(guess.status).toBe(200);
-    expect(guess.body.whatsapp).toEqual({ sent: false, reason: 'no_country_code' });
+    expect(guess.body.whatsapp).toMatchObject({ sent: false, reason: 'no_country_code', sent_count: 0 });
     expect(guess.body.doctor.phone).toBe('7700 900123');
     expect(matchRow(guess.body.matches[0].id).doctor_phone).toBe('7700 900123');
     const ext = await staff('POST', '/api/ats/offapp-matches', { doctor: { name: 'Has Ext', email: 'has.ext@example.com', phone: '+447700900123 ext 5' }, career_role_ids: [101], send_email: false, send_whatsapp: true });
-    expect(ext.body.whatsapp).toEqual({ sent: false, reason: 'bad_phone' });
+    expect(ext.body.whatsapp).toMatchObject({ sent: false, reason: 'bad_phone', sent_count: 0 });
     expect(whatsapps.length).toBe(before + 1);
     // Resend does not send it either.
     const again = await staff('POST', '/api/ats/offapp-matches/action', { id: guess.body.matches[0].id, action: 'resend', send_email: false, send_whatsapp: true });
@@ -1514,7 +1549,7 @@ describe('end-to-end test pass fixes', () => {
     expect(last).toContain('/api/auth/welcome-setup?token=');
     expect(last).toMatch(/set your password/i);
     expect(last).not.toMatch(/You can sign in to your GP Link account/);
-    expectDoctorSafe(last);
+    expectDoctorSafe(last, [REAL_PRACTICE]);
 
     // Once they HAVE signed in, a later yes just says "sign in".
     const user = authUsers.find((x) => x.email === email);
@@ -1533,5 +1568,150 @@ describe('end-to-end test pass fixes', () => {
     expect(lead.status).toBe('converted');
     expect(lead.metadata.consult.stopped).toBe('signed_up');
     expect(lead.metadata.consult.wa.onboarding_incomplete.resolved).toBe('offapp_match');
+  });
+});
+
+// ── Owner changes 2026-12-18: one WhatsApp per practice; matched practice revealed ──
+describe('one WhatsApp per practice, and the WhatsApp-only row action', () => {
+  it('three practices ticked sends THREE WhatsApps, each with its own practice and its own link', async () => {
+    dtMode = 'ok';
+    const before = whatsapps.length;
+    const res = await staff('POST', '/api/ats/offapp-matches', {
+      doctor: { name: 'Dr Tri Ple', email: 'tri.ple@example.com', phone: '+447700900333' },
+      career_role_ids: [101, 102, 105], send_email: false, send_whatsapp: true
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.whatsapp).toMatchObject({ sent: true, sent_count: 3, total: 3 });
+    expect(res.body.whatsapp.results.map((r) => r.sent)).toEqual([true, true, true]);
+    const sent = whatsapps.slice(before).map((w) => w.body.messages[0]);
+    expect(sent.length).toBe(3);
+    const tokens = res.body.matches.map((m) => m.token);
+    expect(sent.map((m) => m.content.templateData.buttons[0].parameter)).toEqual(tokens);
+    expect(new Set(tokens).size).toBe(3);
+    expect(sent[0].content.templateData.body.placeholders).toEqual(['Tri', REAL_PRACTICE + ', Terrigal NSW']);
+    expect(sent[1].content.templateData.body.placeholders).toEqual(['Tri', REAL_PRACTICE_2 + ', Mudgee NSW']);
+    sent.forEach((m) => { expect(m.to).toBe('+447700900333'); expect(m.content.templateName).toBe('gp_link_practice_match_link'); });
+    // Every row is stamped, in the response and in the store.
+    res.body.matches.forEach((m) => { expect(m.whatsapp_sent_at).toBeTruthy(); expect(matchRow(m.id).whatsapp_sent_at).toBeTruthy(); });
+  });
+
+  it('when WhatsApp fails, no row is stamped and staff get the count and a reason', async () => {
+    dtMode = 'template_missing';
+    const res = await staff('POST', '/api/ats/offapp-matches', {
+      doctor: { name: 'Fay Led', email: 'fay.led@example.com', phone: '+447700900334' },
+      career_role_ids: [101, 105], send_email: false, send_whatsapp: true
+    });
+    dtMode = 'ok';
+    expect(res.status).toBe(200);
+    expect(res.body.whatsapp).toMatchObject({ sent: false, sent_count: 0, total: 2 });
+    expect(res.body.whatsapp.reason).toBeTruthy();
+    expect(res.body.whatsapp.results.length).toBe(2);
+    res.body.matches.forEach((m) => expect(matchRow(m.id).whatsapp_sent_at || null).toBe(null));
+  });
+
+  it('action "whatsapp" sends one practice by WhatsApp only: no email, stamped, right link', async () => {
+    dtMode = 'ok';
+    const seeded = seedMatch({ doctor_name: 'Wes Only', doctor_email: 'wes.only@example.com', doctor_phone: '07700 900335', career_role_id: 102 });
+    const mailsBefore = emails.length, waBefore = whatsapps.length;
+    const res = await staff('POST', '/api/ats/offapp-matches/action', { id: seeded.id, action: 'whatsapp' });
+    expect(res.status).toBe(200);
+    expect(res.body.whatsapp).toEqual({ sent: true });
+    expect(res.body.email).toEqual({ sent: false, reason: 'not_requested' });
+    expect(res.body.match.whatsapp_sent_at).toBeTruthy();
+    expect(matchRow(seeded.id).whatsapp_sent_at).toBeTruthy();
+    expect(emails.length).toBe(mailsBefore);
+    expect(whatsapps.length).toBe(waBefore + 1);
+    const msg = whatsapps[whatsapps.length - 1].body.messages[0];
+    expect(msg.to).toBe('+447700900335');
+    expect(msg.content.templateData.buttons).toEqual([{ type: 'URL', parameter: seeded.token }]);
+    expect(msg.content.templateData.body.placeholders).toEqual(['Wes', REAL_PRACTICE_2 + ', Mudgee NSW']);
+  });
+
+  it('action "whatsapp" is refused with no phone, a number with no country, a timed-out link, and an answered one', async () => {
+    const waBefore = whatsapps.length;
+    const noPhone = seedMatch({ doctor_email: 'wa.nophone@example.com' });
+    const r1 = await staff('POST', '/api/ats/offapp-matches/action', { id: noPhone.id, action: 'whatsapp' });
+    expect(r1.status).toBe(422); expect(r1.body.code).toBe('no_phone');
+    const noCode = seedMatch({ doctor_email: 'wa.nocode@example.com', doctor_phone: '7700 900123' });
+    const r2 = await staff('POST', '/api/ats/offapp-matches/action', { id: noCode.id, action: 'whatsapp' });
+    expect(r2.status).toBe(422); expect(r2.body.code).toBe('no_country_code'); expect(r2.body.message).toMatch(/country code/i);
+    const late = seedMatch({ doctor_email: 'wa.late@example.com', doctor_phone: '+447700900336', expires_at: new Date(Date.now() - 60000).toISOString() });
+    const r3 = await staff('POST', '/api/ats/offapp-matches/action', { id: late.id, action: 'whatsapp' });
+    expect(r3.status).toBe(409); expect(r3.body.message).toMatch(/more time/i);
+    const done = seedMatch({ doctor_email: 'wa.done@example.com', doctor_phone: '+447700900337', status: 'declined' });
+    const r4 = await staff('POST', '/api/ats/offapp-matches/action', { id: done.id, action: 'whatsapp' });
+    expect(r4.status).toBe(409);
+    expect(whatsapps.length).toBe(waBefore);
+    const bogus = await staff('POST', '/api/ats/offapp-matches/action', { id: noPhone.id, action: 'sms' });
+    expect(bogus.status).toBe(400);
+  });
+
+  it('Resend goes out on WhatsApp again only for a practice that was sent there before', async () => {
+    dtMode = 'ok';
+    const seeded = seedMatch({ doctor_name: 'Rea Send', doctor_email: 'rea.send@example.com', doctor_phone: '+447700900338', career_role_id: 105, whatsapp_sent_at: NOW });
+    const waBefore = whatsapps.length;
+    const res = await staff('POST', '/api/ats/offapp-matches/action', { id: seeded.id, action: 'resend' });
+    expect(res.status).toBe(200);
+    expect(res.body.email).toEqual({ sent: true });
+    expect(res.body.whatsapp).toEqual({ sent: true });
+    expect(whatsapps.length).toBe(waBefore + 1);
+  });
+});
+
+describe('a matched doctor is told the practice (owner 2026-12-18)', () => {
+  it('declined and role-filled links name nothing; a live one names only the practice it is for', async () => {
+    const d = doctor('203.0.113.91');
+    const live = seedMatch({ doctor_email: 'rev.live@example.com', career_role_id: 102 });
+    const v = await d.get(live.token);
+    expect(v.body.practice).toEqual({ name: REAL_PRACTICE_2, website: '' }); // no website on file: none invented
+    expectDoctorSafe(v.raw, [REAL_PRACTICE_2]); // and never the OTHER practice
+    const no = await d.respond({ t: live.token, action: 'decline' });
+    expect(no.status).toBe(200);
+    const after = await d.get(live.token);
+    expect(after.body.match.status).toBe('declined');
+    expect(after.body.practice).toBeNull();
+    expectDoctorSafe(after.raw);
+    const filled = seedMatch({ doctor_email: 'rev.filled@example.com', career_role_id: 103 });
+    const f = await d.get(filled.token);
+    expect(f.body.match.status).toBe('filled');
+    expect(f.body.practice).toBeNull();
+    expectDoctorSafe(f.raw);
+    const bad = await d.get(crypto.randomBytes(24).toString('base64url'));
+    expect(bad.status).toBe(404);
+    expect(bad.body).toEqual({ ok: false, code: 'not_found' });
+  });
+
+  it('a website that is not http(s) is never passed on', async () => {
+    const prac = db.practices.find((p) => p.id === 'prac-2');
+    prac.website = 'javascript:alert(1)';
+    const seeded = seedMatch({ doctor_email: 'rev.badsite@example.com', career_role_id: 102 });
+    const v = await doctor('203.0.113.92').get(seeded.token);
+    expect(v.body.practice).toEqual({ name: REAL_PRACTICE_2, website: '' });
+    expect(v.raw).not.toContain('javascript:');
+    delete prac.website;
+  });
+
+  it('a practice flagged hidden_from_doctors is hidden from LISTINGS only: a doctor matched to it is still told it, like an in-app match', async () => {
+    const prac = db.practices.find((p) => p.id === 'prac-2');
+    prac.metadata = { hidden_from_doctors: true };
+    const res = await staff('POST', '/api/ats/offapp-matches', { doctor: { name: 'Hid Den', email: 'hid.den@example.com' }, career_role_ids: [102], send_email: true });
+    expect(res.status).toBe(200);
+    const mail = emailText(emailsTo('hid.den@example.com')[0]);
+    expect(mail).toContain(REAL_PRACTICE_2);
+    const v = await doctor('203.0.113.93').get(res.body.matches[0].token);
+    expect(v.body.practice.name).toBe(REAL_PRACTICE_2);
+    delete prac.metadata;
+  });
+
+  it('the note may name a ticked practice but not another one, in the same note', async () => {
+    const res = await staff('POST', '/api/ats/offapp-matches', {
+      doctor: { name: 'Mix Note', email: 'mix.note@example.com' }, career_role_ids: [101], send_email: false,
+      note: REAL_PRACTICE + ' is the one I would pick. ' + REAL_PRACTICE_2 + ' is full.'
+    });
+    expect(res.status).toBe(200);
+    const row = matchRow(res.body.matches[0].id);
+    expect(row.note).toContain(REAL_PRACTICE);
+    expect(row.note).not.toContain(REAL_PRACTICE_2);
+    expect(res.body.note_scrubbed).toBe(true);
   });
 });

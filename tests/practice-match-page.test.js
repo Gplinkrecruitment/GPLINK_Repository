@@ -1,6 +1,6 @@
 // pages/practice-match.html is the private link a doctor WITHOUT an app account
 // gets from staff: /pages/practice-match?t=<token>. It shows the matched
-// practice with the practice name hidden and lets the doctor accept or pass.
+// practice (by name, with its website, since 2026-12-18) and lets the doctor accept or pass.
 //
 // These are static-source checks. They pin the things that must never regress:
 //   - the token is a bearer credential: no tracking on this page, token removed
@@ -270,6 +270,35 @@ describe('practice-match page: answers that could not be taken as given', () => 
   it('an earlier closed application gets neutral wording, not "the practice has closed this position"', () => {
     expect(html).toContain('This one is no longer available for you. Reply to our email and we will look at it.');
     expect(html).not.toContain('The practice has closed this position');
+  });
+});
+
+// Owner 2026-12-18: a doctor we match is told the practice name and website.
+describe('practice-match page: the matched practice is named', () => {
+  it('puts the practice name in the heading as text, with the role line under it', () => {
+    expect(html).toContain('function renderJob(job, practice) {');
+    expect(html).toContain('titleEl.textContent = pName || job.title || "GP role";');
+    expect(html).toContain('subEl.textContent = pName ? (job.title || "") : "";');
+    expect(html).toContain('renderJob(data.job, data.practice && typeof data.practice === "object" ? data.practice : null);');
+    // The "name is shared later" line goes away once the name is shown.
+    expect(html).toContain('if (hiddenNameEl) hiddenNameEl.hidden = !!pName;');
+  });
+  it('the website link is http(s) only, opens in a new tab with no opener or referrer, and is hidden without one', () => {
+    expect(html).toContain('<p class="pm-practice-site" id="pmPracticeSite" hidden>');
+    expect(html).toContain('<a id="pmPracticeSiteLink" target="_blank" rel="noopener noreferrer">');
+    expect(html).toContain('Visit the practice website');
+    expect(html).toContain('if (!/^https?:\\/\\/[^\\s<>"\']+$/i.test(pSite) || pSite.length > 300) pSite = "";');
+    expect(html).toContain('if (pName && pSite) { siteLink.setAttribute("href", pSite); siteEl.hidden = false; }');
+    expect(html).toContain('else { siteLink.removeAttribute("href"); siteEl.hidden = true; }');
+    // Tap target of at least 44px.
+    expect(html).toMatch(/\.pm-practice-site a\{[^}]*min-height:44px/);
+  });
+  it('only the live offer renders it: the timed-out, cancelled, filled and declined screens never call renderJob', () => {
+    expect(html.match(/renderJob\(/g).length).toBe(2); // the definition and the one call, inside status === "sent"
+    const call = html.indexOf('renderJob(data.job, data.practice');
+    const sentIf = html.lastIndexOf('if (status === "sent") {', call);
+    expect(sentIf).toBeGreaterThan(-1);
+    expect(call - sentIf).toBeLessThan(400);
   });
 });
 
