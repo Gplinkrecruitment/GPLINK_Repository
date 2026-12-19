@@ -512,6 +512,26 @@ describe('WhatsApp to the imported Zoho leads and their replies', () => {
     expect(['in_progress', 'scheduled', 'queued']).toContain(plan.hazel.state);
   });
 
+  it('a second "Ok" from the same lead, or one long after the message, never re-sends the Hayley reply or queues another call', async () => {
+    // Omar already answered yes above: a later "Ok 👍" (say, to a practice link) is just a message.
+    const textsBefore = dtTexts.length;
+    const r = await hook('+447700900801', { type: 'TEXT', text: 'Ok 👍' });
+    expect(r.json.action).not.toBe('zoho_lead_yes');
+    expect(dtTexts.slice(textsBefore).some((t) => /Hayley from GP Link will ring you/.test(t.content.text))).toBe(false);
+    // A lead messaged seven weeks ago who has never answered: same.
+    testUtils.__seedSiteEnquiriesForTest((readDb().siteEnquiries || []).concat([
+      { id: 'zoho_wa_old', kind: 'gp', name: 'Dr Anna Stale', email: 'anna.stale@example.co.uk', phone: '+447700900803', state: 'uk', status: 'new', created_at: '2025-08-03T00:00:00.000Z',
+        metadata: { source: 'zoho_import', zoho_candidate_id: 'cand_anna', consult: { qualified: true, is_gp: null, country: 'uk', call_booked: false, token: 'tok-anna',
+          nudges: [{ seq: 'zoho_wa', step: 0, wa: 'delivered', sent_at: new Date(Date.now() - 49 * 86400000).toISOString() }] } } }
+    ]));
+    const before2 = dtTexts.length;
+    const r2 = await hook('+447700900803', { type: 'TEXT', text: 'Ok' });
+    expect(r2.json.action).not.toBe('zoho_lead_yes');
+    const anna = (readDb().siteEnquiries || []).find((x) => x.id === 'zoho_wa_old');
+    expect(anna.metadata.consult.call_back_at).toBeUndefined();
+    expect(dtTexts.slice(before2).some((t) => /Hayley from GP Link will ring you/.test(t.content.text))).toBe(false);
+  });
+
   it('"Not right now" and STOP from a messaged lead are recorded and never reach the dialler', async () => {
     const r = await hook('+447700900802', { type: 'TEXT', text: 'Not right now thanks' });
     expect(r.json).toEqual({ ok: true, action: 'zoho_lead_no' });

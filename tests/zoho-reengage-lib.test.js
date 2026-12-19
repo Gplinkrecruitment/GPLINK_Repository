@@ -105,3 +105,21 @@ describe('isSendWindow', () => {
     expect(zr.isSendWindow(Date.parse('2026-07-06T08:30:00Z'))).toBe(true);   // Mon 09:30 BST
   });
 });
+
+describe('reengageReplyIsLive (a later "Ok" must not re-trigger Hayley)', () => {
+  const zr = require('../lib/zoho-reengage.js');
+  const now = Date.parse('2026-12-19T09:27:00Z');
+  it('is live for a first answer inside the window', () => {
+    expect(zr.reengageReplyIsLive({ sentAt: '2026-12-17T09:00:00Z', nowMs: now })).toBe(true);
+  });
+  it('is not live weeks after the message (the 19 Dec case: sent 31 Oct)', () => {
+    expect(zr.reengageReplyIsLive({ sentAt: '2026-10-31T08:16:47Z', nowMs: now })).toBe(false);
+  });
+  it('is not live once already answered, even inside the window', () => {
+    expect(zr.reengageReplyIsLive({ sentAt: '2026-12-18T09:00:00Z', nowMs: now, alreadyAnswered: true })).toBe(false);
+  });
+  it('is not live with no send on record or a send in the future', () => {
+    expect(zr.reengageReplyIsLive({ sentAt: '', nowMs: now })).toBe(false);
+    expect(zr.reengageReplyIsLive({ sentAt: '2026-12-20T09:00:00Z', nowMs: now })).toBe(false);
+  });
+});

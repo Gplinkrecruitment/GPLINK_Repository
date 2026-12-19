@@ -18737,8 +18737,15 @@ async function handleDoubleTickWebhook(req, res) {
   // human queue as a known person.
   if (consultLeadReply && String((consultLeadReply.metadata && consultLeadReply.metadata.source) || '') === 'zoho_import') {
     try {
-      const zlKind = zohoReengage.classifyReengageReply(messageBody);
       const zlC = consultLeadReply.metadata.consult || {};
+      let zlKind = zohoReengage.classifyReengageReply(messageBody);
+      // A "yes" only books Hayley while OUR re-engagement message is recent and
+      // not yet answered. A later "Ok" in some other conversation is for a human.
+      // (A "no" or STOP is always honoured: it can only reduce contact.)
+      if (zlKind === 'yes') {
+        const zlSent = (Array.isArray(zlC.nudges) ? zlC.nudges : []).filter(function (n) { return n && n.seq === 'zoho_wa' && n.sent_at; }).map(function (n) { return String(n.sent_at); }).sort().pop() || '';
+        if (!zohoReengage.reengageReplyIsLive({ sentAt: zlSent, alreadyAnswered: !!zlC.zoho_wa_replied_at })) zlKind = 'other';
+      }
       const zlFirst = leadCalls.firstNameOf(consultLeadReply.name);
       const zlNow = new Date().toISOString();
       if (zlKind === 'stop' || zlKind === 'no' || zlKind === 'yes') {
@@ -37267,7 +37274,7 @@ async function findZohoReengagedCandidateByPhone(phone) {
   if (isSupabaseDbConfigured()) {
     const r = await supabaseDbRequest('webhook_events',
       'provider=eq.' + encodeURIComponent(zohoReengage.SENT_PROVIDER) + '&payload->>phone=like.' + encodeURIComponent('*' + key)
-      + '&select=event_id,event_type,payload&limit=5');
+      + '&select=event_id,event_type,payload,processed_at&limit=5');
     rows = (r.ok && Array.isArray(r.data)) ? r.data : (await listZohoReengageSentRows() || []);
   } else {
     rows = await listZohoReengageSentRows() || [];
@@ -37277,6 +37284,7 @@ async function findZohoReengagedCandidateByPhone(phone) {
   return {
     id: String(hit.event_id),
     state: String(hit.event_type || 'sent'),
+    sentAt: String(hit.payload.sent_at || hit.processed_at || ''),
     name: String(hit.payload.name || ''),
     email: String(hit.payload.email || ''),
     phone: String(hit.payload.phone || '')
@@ -37336,7 +37344,13 @@ async function zohoReengageStats() {
 async function handleZohoReengageReply(fromPhone, messageBody, contactName) {
   const cand = await findZohoReengagedCandidateByPhone(fromPhone);
   if (!cand) return null;
-  const kind = zohoReengage.classifyReengageReply(messageBody);
+  let kind = zohoReengage.classifyReengageReply(messageBody);
+  // A "yes" only answers the re-engagement message while it is recent and
+  // unanswered; otherwise it is an ordinary message for a human (never a
+  // second "Hayley will ring you", never a second lead). No/STOP always count.
+  if (kind === 'yes' && !zohoReengage.reengageReplyIsLive({ sentAt: cand.sentAt, alreadyAnswered: cand.state !== 'sent' })) {
+    return { handled: false, action: 'reengage_stale_reply', name: cand.name || contactName || '' };
+  }
   const name = cand.name || contactName || '';
   const first = zohoReengage.firstNameOf(name);
   if (kind === 'stop') {
