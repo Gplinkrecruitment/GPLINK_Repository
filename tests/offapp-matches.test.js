@@ -389,11 +389,23 @@ describe('staff: POST /api/ats/offapp-matches', () => {
   });
 
   it('refuses a doctor who already has an account (409 has_account) and writes nothing', async () => {
+    db.user_documents.push({ id: 'doc-has-acct', user_id: 'u-existing-1', document_key: 'career_cv', country_code: 'GB', status: 'uploaded', file_url: 'x', storage_path: 'x' });
+    try {
     const res = await staff('POST', '/api/ats/offapp-matches', { doctor: { name: 'Hasan Account', email: 'Has.Account@example.com' }, career_role_ids: [101], send_email: true });
     expect(res.status).toBe(409);
     expect(res.body.code).toBe('has_account');
     expect(db.offapp_matches.length).toBe(0);
     expect(emails.length).toBe(0);
+    } finally { db.user_documents = db.user_documents.filter((r) => r.id !== 'doc-has-acct'); }
+  });
+
+  it('an onboarded account with NO CV on file gets a private link (the Matching board refuses a doctor with no CV)', async () => {
+    const before = db.offapp_matches.length;
+    const res = await staff('POST', '/api/ats/offapp-matches', { doctor: { name: 'Hasan Account', email: 'has.account@example.com' }, career_role_ids: [101], send_email: true });
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(db.offapp_matches.length).toBe(before + 1);
+    db.offapp_matches.length = before; emails.length = 0;
   });
 
   it('an account that never finished onboarding (one we made on an earlier yes) does NOT block another link', async () => {

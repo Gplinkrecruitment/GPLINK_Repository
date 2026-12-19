@@ -92398,7 +92398,15 @@ Return ONLY valid JSON with no markdown formatting:
     // Only once they have really joined (onboarding finished): an account we
     // made for them on an earlier yes, never opened, must not block another link.
     var omExistingId = await getSupabaseUserIdByEmail(omDoctor.email);
+    // And only when the Matching board can actually take them: it refuses a
+    // doctor with no CV on file, so that doctor gets a private link instead
+    // (owner 2026-12-19) and can add the CV on the page. A read error keeps
+    // the block.
+    var omBoardCanTake = false;
     if (omExistingId && await gpHasCompletedOnboardingById(omExistingId)) {
+      try { omBoardCanTake = !!(await atsGetDocFlagsProd(omExistingId)).cv; } catch (e) { omBoardCanTake = true; }
+    }
+    if (omBoardCanTake) {
       sendJson(res, 409, { ok: false, code: 'has_account', message: 'This doctor already has a GP Link account. Use the Matching board or "Add candidate" on the job instead.' });
       return;
     }
